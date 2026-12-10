@@ -80,6 +80,7 @@ import {
 	resolveDeclaredTipo,
 } from './frontier_scope.ts';
 import { ddoIsAuthorized, getPermissions, type Principal } from './permissions.ts';
+import { redactStoredColumns } from './secret_value.ts';
 
 /** The per-(section, component) LEVEL reader — `getPermissions` in production. */
 export type DoorComponentGrant = (
@@ -221,20 +222,25 @@ export async function authorizeComponentRead(
  * empty object, not null — "the column exists and you may read none of it" is
  * not the same claim as "the record has no such column", and the client's
  * shape test (`column !== null`) must not turn one into the other.
+ *
+ * A key the caller may read is still never its raw bytes when its model is a
+ * secretValue one (owner ruling D3): security/secret_value.ts redacts it.
  */
 export async function projectAuthorizedColumns(
 	scope: ReadDoorScope,
 	record: { sectionTipo: string; sectionId: number | string },
 	columns: Readonly<Record<string, unknown>>,
 ): Promise<Record<string, unknown>> {
-	if (scope.principal === undefined) return { ...columns };
+	// D3 (RCX-134): a secretValue slice is redacted whatever the grant — and
+	// whatever the principal, an internal read included: this is a door.
+	if (scope.principal === undefined) return await redactStoredColumns(columns);
 	const out: Record<string, unknown> = {};
 	for (const [column, value] of Object.entries(columns)) {
 		out[column] = isComponentMap(value)
 			? await projectComponentMap(scope, record, value)
 			: (value ?? null);
 	}
-	return out;
+	return await redactStoredColumns(out);
 }
 
 /** A jsonb column that IS a `{ [componentTipo]: value }` map — the only shape projected. */
@@ -791,6 +797,15 @@ export const READ_DOOR_POSTURE: ReadonlyMap<string, ReadDoorPosture> = new Map<
 		},
 	],
 	[
+		'http:GET /dedalo/core/component_text_area/tag',
+		{
+			posture: 'component',
+			gate: READ_DOOR_GATE,
+			reason:
+				"component_text_area/tag_endpoint.ts — a LOCATOR tag 302s to the named record's media path, built from its image_id / additional_path values: authorizeRecordAccess in READ mode (section floor 1, the pair, the record scope) before the path is built; every refusal is the generic 404 (RCX-133; detailed: tag_endpoint_read_door_native). The badge tags read nothing from the database.",
+		},
+	],
+	[
 		'http:GET /dedalo/core/api/v1/map_tile',
 		{
 			posture: 'component',
@@ -812,4 +827,8 @@ export const READ_DOOR_POSTURE: ReadonlyMap<string, ReadDoorPosture> = new Map<
 export const READ_DOOR_EXTRA_DOORS: readonly { key: string; file: string }[] = [
 	{ key: 'http:GET /dedalo/core/api/v1/raw', file: 'src/core/api/raw_view.ts' },
 	{ key: 'http:GET /dedalo/core/api/v1/map_tile', file: 'src/core/api/map_tile.ts' },
+	{
+		key: 'http:GET /dedalo/core/component_text_area/tag',
+		file: 'src/core/components/component_text_area/tag_endpoint.ts',
+	},
 ];

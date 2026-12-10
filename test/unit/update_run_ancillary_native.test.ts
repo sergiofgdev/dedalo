@@ -27,6 +27,7 @@ import {
 	type SearchStoreStampObservation,
 	writeSearchStoreStamp,
 } from '../../src/core/db/db_assets.ts';
+import { DedaloError } from '../../src/core/errors/dedalo_error.ts';
 import { assertTestDatabase } from '../../src/core/test_data/test_database_marker.ts';
 import type { ImportReportItem } from '../../src/core/tools/register.ts';
 import {
@@ -35,7 +36,11 @@ import {
 	runAncillaryPhase,
 	runMovedMirrors,
 } from '../../src/core/update/run/ancillary.ts';
-import { createRunJournal, type RunJournal } from '../../src/core/update/run/journal.ts';
+import {
+	createRunJournal,
+	failureSentence,
+	type RunJournal,
+} from '../../src/core/update/run/journal.ts';
 
 function item(over: Partial<ImportReportItem>): ImportReportItem {
 	return {
@@ -80,6 +85,7 @@ function recordingDeps(over: Partial<AncillaryDeps> = {}): {
 				degradedSeedRecords: 0,
 				reindexed: 0,
 				notHostSlots: 0,
+				recomputeFailed: 0,
 			};
 		},
 		ensureSearchStores: async () => {
@@ -353,6 +359,67 @@ describe('a throwing reconciler', () => {
 		});
 		expect(JSON.stringify(result.evidence)).not.toContain('RAW');
 		expect(calls).toEqual([]);
+	});
+});
+
+describe('a mirror sweep whose recompute THREW (RCX-106 consumer)', () => {
+	const MIRRORS_FIELDS = {
+		tuples: 3,
+		candidates: 9,
+		drifted: 0,
+		repaired: 0,
+		shrinksSkipped: 0,
+		sublawRefused: 0,
+		bigResultRefused: 0,
+		droppedRecords: 0,
+		droppedLocators: 0,
+		degradedSeedRecords: 0,
+		reindexed: 0,
+		notHostSlots: 0,
+	};
+	const run = (recomputeFailed: number) => {
+		const { deps, calls } = recordingDeps({
+			reconcileObserverMirrors: async () => ({ ...MIRRORS_FIELDS, recomputeFailed }),
+		});
+		return quietly(() =>
+			runAncillaryPhase(journalWith([{ kind: 'data', outcome: 'ok' }]), deps),
+		).then((result) => ({ result, calls }));
+	};
+
+	test('recomputeFailed 2 fails the phase at observer_mirrors, naming the count', async () => {
+		const { result } = await run(2);
+		expect(result.outcome).toBe('failed');
+		const evidence = result.evidence as { failed: string; summary: string };
+		expect(evidence.failed).toBe('observer_mirrors');
+		expect(evidence.summary).toBe(
+			'ancillary reconciler observer_mirrors failed: 2 record(s) whose observer mirror could not be recomputed — not reconciled (named in the server log)',
+		);
+	});
+
+	test('control: recomputeFailed 0 — the mirrors phase passes', async () => {
+		const { result } = await run(0);
+		expect(result.outcome).not.toBe('failed');
+	});
+
+	// W5 review 3 #4: the journal sentence follows the disclosure ladder — an
+	// operator code's publicMessage never reaches the panel (the phase above
+	// passes only because its refusal is the PUBLIC update.failed)
+	test('failureSentence: an operator code’s publicMessage is replaced by its registry sentence', async () => {
+		const operator = new DedaloError('internal.unexpected', {
+			message: 'raw',
+			publicMessage: 'operator detail',
+		});
+		const publicCode = new DedaloError('update.failed', {
+			message: 'raw',
+			publicMessage: 'vetted',
+		});
+		const [operatorSentence, publicSentence] = await quietly(async () => [
+			failureSentence('where', operator),
+			failureSentence('where', publicCode),
+		]);
+		expect(operatorSentence).not.toBe('operator detail');
+		expect(operatorSentence).toBe(operator.spec.message);
+		expect(publicSentence).toBe('vetted');
 	});
 });
 

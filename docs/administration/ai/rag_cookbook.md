@@ -64,7 +64,9 @@ Two rules that never bend:
 
 - **Bun** (the server runtime) and a working Dédalo TS install (matrix DB reachable via `config.db`).
 - **PostgreSQL ≥ 18** with two extensions available: **`pgvector`** (`vector`) and **`unaccent`**.
-  - `pgvector` ≥ 0.7 recommended (HNSW + `halfvec` for >2000-dim models).
+  - `pgvector` ≥ 0.8 **required** (HNSW, `halfvec` for >2000-dim models, and the iterative index
+    scan that keeps a scoped search's recall). An older version is refused at the first semantic
+    query with `rag.store_unsupported`; upgrade with `ALTER EXTENSION vector UPDATE`.
 
 ### Step 1 — Create the vector database
 
@@ -418,7 +420,8 @@ const rows = (await sql.unsafe(
 )) as { section_id: number }[];
 
 for (const { section_id } of rows) {
-  const ok = await indexer.indexRecordText({ sectionTipo: 'oh1', sectionId: section_id });
+  // indexRecord = text AND images (indexRecordText alone leaves image rows stale)
+  const ok = await indexer.indexRecord({ sectionTipo: 'oh1', sectionId: section_id });
   console.log(`oh1/${section_id}: ${ok ? 'indexed' : 'retry-later'}`);
 }
 ```
@@ -452,7 +455,8 @@ bun run src/ai/rag/cli/rag_drain.ts 200
 ```
 
 A record that fails backs off exponentially (`2^attempts` min, capped at 30) and
-is dropped after 5 attempts.
+is **parked** after 5 attempts — kept and retried every 30 minutes behind fresh work, never dropped
+(`RagQueue.stats().parked` counts them).
 
 ### R4 — Call `semantic_search` from the API
 
@@ -625,7 +629,8 @@ the typology / period / material:
 
 ```dotenv
 DEDALO_RAG_MEDIA_ENABLED=true
-DEDALO_RAG_MULTIMODAL_ENDPOINT=http://127.0.0.1:8089   # CLIP/SigLIP sidecar; unset ⇒ deterministic
+# CLIP/SigLIP sidecar; unset ⇒ deterministic
+DEDALO_RAG_MULTIMODAL_ENDPOINT=http://127.0.0.1:8089
 DEDALO_RAG_MULTIMODAL_MODEL=clip-ViT-B-32
 ```
 

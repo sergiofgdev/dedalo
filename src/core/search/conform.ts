@@ -22,9 +22,15 @@
 
 import { getSearchBuilderFamily } from '../components/registry.ts';
 import { sectionIdAddressSqlValue } from '../concepts/section_id.ts';
-import { isReferencedByLeaf, type SqoFilterLeaf, type SqoFilterNode } from '../concepts/sqo.ts';
+import {
+	isReferencedByLeaf,
+	isReferencesLeaf,
+	type SqoFilterLeaf,
+	type SqoFilterNode,
+} from '../concepts/sqo.ts';
 import { DedaloError } from '../errors/dedalo_error.ts';
 import { createOntologyCache } from '../ontology/cache_factory.ts';
+import { currentOntologyGeneration, memoizeAtGeneration } from '../ontology/cache_invalidation.ts';
 import {
 	getColumnNameByModel,
 	getModelByTipo,
@@ -33,26 +39,28 @@ import {
 	savesInRequestLang,
 } from '../ontology/resolver.ts';
 import {
-	exclusiveFloorVerdict,
-	frontierComponentAllowed,
 	frontierSectionIsGloballyVisible,
 	noteFrontierRefusal,
 	type SqlFrontierScope,
 } from '../security/frontier_scope.ts';
-import { metadataComponentTipos, searchSurfaceGrants } from '../security/permissions.ts';
+import { metadataComponentTipos } from '../security/permissions.ts';
 import { buildDateFragment, classifyDate } from './builders/builder_date.ts';
 import { buildIriFragment, classifyIri } from './builders/builder_iri.ts';
 import { buildJsonFragment, classifyJson } from './builders/builder_json.ts';
 import { buildNumberFragment, classifyNumber } from './builders/builder_number.ts';
+import { conformReferences } from './builders/builder_references.ts';
 import { buildSectionIdFragment, classifySectionId } from './builders/builder_section_id.ts';
 import { buildStringFragment, classifyString } from './builders/builder_string.ts';
 import type { BuilderContext, BuilderOpts, BuilderResult, LeafPolarity } from './builders/types.ts';
 import {
+	BRANCH_TABLE_TOKEN,
 	compound,
+	effectiveOf,
 	extractNormalizedQ,
 	fragment as fragmentResult,
 	splitSearchTerms,
 } from './builders/types.ts';
+import { type HopFloor, hopFloorOf, searchComponentReadable } from './component_key.ts';
 import { firstHopSources, hopScopeClause } from './hop_scope.ts';
 import {
 	assertValidLang,
@@ -61,6 +69,7 @@ import {
 	resolveSqlDataTipo,
 	type SqlTipo,
 } from './identifier_gate.ts';
+import { fitsInt4Id } from './int4_id.ts';
 import { requireRelationIndex, searchStoreCovers } from './search_store.ts';
 
 /**
@@ -116,7 +125,12 @@ export interface JoinFragment {
 export type ConformedFilter =
 	| { kind: 'group'; op: string; items: ConformedFilter[] }
 	/** `fragment` is the leaf's BuilderResult — the SQL it contributes, `false` when it contributes nothing. */
-	| { kind: 'leaf'; fragment: BuilderResult }
+	/**
+	 * `tokens`: the filter chain's hop-ACL named tokens (NamedTokenCollector),
+	 * attached by deep_path.ts planDeepFilters — a SHALLOW '!!' leaf's duplicate
+	 * aggregate carries the leaf section's record predicate in them (RCX-128).
+	 */
+	| { kind: 'leaf'; fragment: BuilderResult; tokens?: Record<string, unknown> }
 	/**
 	 * A filter leaf whose path crosses relation hops (path.length > 1), as
 	 * conform classified it. Never rendered as is: deep_path.ts planDeepFilters
@@ -225,8 +239,11 @@ export type { SqlFrontierScope } from '../security/frontier_scope.ts';
  *
  *   1. the RECORD key — the caller's projects/dd478 predicate, emitted in the
  *      join's ON clause (never the WHERE: see SqlFrontierScope's docblock).
- *   2. the COMPONENT key — `frontierComponentAllowed`, i.e. `ddoIsAuthorized`
- *      on this step's own (section, component), under the frontier exemptions.
+ *   2. the COMPONENT key — THE search component key (component_key.ts
+ *      searchComponentReadable: the grant, OR the subdatum floor of the hop
+ *      component — the read path's own per-hop rule, SEARCH-ACL 2026-11-27 —
+ *      OR dd153 / an identity tipo; NO table exemption) on this step's own
+ *      (section, component).
  *      That is the SAME predicate that decides whether the client could
  *      legitimately BUILD this path at all: a multi-hop filter path is minted
  *      by the client from `search.ddo_map` / `show.ddo_map` (common.js
@@ -286,6 +303,8 @@ export async function buildJoinChain(
 	 * internal (principal-less) scope, which keys nothing.
 	 */
 	admitted: readonly string[] | undefined;
+	/** The LAST hop's subdatum floor (component_key.ts) — keys a relation leaf there too. */
+	floor: HopFloor | undefined;
 }> {
 	const { getMatrixTableFromTipo } = await import('../ontology/resolver.ts');
 	const joins: JoinFragment[] = [];
@@ -297,6 +316,9 @@ export async function buildJoinChain(
 	// The sections the previous hop may have reached (hop_scope.ts); undefined
 	// before the first hop, which starts from the search's own sections.
 	let admitted: string[] | undefined;
+	// The previous hop's subdatum floor (component_key.ts): what the read path
+	// floors under the hop component; undefined before the first hop.
+	let floor: HopFloor | undefined;
 	for (let index = 1; index < path.length; index++) {
 		const step = path[index] as { section_tipo?: string; component_tipo?: string };
 		const hopComponent = (path[index - 1] as { component_tipo?: string }).component_tipo;
@@ -334,7 +356,7 @@ export async function buildJoinChain(
 		// The two purposes emit DIFFERENT joins over the same path (fanned vs
 		// collapsed), so they must never dedup into each other in the assembler's
 		// alias-keyed join sink — one namespace each.
-		const joinAlias = `${purpose === 'order' ? 'o' : 'j'}_${aliasChain.join('_')}`;
+		const joinAlias = joinAliasOf(purpose, aliasChain);
 		const relationAlias = `rel_${joinAlias}`;
 		// The jsonb locator itself: the lateral's own row in the 'filter' shape, a
 		// single projected column in the collapsed 'order' one.
@@ -355,12 +377,9 @@ export async function buildJoinChain(
 			// This step's OWN component: the leaf component on the last step, the
 			// next hop's relation component on an intermediate one — both are read
 			// through this alias, so both need the grant.
-			const frontierStep = {
-				sectionTipo: stepSection,
-				...(step.component_tipo === undefined ? {} : { componentTipo: step.component_tipo }),
-				table: stepTable,
-			};
-			if (!(await frontierComponentAllowed(scope, frontierStep))) {
+			const sourceSections = admitted ?? firstHopSources(scope, path);
+			floor = hopFloorOf(scope, hopComponent, sourceSections, index === 1, floor);
+			if (!(await searchComponentReadable(scope, stepSection, step.component_tipo, floor))) {
 				authorized = false;
 				noteFrontierRefusal(scope, {
 					surface: scope.surface,
@@ -375,11 +394,12 @@ export async function buildJoinChain(
 			// predicate — never "whatever section a locator names".
 			const hopScope = await hopScopeClause(scope, {
 				hopComponent,
-				sourceSections: admitted ?? firstHopSources(scope, path),
+				sourceSections,
 				stepSection,
 				stepComponent: step.component_tipo,
 				stepTable,
 				alias: joinAlias,
+				hopFloor: floor,
 			});
 			admitted = hopScope.admitted;
 			const predicate = hopScope.clause;
@@ -408,7 +428,7 @@ export async function buildJoinChain(
 		previousAlias = joinAlias;
 		lastTable = stepTable;
 	}
-	return { joins, lastAlias: previousAlias, lastTable, authorized, hops, admitted };
+	return { joins, lastAlias: previousAlias, lastTable, authorized, hops, admitted, floor };
 }
 
 const BOOLEAN_OPERATORS: ReadonlySet<string> = new Set(['$and', '$or', '$not', '$nand', '$nor']);
@@ -566,6 +586,8 @@ interface LeafPlacement {
 	 * ADMITTED sections on a multi-hop one; undefined = no key (internal).
 	 */
 	keyedSections?: readonly string[];
+	/** The last hop's subdatum floor (multi-hop only) — the relation leaf's key admits it too. */
+	keyFloor?: HopFloor | undefined;
 }
 
 /** The locators of a relation/function leaf; null = malformed legacy key (contributes nothing). */
@@ -599,6 +621,7 @@ async function conformRelationLeaf(
 		at.scope,
 		at.keyedSections,
 		at.leafTable,
+		at.keyFloor,
 	);
 	const result = fragmentResult(
 		`(${at.leafAlias}.section_tipo, ${at.leafAlias}.section_id) IN ` +
@@ -617,10 +640,10 @@ async function conformRelationLeaf(
  * filtered, and sorted, her OWN records by test162's hidden values: contains,
  * `==`, begins-with and `$not` are the SEC-02 prefix oracle again, one hop
  * shorter. The root step is now keyed by the SAME component key as a hop
- * (`frontierComponentAllowed` — identity path tipos and globally visible tables
- * exempt), OR the search surface's standing grants (`searchSurfaceGrants`: the
- * section-info metadata components, the thesaurus template), OR the subdatum
- * read floor.
+ * (component_key.ts searchComponentReadable — the grant, identity path tipos
+ * and dd153 exempt, NO table exemption since SEARCH-ACL 2026-11-27), OR the
+ * search surface's standing grants (`searchSurfaceGrants`: the section-info
+ * metadata components, the thesaurus template), OR the subdatum read floor.
  *
  * BOUND TO THE ROW'S OWN SECTION, NEVER TO A DECLARATION: the verdict is asked
  * of each MAIN section — the SQO's own `section_tipo` list, which the assembler
@@ -666,49 +689,23 @@ async function rootStepKey(
 	scope: SqlFrontierScope,
 	mains: readonly string[],
 	path: readonly PathStep[],
-	table: string,
 ): Promise<RootVerdict> {
 	const root: PathStep = path[0] ?? {};
 	const componentTipo = root.component_tipo;
 	if (componentTipo === undefined) return ROOT_ALL; // no component read at the root
-	const granted = await grantedSections(scope, mains, componentTipo, table);
+	const granted = await grantedSections(scope, mains, componentTipo);
 	return rootVerdict(scope, root.section_tipo, componentTipo, mains, granted);
 }
 
-/**
- * THE ONE COMPONENT READING of the SEC-1 keys, per (section, component): the
- * subdatum read floor, the search surface's standing grants, or the frontier's
- * component key (identity tipos + globally visible tables exempt).
- *
- * A SCOPED floor (owner decisions (h) / (i) — security/frontier_scope.ts
- * exclusiveFloorVerdict) decides the sections it opened ALONE: there the
- * writer component's filter pairs are the whole answer, with no fallback to
- * the standing grants or a stray per-tipo profile grant.
- */
-async function componentReadable(
-	scope: SqlFrontierScope,
-	sectionTipo: string,
-	componentTipo: string,
-	table: string,
-): Promise<boolean> {
-	const scoped = exclusiveFloorVerdict(scope.readFloor, sectionTipo, componentTipo);
-	if (scoped !== null) return scoped;
-	if (scope.readFloor?.has(`${sectionTipo}_${componentTipo}`) === true) return true;
-	if (searchSurfaceGrants(sectionTipo, componentTipo)) return true;
-	return frontierComponentAllowed(scope, { sectionTipo, componentTipo, table });
-}
-
-/** The sections among `sections` on which the component is readable. */
+/** The sections among `sections` on which the component is readable (THE search key, component_key.ts). */
 async function grantedSections(
 	scope: SqlFrontierScope,
 	sections: readonly string[],
 	componentTipo: string,
-	table: string,
 ): Promise<string[]> {
 	const granted: string[] = [];
 	for (const sectionTipo of sections) {
-		if (await componentReadable(scope, sectionTipo, componentTipo, table))
-			granted.push(sectionTipo);
+		if (await searchComponentReadable(scope, sectionTipo, componentTipo)) granted.push(sectionTipo);
 	}
 	return granted;
 }
@@ -744,11 +741,10 @@ function rootVerdict(
 export async function rootOrderStepAllowed(
 	scope: SqlFrontierScope,
 	path: readonly { section_tipo?: string; component_tipo?: string }[],
-	table: string,
 ): Promise<boolean> {
 	const mains = keyedMains(scope);
 	if (mains === undefined) return true;
-	return (await rootStepKey(scope, mains, path, table)).kind === 'all';
+	return (await rootStepKey(scope, mains, path)).kind === 'all';
 }
 
 /** A SQL fragment restricting the ROW to the granted sections (validated tipos, bound). */
@@ -774,6 +770,7 @@ const relationComponentsCache = createOntologyCache<string, readonly string[]>()
 async function relationComponentsOf(sectionTipo: string): Promise<readonly string[]> {
 	const cached = relationComponentsCache.get(sectionTipo);
 	if (cached !== undefined) return cached;
+	const generation = currentOntologyGeneration();
 	const { getSectionRealTipo } = await import('../ontology/resolver.ts');
 	const realTipo = await getSectionRealTipo(sectionTipo);
 	const roots = realTipo === sectionTipo ? [sectionTipo] : [realTipo, sectionTipo];
@@ -783,7 +780,7 @@ async function relationComponentsOf(sectionTipo: string): Promise<readonly strin
 	}
 	for (const tipo of await metadataRelationTipos()) tipos.add(tipo);
 	const list = Object.freeze([...tipos]);
-	relationComponentsCache.set(sectionTipo, list);
+	memoizeAtGeneration(relationComponentsCache, sectionTipo, list, generation);
 	return list;
 }
 
@@ -848,12 +845,21 @@ async function relationLeafComponentKey(
 	table: string,
 	locator: RelationLeafLocator,
 	sink: RelationLeafSink,
+	hopFloor: HopFloor | undefined,
 ): Promise<string | null> {
 	const perSection: [string, string | null][] = [];
 	for (const sectionTipo of keyedSections) {
 		perSection.push([
 			sectionTipo,
-			await sectionFromComponentCondition(scope, sectionTipo, table, locator, sink),
+			await sectionFromComponentCondition(
+				scope,
+				sectionTipo,
+				table,
+				locator,
+				sink,
+				false,
+				hopFloor,
+			),
 		]);
 	}
 	return combineSectionConditions(perSection, sink);
@@ -869,21 +875,28 @@ async function relationLeafComponentKey(
  * key) through — and only while no unrelated component happens to be hidden.
  * read_raw's harvest asks each key its own grant, so such a key is never read
  * by a non-admin; the allowlist gives the same answer. The global-admin and
- * globally-visible exemptions are the caller's / unchanged.
+ * dd153 (projects) exemptions are the caller's / unchanged.
+ *
+ * THE COMPONENT KEY IS THE SEARCH KEY (component_key.ts, SEARCH-ACL
+ * 2026-11-27): no TABLE exemption — a thesaurus / langs / tools / notes owner
+ * is keyed by the grant (or `hopFloor`, the last hop's subdatum floor) like
+ * any other, as read_raw's per-key grant reads it. `_table` stays in the
+ * signature for the callers' symmetry; the key does not read it.
  */
 export async function sectionFromComponentCondition(
 	scope: SqlFrontierScope,
 	sectionTipo: string,
-	table: string,
+	_table: string,
 	locator: RelationLeafLocator,
 	sink: RelationLeafSink,
 	allowlistAlways = false,
+	hopFloor?: HopFloor,
 ): Promise<string | null> {
 	const explicit = locator.find(([column]) => column === 'from_component_tipo');
-	if (explicit !== undefined) return explicitFromKey(scope, sectionTipo, table, explicit[2]);
-	if (frontierSectionIsGloballyVisible(sectionTipo, table)) return '';
+	if (explicit !== undefined) return explicitFromKey(scope, sectionTipo, explicit[2], hopFloor);
+	if (frontierSectionIsGloballyVisible(sectionTipo)) return '';
 	const all = await relationComponentsOf(sectionTipo);
-	const granted = await grantedComponents(scope, sectionTipo, all, table);
+	const granted = await grantedComponents(scope, sectionTipo, all, hopFloor);
 	if (granted.length === all.length) {
 		// Nothing hidden: "any" is unchanged — or, keyed, exactly the declared ones.
 		if (!allowlistAlways) return '';
@@ -935,10 +948,10 @@ export function combineSectionConditions(
 async function explicitFromKey(
 	scope: SqlFrontierScope,
 	sectionTipo: string,
-	table: string,
 	componentTipo: string,
+	hopFloor: HopFloor | undefined,
 ): Promise<string | null> {
-	if (await componentReadable(scope, sectionTipo, componentTipo, table)) return '';
+	if (await searchComponentReadable(scope, sectionTipo, componentTipo, hopFloor)) return '';
 	noteFrontierRefusal(scope, {
 		surface: scope.surface,
 		door: scope.door,
@@ -954,11 +967,11 @@ async function grantedComponents(
 	scope: SqlFrontierScope,
 	sectionTipo: string,
 	components: readonly string[],
-	table: string,
+	hopFloor: HopFloor | undefined,
 ): Promise<string[]> {
 	const granted: string[] = [];
 	for (const componentTipo of components) {
-		if (await componentReadable(scope, sectionTipo, componentTipo, table)) {
+		if (await searchComponentReadable(scope, sectionTipo, componentTipo, hopFloor)) {
 			granted.push(componentTipo);
 		}
 	}
@@ -1017,6 +1030,7 @@ async function relationLeafConditions(
 	scope: SqlFrontierScope | undefined,
 	keyedSections: readonly string[] | undefined,
 	table: string,
+	hopFloor: HopFloor | undefined,
 ): Promise<string[]> {
 	let tokenIndex = 0;
 	const sink: RelationLeafSink = {
@@ -1028,13 +1042,41 @@ async function relationLeafConditions(
 	};
 	const conditions: string[] = [];
 	for (const locator of locators) {
-		const componentKey =
-			scope === undefined || keyedSections === undefined
-				? ''
-				: await relationLeafComponentKey(scope, keyedSections, table, locator, sink);
+		const componentKey = await locatorComponentKey(
+			locator,
+			scope,
+			keyedSections,
+			table,
+			sink,
+			hopFloor,
+		);
 		conditions.push(locatorCondition(locator, componentKey, sink));
 	}
 	return conditions;
+}
+
+/**
+ * One locator's component key ('' = none applies), or null when the locator
+ * is refused — by the SEC-1 key, or by the int4 law (RCX-277, int4_id.ts): an
+ * id no int4 column can hold names no row, so the locator is FALSE and nothing
+ * is bound (`::int` would 22003 the search).
+ */
+async function locatorComponentKey(
+	locator: RelationLeafLocator,
+	scope: SqlFrontierScope | undefined,
+	keyedSections: readonly string[] | undefined,
+	table: string,
+	sink: RelationLeafSink,
+	hopFloor: HopFloor | undefined,
+): Promise<string | null> {
+	if (!locatorIdsFitInt4(locator)) return null;
+	if (scope === undefined || keyedSections === undefined) return '';
+	return relationLeafComponentKey(scope, keyedSections, table, locator, sink, hopFloor);
+}
+
+/** Every `int` field of a relation-leaf locator fits an int4 id column. */
+function locatorIdsFitInt4(locator: RelationLeafLocator): boolean {
+	return locator.every(([, cast, value]) => cast !== 'int' || fitsInt4Id(Number(value)));
 }
 
 /** One locator's bound tuple (+ its component key), or `(1=0)` when refused. */
@@ -1089,7 +1131,7 @@ async function conformKeyedLeaf(
 	table: string,
 	{ scope, mains }: { scope: SqlFrontierScope; mains: readonly string[] },
 ): Promise<ConformedFilter> {
-	const verdict = await rootStepKey(scope, mains, path, table);
+	const verdict = await rootStepKey(scope, mains, path);
 	if (verdict.kind === 'none') return refusedRootLeaf();
 	const conformed = await conformLeafBody(leaf, alias, table, scope);
 	return verdict.kind === 'some' ? rowKeyedLeaf(conformed, alias, verdict.sections) : conformed;
@@ -1192,8 +1234,10 @@ async function conformLeafBody(
 	let leafAlias = alias;
 	let leafTable = table;
 	let plan: DeepChainPlan | null = null;
-	// The last hop's admitted sections: they key a relation leaf's from_component_tipo.
+	// The last hop's admitted sections (and its subdatum floor): they key a
+	// relation leaf's from_component_tipo.
 	let admitted: readonly string[] | undefined;
+	let keyFloor: HopFloor | undefined;
 	if (path.length > 1) {
 		const chain = await buildJoinChain(
 			path as { section_tipo?: string; component_tipo?: string }[],
@@ -1226,6 +1270,7 @@ async function conformLeafBody(
 		}
 		plan = { mainAlias: alias, hops: chain.hops };
 		admitted = chain.admitted;
+		keyFloor = chain.floor;
 		leafAlias = chain.lastAlias;
 		leafTable = chain.lastTable;
 	}
@@ -1266,6 +1311,7 @@ async function conformLeafBody(
 			plan,
 			scope,
 			keyedSections: relationKeySections(scope, path, admitted),
+			keyFloor,
 		});
 	}
 
@@ -1319,6 +1365,9 @@ async function conformLeafBody(
 		// the leaf is the driving set, gets its own prefiltered twin below.
 		searchStoreCovered:
 			column === 'string' && plan === null ? await searchStoreCovers(leafTable) : false,
+		// A SHALLOW leaf's own sub-selects read the ROW's table — one per UNION
+		// branch, bound by the assembler (RCX-278); a deep leaf reads its hop's.
+		...(plan === null ? { fromTable: BRANCH_TABLE_TOKEN } : {}),
 	};
 
 	// Builder dispatch by descriptor facet (S2-26): relation-column models go
@@ -1374,10 +1423,20 @@ async function conformLeafBody(
 		return FAMILY_BUILDERS[family](q, qOperator, qSplit, builderContext, opts);
 	};
 
+	// '!!' (duplicated), shallow AND deep alike: the aggregate reads the leaf's
+	// table restricted by the caller's record predicate for the leaf's section,
+	// so a record the caller may not see never makes a visible one a
+	// "duplicate" (R = the visible records; RCX-128/131 — the shallow shape once
+	// aggregated over every record of the table, a cross-project value oracle).
+	const posOpts = await duplicateAggregateOpts(scope, builderFamily, leaf, {
+		sectionTipo: lastStep.section_tipo ?? '',
+		table: leafTable,
+		aggTable: context.fromTable ?? leafTable,
+	});
 	if (plan === null) {
 		return {
 			kind: 'leaf',
-			fragment: await run(leaf.q, leaf.q_operator ?? null, leaf.q_split === true),
+			fragment: await run(leaf.q, leaf.q_operator ?? null, leaf.q_split === true, posOpts),
 		};
 	}
 	// The reversed shape makes the leaf the DRIVING set, so the search-store
@@ -1385,24 +1444,63 @@ async function conformLeafBody(
 	const prefilter =
 		builderFamily === 'string' && column === 'string' && (await searchStoreCovers(leafTable));
 	const classify = await classifierFor(model, isRelation, builderFamily);
-	// '!!' (duplicated) over a deep path: the aggregate reads the LAST step
-	// table restricted by that hop's record ACL, so a record the caller may not
-	// see never makes a visible one a "duplicate" (R = the visible records).
-	const aggAcl =
-		scope !== undefined && (builderFamily === 'string' || builderFamily === 'json')
-			? await scope.recordPredicate({
-					sectionTipo: lastStep.section_tipo ?? '',
-					table: leafTable,
-					alias: DUPLICATE_AGGREGATE_ALIAS,
-				})
-			: '';
-	const posOpts: BuilderOpts | undefined =
-		aggAcl === '' ? undefined : { aggTable: leafTable, aggAcl: () => aggAcl };
 	return deepLeaf(leaf, plan, componentTipo, builderFamily, classify, run, prefilter, posOpts);
+}
+
+/**
+ * A join hop's alias: `<j|o>_<depth>_<digest of the path so far>` (RCX-285).
+ * The raw concatenated chain past Postgres' 63-byte identifier limit was
+ * TRUNCATED, so two hops of a deep path collapsed to one name (42712); a
+ * bounded digest keeps what the chain gave — the same path, the same alias
+ * (dedup across clauses) — at a fixed length.
+ */
+function joinAliasOf(purpose: string, aliasChain: readonly string[]): string {
+	const digest = new Bun.CryptoHasher('sha256').update(aliasChain.join('|')).digest('hex');
+	return `${purpose === 'order' ? 'o' : 'j'}_${aliasChain.length}_${digest.slice(0, 16)}`;
 }
 
 /** The duplicate aggregate's own alias (types.ts aggAclClause). */
 const DUPLICATE_AGGREGATE_ALIAS = 'm2';
+
+/**
+ * The '!!' duplicate aggregate's record restriction (BuilderOpts aggAcl): the
+ * caller's record predicate for the leaf's section over the leaf's table,
+ * asked of the frontier scope (sql_assembler buildPathScope → recordPredicate:
+ * projects + user-records ACL). undefined when there is nothing to restrict —
+ * an internal search (no scope), a family without '!!', or a caller the
+ * predicate leaves unscoped (global admin) — so those sentences are
+ * byte-identical to the unrestricted aggregate.
+ */
+async function duplicateAggregateOpts(
+	scope: SqlFrontierScope | undefined,
+	builderFamily: string | undefined,
+	leaf: { q?: unknown; q_operator?: string | null },
+	at: { sectionTipo: string; table: string; aggTable: string },
+): Promise<BuilderOpts | undefined> {
+	if (scope === undefined || !isDuplicateLeaf(builderFamily, leaf)) return undefined;
+	const aggAcl = await scope.recordPredicate({
+		sectionTipo: at.sectionTipo,
+		table: at.table,
+		alias: DUPLICATE_AGGREGATE_ALIAS,
+	});
+	return aggAcl === '' ? undefined : { aggTable: at.aggTable, aggAcl: () => aggAcl };
+}
+
+/** The builder families whose '!!' reads a duplicate aggregate (string, json). */
+const DUPLICATE_FAMILIES: ReadonlySet<string> = new Set(['string', 'json']);
+
+/**
+ * A '!!' leaf of a duplicate-aggregate family. Asked FIRST: the record
+ * predicate binds placeholders, and a value bound for a sentence that never
+ * names it is an untyped parameter.
+ */
+function isDuplicateLeaf(
+	builderFamily: string | undefined,
+	leaf: { q?: unknown; q_operator?: string | null },
+): boolean {
+	if (builderFamily === undefined || !DUPLICATE_FAMILIES.has(builderFamily)) return false;
+	return effectiveOf(leaf.q, leaf.q_operator ?? null).startsWith('!!');
+}
 
 /** A leaf's builder runner (conformLeaf's `run`). */
 type LeafRunner = (
@@ -1593,6 +1691,10 @@ export async function conformFilter(
 		const { conformReferencedBy } = await import('./builders/builder_referenced_by.ts');
 		return conformReferencedBy(filter, alias, scope, depth);
 	}
+	// Its inverse twin, `references` (WC-2026-12-05-search-references-leaf):
+	// pathless too, so routed here for the same reason. Static: the builder
+	// reaches this module through a type import only (no cycle to break).
+	if (isReferencesLeaf(filter)) return conformReferences(filter, alias, scope);
 	// Leaf (has a path).
 	return conformLeaf(filter as SqoFilterLeaf, alias, table, scope);
 }

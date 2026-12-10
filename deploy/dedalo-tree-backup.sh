@@ -42,6 +42,14 @@
 #
 #     dedalo-tree-backup.sh --dest <directory> --label <what> \
 #         [--source <path> | --source-key <KEY>] [--keep <n>] [--exclude <pattern>]
+#         [--pid-lock]
+#
+# --pid-lock skips the flock(1) half of the lock even where flock exists (see
+# ONE RUN PER DESTINATION below), so a gate can drive the lock directory alone.
+# It is a test seam, not a tuning knob: no shipped or installer-rendered unit
+# passes it, and a --pid-lock run and a flock run still exclude each other on one
+# --dest, because every mode takes the same lock directory
+# (test/unit/tree_backup_pid_lock_native.test.ts gates both).
 #
 # --source-key names an env key to read the source from (with the same TS-native →
 # PHP-alias fallback the engine uses), so the unit reads as the mapping it is and
@@ -59,6 +67,7 @@ SOURCE=''
 SOURCE_KEY=''
 KEEP=14
 EXCLUDES=''
+LOCK_MODE=auto
 
 fail() {
 	echo "dedalo-tree-backup${LABEL:+ [$LABEL]}: $*" >&2
@@ -73,6 +82,7 @@ while [ "$#" -gt 0 ]; do
 	--source-key) SOURCE_KEY=${2:-}; shift 2 ;;
 	--keep) KEEP=${2:-}; shift 2 ;;
 	--exclude) EXCLUDES="$EXCLUDES $2"; shift 2 ;;
+	--pid-lock) LOCK_MODE=pid; shift ;;
 	*) fail "unknown argument '$1'" ;;
 	esac
 done
@@ -119,6 +129,101 @@ command -v rsync >/dev/null 2>&1 || fail "rsync is not installed; refusing to ha
 
 mkdir -p "$DEST" || fail "cannot create the destination '$DEST'"
 
+# ONE RUN PER DESTINATION (W8 review2 #6/#7). The nightly unit and a by-hand run
+# against the same --dest would otherwise interleave: the stale-tree sweep below
+# would delete the other run's live work tree, and a gutted tree could be promoted
+# as a complete generation. A held lock is a loud refusal, never a wait.
+#
+# THE lock, in every mode, is a lock DIRECTORY `.tree-backup.lock.d`, because
+# mkdir(2) is atomic on every filesystem a backup lands on: exactly one of any
+# number of concurrent takers creates it (W8 review3 #5/#6/#8). It holds `pid`,
+# its owner's pid. ONE object for every mode (W8b review3 #5/#12): a flock run and
+# a --pid-lock run once locked two different paths and walked past each other.
+#
+# flock(1), where the host has it (util-linux, busybox) and --pid-lock is not
+# given, is taken FIRST on `.tree-backup.lock`, and the run marks its lock
+# directory `mode` = flock. Under the flock, a lock directory marked flock is
+# stale by construction — its run would still hold the flock if it were alive —
+# so it is taken over whatever its pid now names (the kernel's auto-release,
+# pid reuse included). So is, under the flock, an EMPTY lock directory (no pid,
+# no mode) more than a minute old (`find -mmin +1`): a run killed between its
+# mkdir and its first write (W8b review4 #3). The only live taker that can show
+# an empty directory is a --pid-lock run in that same microsecond window, never
+# a minute long; a FRESH empty one is refused. Not a rename-into-place: neither
+# POSIX mv nor the macOS one can rename a directory onto a path and fail if it
+# exists (mv moves INTO an existing directory), and rename(2) silently replaces
+# an EMPTY directory — a --pid-lock taker's, mid-write. Any other holder is
+# judged by its pid:
+#  - Held: the holder counts as ALIVE unless `kill -0` affirmatively says "No
+#    such process". EPERM (a live run of ANOTHER user, e.g. the root unit against
+#    an operator's by-hand run) is alive. An empty or unreadable `pid` (a taker
+#    between its mkdir and its write) is alive too: refuse, never guess (the one
+#    exception: the minute-old empty directory under the flock, above — "empty"
+#    meaning no pid or mode file with a byte in it, by size, so an unreadable pid
+#    file still names a holder).
+#  - Stale takeover is serialised by a mutex INSIDE that stale lock: `takeover/`.
+#    Whoever creates it re-reads the pid; if it is still the dead one, nobody else
+#    can remove that lock (its owner is dead; every other taker is refused by the
+#    takeover mutex), so it is renamed aside and the lock retaken with a fresh
+#    mkdir that, again, exactly one taker wins. Never an `rm -f` of a path someone
+#    else may have just re-created.
+#  - The EXIT trap removes the lock only while it still names this run.
+LOCK="$DEST/.tree-backup.lock.d"
+FLOCKED=0
+if [ "$LOCK_MODE" = auto ] && command -v flock >/dev/null 2>&1; then
+	FLOCK_FILE="$DEST/.tree-backup.lock"
+	exec 9>>"$FLOCK_FILE" || fail "cannot open the lock '$FLOCK_FILE'"
+	flock -n 9 || fail "another tree backup is running into '$DEST' (it holds '$FLOCK_FILE'); NOTHING was copied by this run"
+	FLOCKED=1
+fi
+# 0 = the pid is alive or cannot be proven dead; 1 = it is dead.
+holder_alive() {
+	case "$1" in
+	'' | *[!0-9]*) return 0 ;;
+	esac
+	said=$( (LC_ALL=C; export LC_ALL; kill -0 "$1") 2>&1) && return 0
+	case "$said" in
+	*'o such process'*) return 1 ;;
+	esac
+	return 0
+}
+take_lock() {
+	mkdir "$LOCK" 2>/dev/null || return 1
+	if [ "$FLOCKED" = 1 ]; then
+		echo flock >"$LOCK/mode" || { rm -rf "$LOCK"; fail "cannot write '$LOCK/mode'"; }
+	fi
+	echo "$$" >"$LOCK/pid" || { rm -rf "$LOCK"; fail "cannot write '$LOCK/pid'"; }
+}
+if ! take_lock; then
+	holder=$(cat "$LOCK/pid" 2>/dev/null || true)
+	held_mode=$(cat "$LOCK/mode" 2>/dev/null || true)
+	if [ "$FLOCKED" = 1 ] && [ "$held_mode" = flock ]; then
+		: # left by a flock-mode run that no longer holds the flock: dead
+	elif [ "$FLOCKED" = 1 ] && [ ! -s "$LOCK/pid" ] && [ ! -s "$LOCK/mode" ] &&
+		[ -n "$(find "$LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+		# empty for over a minute, under the flock: killed between mkdir and write.
+		# Judged by SIZE, never by what cat read: an unreadable pid file reads as
+		# empty but names a holder (W8b review5 #3)
+		:
+	elif holder_alive "$holder"; then
+		fail "another tree backup (pid ${holder:-unknown}) is running into '$DEST' (it holds '$LOCK'); NOTHING was copied by this run. If no such run exists, remove '$LOCK' by hand"
+	fi
+	mkdir "$LOCK/takeover" 2>/dev/null ||
+		fail "another run is taking over the stale lock '$LOCK' (pid ${holder:-unknown} is dead); NOTHING was copied by this run. If '$LOCK/takeover' outlives every run, remove '$LOCK' by hand"
+	now=$(cat "$LOCK/pid" 2>/dev/null || true)
+	if [ "$now" != "$holder" ]; then
+		rmdir "$LOCK/takeover" 2>/dev/null
+		fail "the lock '$LOCK' changed hands while this run inspected it; NOTHING was copied by this run"
+	fi
+	aside="$DEST/.tree-backup.lock.stale.$$"
+	mv "$LOCK" "$aside" || fail "could not set the stale lock '$LOCK' aside"
+	rm -rf "$aside"
+	echo "dedalo-tree-backup${LABEL:+ [$LABEL]}: took over the lock of dead pid ${holder:-unknown}"
+	take_lock || fail "another tree backup took '$LOCK' first; NOTHING was copied by this run"
+fi
+trap '[ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$LOCK"' EXIT
+trap 'exit 1' INT TERM HUP
+
 # The newest existing generation, by name — the names are timestamps, so the
 # lexical order IS the chronological one. It becomes --link-dest, and it is read
 # before anything is written so a failed run cannot change what the next one links
@@ -137,7 +242,13 @@ if [ -e "$TARGET" ]; then
 	fail "generation '$TARGET' already exists — refusing to write over a copy that is already made"
 fi
 
-rm -rf "$WORK"
+# RCX-247: an earlier failed run left its .incomplete_ tree as evidence (one, the
+# newest failure's: each run removes the previous one here). Safe only because
+# this run holds the destination's lock: no other run is alive to own one. Never a
+# generation name, so a finished generation is never touched.
+for stale in "$DEST"/.incomplete_*; do
+	[ -d "$stale" ] && rm -rf "$stale"
+done
 
 set -- --archive --delete --delete-excluded
 for pattern in $EXCLUDES; do
@@ -155,7 +266,7 @@ rsync "$@" "$SOURCE/" "$WORK/"
 code=$?
 if [ "$code" -ne 0 ]; then
 	# The incomplete tree is kept, under its .incomplete_ name: it is evidence, and
-	# it is never mistaken for a generation. The next run removes its own.
+	# it is never mistaken for a generation. The next run removes it.
 	fail "rsync exited $code — '$WORK' is INCOMPLETE and was not promoted to a generation"
 fi
 

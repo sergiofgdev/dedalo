@@ -75,7 +75,13 @@ Several independent caps keep a single request (or a flood of them) from monopol
 | Related rows per cell | `50` ids (`MAX_RESOLVE_ROWS`, silently truncated) | — |
 | Resolve-map keys | `10` columns per request (`MAX_RESOLVE_KEYS`) | request `resolve_*` param |
 | Database statements per request | `500` (`MAX_QUERIES_PER_REQUEST`) → `429` | — |
+| Rows read per request | `20000` (`MAX_ROWS_PER_REQUEST`) → `413` | — |
+| Data read per request | ~32 MB (`MAX_RESULT_BYTES_PER_REQUEST`, estimated from the rows) → `413` | — |
+| Rows per resolve statement | related ids × `32` (`MAX_RESOLVE_ROWS_PER_ID`) | — |
+| Resolve target column | one record per id: on a column that is not alone a unique index the last match (highest `section_id`) wins, reported in `notices` (one per value, at most 50, then a count) and logged | request `resolve_relations` |
+| MCP JSON-RPC batch | `20` messages, one rate-limit token each, run one at a time | — |
 | Request timeout | `REQUEST_TIMEOUT_MS`, default `10000` | env var |
+| Statement timeout | `DB_STATEMENT_TIMEOUT_MS`, default `10000` (MariaDB `max_statement_time`) | env var |
 
 Every one of these is declared **once**, in `src/validators.ts` / `src/constants.ts`, and parsed by
 **both** entry layers — the REST routes and the MCP tools — then clamped again at the SQL boundary.
@@ -85,7 +91,10 @@ their own unbounded `limit`, so an agent could request an entire table.
 Over a bound is a `400`, never a silent clamp (the one deliberate exception is the per-cell id list,
 which is data the caller did not write). Asking for more work than one request may buy — page size ×
 resolve keys × related rows × depth — is a `429` from the per-request query budget, which is counted
-where statements are actually issued:
+where statements are actually issued. The same budget also counts what the statements RETURN —
+rows and their estimated size, charged where every result set is read — and a request past either
+is a `413` (`response-too-large`) before its body is built. A `/batch` envelope and an MCP `POST`
+share one allowance across all their queries:
 
 ```json
 {
@@ -99,10 +108,15 @@ where statements are actually issued:
 A `POST /batch` envelope shares ONE budget with its sub-queries — re-entering the router does not
 buy a fresh one.
 
-`REQUEST_TIMEOUT_MS` races the whole handler: if a request is still running after the deadline it returns `504`. Every query runs inside a request, so this is the bound that caps a slow statement's blast radius. Setting `REQUEST_TIMEOUT_MS=0` disables the race (the MCP streaming endpoint is always exempt so long-lived agent sessions are not cut off).
+`REQUEST_TIMEOUT_MS` races the whole handler: if a request is still running after the deadline it returns `504`. A race can only abandon a handler, not cancel it, so the deadline also reaches the database: every statement is sent with a MariaDB `max_statement_time` of the smaller of `DB_STATEMENT_TIMEOUT_MS` and what is left of the request, and no statement is sent once the deadline has passed. A slow statement (a FULLTEXT search, an unindexed filter) is therefore killed when its client gets the `504`, and its connection returns to the pool. A statement MariaDB kills answers the same `504`.
+
+The MCP streaming endpoint is always exempt from the race, so long-lived agent sessions are not cut off; there `DB_STATEMENT_TIMEOUT_MS` alone bounds each statement a tool sends. Setting either variable to `0` disables that bound; with both at `0` nothing limits a statement.
 
 ```env
-REQUEST_TIMEOUT_MS=10000   # ms, bounds the whole request; 0 = disabled
+# ms, bounds the whole request; 0 = disabled
+REQUEST_TIMEOUT_MS=10000
+# ms, bounds each statement (MariaDB max_statement_time); 0 = disabled
+DB_STATEMENT_TIMEOUT_MS=10000
 ```
 
 Requesting more than the page cap is a validation error, not a silent clamp:
@@ -138,11 +152,31 @@ A timed-out request returns the standard problem body with status `504`:
 
 ## Rate limiting
 
-Every request is metered by a **token bucket per client IP**. Each bucket starts full with `RATE_LIMIT_RPM` tokens (default `100`); one token is spent per request and the bucket refills to its maximum every 60-second window. When a bucket is empty the request is rejected with `429 Too Many Requests`.
+Every request is metered by a **token bucket per client**. Each bucket starts full with `RATE_LIMIT_RPM` tokens (default `100`); one token is spent per request and the bucket refills to its maximum every 60-second window. When a bucket is empty the request is rejected with `429 Too Many Requests`.
 
 ```env
-RATE_LIMIT_RPM=100   # requests per minute per IP
+# requests per minute per client
+RATE_LIMIT_RPM=100
+# an IPv6 client is its /64 network
+RATE_LIMIT_IPV6_PREFIX=64
+# most clients metered at once
+RATE_LIMIT_MAX_BUCKETS=100000
 ```
+
+A client is an IPv4 address, or an IPv6 **network**: every address in the same `/64`
+(`RATE_LIMIT_IPV6_PREFIX`) shares one bucket. An IPv6 site is given at least a `/64`, so its owner
+can use a new address for every request at no cost; one bucket per address would give each of
+those requests a fresh quota. Spellings of one address (zero-padded, compressed, upper case, with a
+`%zone`, or an IPv4 client reported as `::ffff:a.b.c.d`) are one bucket.
+
+The number of buckets is capped (`RATE_LIMIT_MAX_BUCKETS`). When the cap is reached, clients that do
+not yet have a bucket share **one** overflow bucket until room is freed; clients that already have a
+bucket keep it for as long as they send at least one request per minute. A bucket can be reclaimed
+once its client has sent nothing for a full minute, because it would have refilled to full anyway.
+A new client at the cap takes the slot of the client idle the longest, if that client has been idle
+for a minute; otherwise it uses the overflow bucket. A sweep every minute also frees idle buckets.
+A flood of new addresses can therefore neither grow the server's memory, nor earn a quota per
+address, nor push an active client out of its bucket.
 
 !!! note "A batch costs one token per sub-query"
     `POST /batch` runs up to 20 queries in a single HTTP request, so it is charged for **all of

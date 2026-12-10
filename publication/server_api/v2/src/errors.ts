@@ -57,21 +57,12 @@ export class ValidationError extends ApiError {
 }
 
 /**
- * MariaDB errno 1146 (no such table) on a table the API names itself (publication_schema,
- * the AV_* join tables): this publication simply lacks the feature — the client's 400,
- * never a 500. Bun's MySQLError carries the server's number in `errno`.
+ * MariaDB errno 1146 (no such table) on a table the API names itself (publication_schema):
+ * this publication simply lacks the feature — the client's 400, never a 500. Bun's
+ * MySQLError carries the server's number in `errno`.
  */
 export function isNoSuchTableError(error: unknown): boolean {
   return error instanceof Error && (error as { errno?: number }).errno === 1146;
-}
-
-/**
- * 1146 or 1054 (unknown column) on a join whose every name comes from configuration (the
- * AV_* keys): the publication does not have the tables in the shape the feature expects —
- * a numismatic database may well have an `audiovisual` table without an `image` column.
- */
-export function isMissingTableOrColumnError(error: unknown): boolean {
-  return isNoSuchTableError(error) || (error instanceof Error && (error as { errno?: number }).errno === 1054);
 }
 
 // Only ever raised when API_KEYS is non-empty; with no keys configured the API is open by
@@ -135,6 +126,62 @@ export class BudgetExceededError extends ApiError {
   }
 }
 
+/**
+ * The request asked for more DATA than one response may carry — the per-request row or
+ * byte budget (security/request-budget.ts) ran out (RCX-115/RCX-118). Charged where rows
+ * are READ (db/pool.ts dbExecute), so the refusal comes before the body is serialised,
+ * hashed and compressed, not after the process has held it several times over.
+ *
+ * 413 Content Too Large: RFC 9110 names the request content, but no status names an
+ * over-large ANSWER, and this is the one a client will read correctly — the problem is
+ * size, and the remedy (a smaller `limit`, `fields`, fewer resolve keys, more requests) is
+ * the client's. The `type` URI is what disambiguates it from a too-large request body.
+ */
+export class ResponseTooLargeError extends ApiError {
+  constructor(detail: string) {
+    super(413, `${PROBLEM_TYPE_BASE}response-too-large`, 'Response Too Large', detail);
+    this.name = 'ResponseTooLargeError';
+  }
+}
+
+/**
+ * A text read (search, text fragments) named no column and the table has none to default to
+ * (TODO-110): no single-column FULLTEXT index, nor (fragments) a transcription column. 422,
+ * not 400: the request is well formed — the publication offers no fulltext on this table.
+ * `detail` names the table only, never a column the caller did not send.
+ */
+export class FulltextNotConfiguredError extends ApiError {
+  constructor(table: string) {
+    super(
+      422,
+      `${PROBLEM_TYPE_BASE}fulltext-not-configured`,
+      'Fulltext Not Configured',
+      `Table "${table}" has no FULLTEXT-indexed text column; fulltext is not configured on it`,
+      { table },
+    );
+    this.name = 'FulltextNotConfiguredError';
+  }
+}
+
+/**
+ * The AV endpoints asked of a publication that does not carry the AV shape: no AV_MEDIA_TABLE,
+ * or no AV_TRANSCRIPTION_COLUMN on it (a numismatic publication; one published under other
+ * names and not configured). 501: the request is well formed and the server cannot serve it
+ * HERE — the remedy is the operator's (the AV_* keys), never the caller's, so no column is blamed.
+ */
+export class AvNotConfiguredError extends ApiError {
+  constructor(mediaTable: string, transcriptionColumn: string) {
+    super(
+      501,
+      `${PROBLEM_TYPE_BASE}av-not-configured`,
+      'AV Not Configured',
+      `AV fragments are not configured on this database: it has no "${mediaTable}" table with a "${transcriptionColumn}" transcription column (AV_MEDIA_TABLE, AV_TRANSCRIPTION_COLUMN; the relations AV_TABLE, AV_INTERVIEW_MEDIA_COLUMN, AV_INTERVIEW_SPEAKER_COLUMN, AV_SPEAKER_TABLE)`,
+      { media_table: mediaTable, transcription_column: transcriptionColumn },
+    );
+    this.name = 'AvNotConfiguredError';
+  }
+}
+
 // Our fault, not the caller's. The error handler routes every *unrecognised* throw here, and
 // only echoes the underlying message in development — in production the detail is a fixed
 // string, so a driver error or a stack trace can never become part of a public response body.
@@ -146,6 +193,32 @@ export class ServiceError extends ApiError {
   }
 }
 
+/**
+ * A relation the request asked to resolve could not be read (TODO-109): a statement on an
+ * EXISTING target table failed — a driver/SQL error, a value the driver cannot decode
+ * (TODO-106). Answering 200 with the cell left raw would be a silent wrong answer (and a
+ * cacheable one), so the whole request fails. `detail` names only what the CALLER sent
+ * (the path and its target); the driver error rides `cause`, logged, never on the wire.
+ */
+export class RelationResolutionError extends ApiError {
+  constructor(public path: string, public target: string, cause: unknown) {
+    super(
+      500,
+      `${PROBLEM_TYPE_BASE}relation-resolution-failed`,
+      'Relation Resolution Failed',
+      `Could not resolve "${path}" → "${target}"`,
+      { relation: { path, target } },
+    );
+    this.name = 'RelationResolutionError';
+    this.cause = cause;
+  }
+}
+
+/** For the operator log only: a cause's stack when it has one, else the value itself. */
+export function causeText(cause: unknown): unknown {
+  return cause instanceof Error ? (cause.stack ?? cause.message) : cause;
+}
+
 // The whole request outran REQUEST_TIMEOUT_MS (middleware/timeout.ts). 504 rather than 503:
 // the race abandons the in-flight work rather than cancelling it, so from the client's point
 // of view the upstream — the database — is what failed to answer in time.
@@ -154,4 +227,20 @@ export class TimeoutError extends ApiError {
     super(504, `${PROBLEM_TYPE_BASE}timeout`, 'Gateway Timeout', detail);
     this.name = 'TimeoutError';
   }
+}
+
+/**
+ * An error that STOPS the request — the per-request query budget (429), its row/byte
+ * budget (413, RCX-115/118) or a time limit
+ * (504: a statement MariaDB killed at max_statement_time, or one refused past the request
+ * deadline; db/pool.ts). Best-effort code (the AV terms lookup) may skip what it cannot
+ * read, but never one of these; relation resolution passes them through unwrapped
+ * (resolve.service.ts asResolutionFailure). Swallowing them
+ * answers 200 with silently missing data where the documented status is 429/504
+ * (PUB-05 for the budget; RCD-26 review for the timeout).
+ */
+export function isRequestStop(error: unknown): boolean {
+  return error instanceof BudgetExceededError
+    || error instanceof ResponseTooLargeError
+    || error instanceof TimeoutError;
 }

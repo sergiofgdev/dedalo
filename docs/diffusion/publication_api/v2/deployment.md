@@ -58,21 +58,24 @@ Every variable below is read by `src/config.ts`. The **Default** column is the v
     The API opens **one connection pool per entry in `DB_NAMES`** (`src/db/pool.ts`), because a MariaDB session binds the `database` at connect time and schema queries rely on `DATABASE()`. The worst-case number of open connections is therefore `DB_NAMES.length × DB_POOL_MAX`. Size `DB_POOL_MAX` and your MariaDB `max_connections` accordingly.
 
 !!! note "Driver"
-    The API talks to MariaDB through Bun's native `Bun.sql` (`mariadb` adapter) — the same driver the Dédalo engine uses for its diffusion targets. There is no third-party database client to install. A request is bounded end to end by `REQUEST_TIMEOUT_MS` (a slow query answers `504`), which is what caps a runaway statement.
+    The API talks to MariaDB through Bun's native `Bun.sql` (`mariadb` adapter) — the same driver the Dédalo engine uses for its diffusion targets. There is no third-party database client to install. Every statement is sent with a MariaDB time limit (`max_statement_time`): the smaller of `DB_STATEMENT_TIMEOUT_MS` and what is left of the request's `REQUEST_TIMEOUT_MS`. MariaDB kills a statement that outruns it, the connection returns to the pool, and the client gets `504`.
 
 ### HTTP caching &amp; timeouts
 
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
-| `CACHE_MAX_AGE` | int (s) | `60` | `max-age` for cacheable responses. `0` emits `Cache-Control: no-cache`. Must be ≥ 0. |
-| `REQUEST_TIMEOUT_MS` | int (ms) | `10000` | Request-level timeout; a request exceeding it returns `504`. Must be ≥ 0. |
+| `CACHE_MAX_AGE` | int (s) | `60` | `max-age` for cacheable responses. `0` emits `Cache-Control: no-cache`. Must be ≥ 0. With `API_KEYS` set the directive is `private` instead of `public`, and `Vary` adds `X-API-Key`. |
+| `REQUEST_TIMEOUT_MS` | int (ms) | `10000` | Request-level timeout; a request exceeding it returns `504`, and every statement it sends is limited to the time left, so the database stops too. `0` disables it. Must be ≥ 0. |
+| `DB_STATEMENT_TIMEOUT_MS` | int (ms) | `10000` | Per-statement limit MariaDB enforces (`max_statement_time`); a statement running longer is killed and answers `504`. The only time bound on the MCP endpoint. `0` disables it. Must be ≥ 0. |
 
 ### Security
 
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
 | `API_KEYS` | string | _(empty)_ | Comma-separated API keys. **Empty = open access.** When set, requests must present a matching `X-API-Key` (timing-safe comparison); otherwise `401`. |
-| `RATE_LIMIT_RPM` | int | `100` | Token-bucket requests-per-minute per client IP. Exceeding it returns `429`. |
+| `RATE_LIMIT_RPM` | int | `100` | Token-bucket requests-per-minute per client. Exceeding it returns `429`. |
+| `RATE_LIMIT_IPV6_PREFIX` | int (16–128) | `64` | IPv6 network length counted as ONE client: every address in the same `/64` shares one bucket. Lower it (`56`, `48`) to group harder. IPv4 clients are one bucket per address, including when the socket reports them as `::ffff:a.b.c.d`. |
+| `RATE_LIMIT_MAX_BUCKETS` | int | `100000` | Most clients metered at once (the limiter's memory bound). Beyond it, a client without a bucket takes the slot of a client that has been idle for a full minute; if there is none, it shares one overflow bucket. A client that sends at least one request per minute keeps its bucket. |
 | `CORS_ORIGIN` | string | `*` | Value sent in `Access-Control-Allow-Origin`. |
 | `MAX_BODY_SIZE` | int (bytes) | `65536` | Maximum request body size accepted by the server (`Bun.serve` `maxRequestBodySize`). Caps `POST /batch` payloads. |
 
@@ -80,25 +83,33 @@ Every variable below is read by `src/config.ts`. The **Default** column is the v
 
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
-| `MEDIA_BASE_URL` | string | `/dedalo/media` | Prefix prepended to media paths in AV-fragment and indexation responses, e.g. `${MEDIA_BASE_URL}/<video>?vbegin=120&vend=180`. |
+| `MEDIA_BASE_URL` | string | `/dedalo/media` | Prefix for a media value stored as a bare file name (`${MEDIA_BASE_URL}/<file>?vbegin=120&vend=180`); stored paths (`/dedalo/media/…`) and URLs are returned as stored. |
 
 ### AV / indexation schema
 
 The AV endpoints (`/{db}/av-indexation-fragment` and `/{db}/tables/{table}/records/{id}/av-fragments`)
-join a specific published shape: a record, its media, its speakers, and the thesauri that index it.
-The rest of the API is schema-agnostic; these routes cannot be, because the join *is* the feature.
+read the shape Dédalo's oral-history diffusion publishes (the one API v1 reads): the **audiovisual**
+record carries the transcription, the video path and the subtitles URL, one row per language; the
+**interview** reaches its tapes and its informants through JSON relation columns (arrays of
+`section_id` strings — an interview's id is not its tape's); the **informant** rows hold the names;
+the thesaurus tables hold the terms that index a tag. The rest of the API is schema-agnostic; these
+routes cannot be, because reading across those tables *is* the feature.
 
-The defaults are the Dédalo oral-history ontology, so a standard publication needs **no configuration
-here**. A project that published under other names points these at its own tables.
+The defaults are that published shape, so a standard publication needs **no configuration here**.
+A project that published under other names points these at its own tables. A database without the
+audiovisual table or its transcription column answers `501` `av-not-configured`.
 
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
-| `AV_TABLE` | string | `interview` | The record table the fragment belongs to. |
-| `AV_MEDIA_TABLE` | string | `audiovisual` | Table holding the media (video/image) for the record. |
-| `AV_SPEAKER_TABLE` | string | `informant` | Table holding the speakers. |
-| `AV_TRANSCRIPTION_COLUMN` | string | `rsc36` | Transcription column on `AV_TABLE`. |
-| `AV_VIDEO_COLUMN` | string | `rsc35` | Video column on `AV_MEDIA_TABLE`. |
-| `AV_THESAURUS_TABLES` | string | `ts_themes,ts_onomastic,ts_chronological` | Comma-separated thesaurus tables searched for the terms indexing a locator. |
+| `AV_MEDIA_TABLE` | string | `audiovisual` | The audiovisual table: the record a locator names. |
+| `AV_TRANSCRIPTION_COLUMN` | string | `rsc36` | Transcription column on `AV_MEDIA_TABLE`. |
+| `AV_VIDEO_COLUMN` | string | `video` | Video column on `AV_MEDIA_TABLE` (a stored path is served as is; a bare file name goes under `MEDIA_BASE_URL`; the posterframe is derived from it). |
+| `AV_SUBTITLES_COLUMN` | string | `subtitles` | Subtitles URL column on `AV_MEDIA_TABLE` (`subtitles_url` appends the window). |
+| `AV_TABLE` | string | `interview` | The interview table. |
+| `AV_INTERVIEW_MEDIA_COLUMN` | string | `audiovisual` | Relation column on `AV_TABLE` naming its tapes. |
+| `AV_INTERVIEW_SPEAKER_COLUMN` | string | `informant` | Relation column on `AV_TABLE` naming its speakers. |
+| `AV_SPEAKER_TABLE` | string | `informant` | Table holding the speakers (`name`, `surname`). |
+| `AV_THESAURUS_TABLES` | string | *(unset)* | Comma-separated thesaurus tables searched for the terms indexing a locator. Unset: every table carrying `term_id`, `term` and `indexation` (thesaurus table names are per install). |
 
 !!! warning "These are SQL identifiers"
     A table name cannot be sent as a bound parameter, so these values are interpolated into the
@@ -146,28 +157,37 @@ DB_POOL_MAX=10
 
 # HTTP caching and timeouts
 CACHE_MAX_AGE=60
-# Bounds a request end to end (a slow query answers 504 rather than hanging).
+# Bounds a request end to end (a slow query answers 504 rather than hanging); every
+# statement the request sends is limited to what is left of it, so MariaDB stops too.
 REQUEST_TIMEOUT_MS=10000
+# Per-statement limit MariaDB enforces (max_statement_time); the only bound on /mcp.
+DB_STATEMENT_TIMEOUT_MS=10000
 
 # Security
 API_KEYS=
 # Per-IP requests/minute. A /batch request costs one token per sub-query.
 RATE_LIMIT_RPM=100
+RATE_LIMIT_IPV6_PREFIX=64
+RATE_LIMIT_MAX_BUCKETS=100000
 CORS_ORIGIN=*
 MAX_BODY_SIZE=65536
 
 # Media
 MEDIA_BASE_URL=/dedalo/media
 
-# AV / indexation endpoints. Defaults are the Dédalo oral-history ontology, so a
-# standard publication needs no configuration here. Values must be plain SQL
-# identifiers (validated at boot: they are interpolated into SQL, not bound).
-AV_TABLE=interview
+# AV / indexation endpoints. Defaults are the shape Dédalo's oral-history diffusion
+# publishes, so a standard publication needs no configuration here. Values must be
+# plain SQL identifiers (validated at boot: they are interpolated into SQL, not bound).
+# AV_THESAURUS_TABLES empty = every table carrying term_id, term and indexation.
 AV_MEDIA_TABLE=audiovisual
-AV_SPEAKER_TABLE=informant
 AV_TRANSCRIPTION_COLUMN=rsc36
-AV_VIDEO_COLUMN=rsc35
-AV_THESAURUS_TABLES=ts_themes,ts_onomastic,ts_chronological
+AV_VIDEO_COLUMN=video
+AV_SUBTITLES_COLUMN=subtitles
+AV_TABLE=interview
+AV_INTERVIEW_MEDIA_COLUMN=audiovisual
+AV_INTERVIEW_SPEAKER_COLUMN=informant
+AV_SPEAKER_TABLE=informant
+AV_THESAURUS_TABLES=
 
 # MCP
 MCP_ENABLED=true
@@ -245,8 +265,10 @@ PORT=80
 BASE_PATH=
 ```
 
+Binding port 80 needs root, and root then runs the service's code: run it from a **root-owned** copy of `publication/server_api/v2` (here `/opt/dedalo/publication_api_v2`, its `.env` included), never from a tree another account can write:
+
 ```bash
-sudo bun run start   # root needed to bind port 80
+sudo bun run --cwd /opt/dedalo/publication_api_v2 start
 ```
 
 With `BASE_PATH=` the API is served at the root (`GET /`, `GET /databases`, …). There is no trusted proxy here, so `TRUST_PROXY` derives to `false` and forwarding headers are ignored for rate limiting — nothing to set. Forcing it on (`TRUST_PROXY=true`) is refused at startup unless `TRUST_PROXY_IN_STANDALONE=true` states that a proxy you control terminates every request.
@@ -272,9 +294,9 @@ The API is designed so that most repeat traffic never touches MariaDB.
 - **Connection pool per database.** One pool per `DB_NAMES` entry, capped at `DB_POOL_MAX` connections each (worst case `DB_NAMES.length × DB_POOL_MAX`). Keep-alive is enabled and the pool reuses connections across requests. Pools are closed cleanly on `SIGINT`/`SIGTERM`.
 - **Schema cache (30 s).** Table listings, per-table schema and the inverse-relation map are held in a TTL cache for **30 seconds** (`src/services/schema.service.ts`, `resolve.service.ts`). Introspection (`/{db}/tables`, `/{db}/tables/{table}`) therefore hits the database at most twice per table per 30 s window.
 - **COUNT only on demand.** Record listing and search skip the extra `COUNT(*)` query unless `count=true` is passed. `pagination.total` is present only when counted; use `limit=0&count=true` for a count-only request.
-- **ETag / 304.** Cacheable JSON responses carry `Cache-Control: public, max-age=N` (from `CACHE_MAX_AGE`; `0` → `no-cache`) and a weak `ETag`. A matching `If-None-Match` short-circuits to `304 Not Modified` before compression, so unchanged data costs no body transfer. The `meta.response_time_ms` timing value is excluded from the ETag, so it never disturbs `304` validation.
+- **ETag / 304.** Cacheable JSON responses carry `Cache-Control: public, max-age=N` (from `CACHE_MAX_AGE`; `0` → `no-cache`; `private` instead of `public`, plus `Vary: X-API-Key`, when `API_KEYS` is set) and a weak `ETag`. A matching `If-None-Match` short-circuits to `304 Not Modified` before compression, so unchanged data costs no body transfer.
 - **Gzip ≥ 1 KB.** Responses of at least **1024 bytes** are gzip-compressed when the client sends `Accept-Encoding: gzip` (`src/middleware/compress.ts`). The ETag is computed on the uncompressed body.
-- **Request timeout.** `REQUEST_TIMEOUT_MS` bounds the whole request, returning `504` on overrun. Every query runs inside a request, so this is what caps a runaway statement.
+- **Request and statement timeouts.** `REQUEST_TIMEOUT_MS` bounds the whole request, returning `504` on overrun; `DB_STATEMENT_TIMEOUT_MS` bounds each statement. Both reach MariaDB as `max_statement_time`, so a runaway statement is killed and its connection released rather than left running behind the `504`.
 
 Verify caching from the command line:
 

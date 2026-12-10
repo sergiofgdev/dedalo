@@ -68,7 +68,7 @@ const NOT_A_TWIN: ReadonlyMap<string, string> = new Map([
 	],
 	[
 		'test/unit/tier_wiring_tripwire.test.ts',
-		'names test/parity/*_differential.test.ts files as ROWS of its shrink-only VACUOUS_DELIVERY_EXEMPT (claimed files whose frozen floor is all-skipped, each excused by a written reason — no twin admits one) — census data about which delivered files run nothing, not a twin of any parity gate',
+		'names the retired test/parity/get_widget_data_differential.test.ts as the REAL-CORPUS target of its no-twin-excuses-a-vacuous-file control (read back from twin_map.json, planted floors) — census data about which delivered files run nothing, not a twin of any parity gate',
 	],
 ]);
 
@@ -124,6 +124,9 @@ export function loadMap(): TwinMap {
 
 export { ARTIFACT, NOT_A_TWIN };
 
+/** The only shape a twin target may have — a missing path is `retired`, so the grammar is what catches garbage. */
+const TWIN_TARGET = /^test\/parity\/[a-z0-9_]+\.test\.ts$/;
+
 /** Every way the tree can disagree with the frozen artifact. */
 export function drift(fresh: TwinMap, frozen: TwinMap): string[] {
 	const out: string[] = [];
@@ -134,6 +137,11 @@ export function drift(fresh: TwinMap, frozen: TwinMap): string[] {
 		const want = derivedStatus(t.target, redSet);
 		if (t.status !== want) {
 			out.push(`${t.file}: @twin-status says ${t.status}, the tree says ${want} (${t.target})`);
+		}
+		if (!TWIN_TARGET.test(t.target)) {
+			out.push(
+				`${t.file}: @twin-of names ${t.target}, which is not a test/parity/<gate>.test.ts path`,
+			);
 		}
 		if (t.status !== 'retired' && !existsSync(join(REPO_ROOT, t.target))) {
 			out.push(`${t.file}: @twin-of names ${t.target}, which does not exist`);

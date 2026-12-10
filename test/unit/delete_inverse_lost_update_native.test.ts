@@ -689,7 +689,7 @@ describe('T1-19 locator target vs a concurrent delete (D01)', () => {
 		expect(references(bag, live)).toBe(true);
 	}, 30_000);
 
-	test('G4 never-existed addresses and non-address ids are NOT judged (owner decision A open)', async () => {
+	test('G4 never-existed addresses and non-address ids are NOT judged (T1-19 decision A ruled C27 2026-11-13: accept)', async () => {
 		const owner = await newRecord();
 		const forward = await insertLink(owner, 2_000_000_001);
 		expect(forward.ok).toBe(true);
@@ -836,8 +836,27 @@ const DELETING_ROW_LOCKS: Readonly<Record<string, { count: number; reason: strin
 			'conflicting half of the locator-target protocol (T1-19)',
 	},
 	'src/core/ontology/hierarchy_state.ts': {
-		count: 2,
-		reason: 'lockTeardownRows: the <tld>0 records and the ontology35 row the teardown DELETES',
+		count: 3,
+		reason:
+			'lockTeardownRows (2): the <tld>0 records and the ontology35 row the teardown DELETES; ' +
+			'lockRootLink (1, RCD-46): the target section matrix_counter row, waited on so an ' +
+			'in-flight create commits first — a counter row, never a locator target',
+	},
+	'src/core/section_record/pending_task_store.ts': {
+		count: 1,
+		reason:
+			'settlePendingTask (RCD-24): the dd1604 task row a done drain DELETES in the same transaction ' +
+			'(a carried / failed one is updated under the same lock instead); its FOR UPDATE is also the ' +
+			'fence a carry in flight (FOR NO KEY UPDATE) makes wait — a bookkeeping row, never a locator target',
+	},
+	'src/core/ontology/ontology_delete.ts': {
+		count: 5,
+		reason:
+			'RCD-44 registry cascade, every lock on a row the SAME transaction DELETES: ' +
+			"the LockClause type + lockCallersAndTeardownRows' 2 FOR UPDATE reads (readRegistryTlds: every " +
+			'targeted hierarchy1/ontology35 registry record removed by the cascade, ascending id) and ' +
+			'lockTldTeardownRows (2: the <tld>0 records and the ontology35 rows the teardown deletes) — ' +
+			'the rebuild lock order, one transaction for a multi-target delete',
 	},
 	'src/diffusion/jobs/queue.ts': {
 		count: 2,

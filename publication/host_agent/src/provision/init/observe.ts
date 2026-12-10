@@ -25,10 +25,18 @@
  *
  * I/O: imports anything but src/config.ts (init/* never does).
  */
-import { realpathSync, readdirSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { readdirSync, realpathSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import {
+  contributionOf,
+  isMapRefusal,
+  MAP_BLOCKS,
+  parseNginxMap,
+  SEED_CONTRIBUTION,
+} from '../../rules/directives';
 import type { InitExec, ProvisionExec, RestoreconTarget } from '../exec_contract';
 import { SELINUX_BOOLEANS } from '../exec_contract';
+import { FAPOLICYD_RULES_DIR, FAPOLICYD_RULES_MARKER, FAPOLICYD_RULES_PREFIX } from '../fapolicyd_rules';
 import { MAP_RENDERER_VERSION_FILE, parseRendererVersion } from '../host_map_renderer';
 import type { AgentLayout, WebServer } from '../layout';
 import {
@@ -37,31 +45,51 @@ import {
   FAPOLICYD_CLI,
   FAPOLICYD_CONF,
   HOST_BASE,
+  markerContent,
   NGINX_MAP_INCLUDE_NAME,
   PUBHOST_GROUP,
-  SECRET_LOOKING_KEY,
-  markerContent,
   pickConfigtestBinary,
+  SECRET_LOOKING_KEY,
 } from '../layout';
 import type { HostState, PathFacts } from '../plan';
-import { PlanRefused, ancestorsBelow, plan, trustProblem } from '../plan';
+import { ancestorsBelow, PlanRefused, plan, trustProblem } from '../plan';
 import { FINGERPRINT_PENDING, renderFacts } from '../render/engine_fragment';
+import { agentUnitGroups } from '../render/unit_agent';
 import { parseDeclaration } from '../schema';
 import type { SelinuxRuleFacts } from '../selinux';
-import { DEFAULT_RULE_FACTS, HOME_TRAVERSE_TYPE, isHomeLayout, restoreconTargets } from '../selinux';
+import {
+  DEFAULT_RULE_FACTS,
+  HOME_TRAVERSE_TYPE,
+  isHomeLayout,
+  restoreconTargets,
+} from '../selinux';
 import type { Sibling } from '../siblings';
 import { anySiblingHomeBound } from '../siblings';
 import { webIncludePath, webReferenceInclude } from '../web_reference';
-import { MAP_BLOCKS, SEED_CONTRIBUTION, contributionOf, isMapRefusal, parseNginxMap } from '../../rules/directives';
 import type { ForeignMapFacts } from './compare';
+import { MARIADB_INSTANCE_UNIT, MARIADB_SOCKET_CANDIDATES, MARIADB_TCP_PORT, MARIADB_UNIT_NAMES } from './constants';
 import type { DraftApis } from './draft';
 import { draftServesV1 } from './draft';
-import { handMapLines } from './web_txn';
+import { judgeAdmin } from './grants';
 import { lstatFacts } from './host_io';
+import { stripControls } from './item_rules';
+import type { MediaAccess } from './media_access';
+import { judgeMediaAccess } from './media_access';
 import {
+  nssFilesOnly,
+  parseGroup,
+  parseNsswitch,
+  parsePasswd,
+  parseStatusGroups,
+  parseStatusIdentity,
+  sssdHasDomains,
+} from './parse/accounts';
+import {
+  expandApacheVariables,
   hasPhpModule,
   ifModuleActive,
   matchVhost,
+  parseApacheEnvvars,
   parseApacheS,
   parseModules,
   parseModulesD,
@@ -69,18 +97,34 @@ import {
   parseWebVersion,
   readVhostBlock,
 } from './parse/apache';
-import { nssFilesOnly, parseGroup, parseNsswitch, parsePasswd, sssdHasDomains } from './parse/accounts';
 import { parseCpu } from './parse/cpu';
+
+/** Debian's Apache environment file, sourced by apache2ctl (parse/apache.ts parseApacheEnvvars). */
+export const APACHE_ENVVARS = '/etc/apache2/envvars';
+
+import { HOST_MAP_LIVE_NAME } from '../render/nginx_map_include';
 import { parseFapolicydConf } from './parse/fapolicyd';
 import type { FpmDumpPool } from './parse/fpm';
-import { POOL_PATH_KEYS, fpmFlavors, isPhpCliPath, minorOf, parseFpmTT, parsePhpVersion, parsePoolSections } from './parse/fpm';
+import {
+  fpmFlavors,
+  isPhpCliPath,
+  minorOf,
+  POOL_PATH_KEYS,
+  parseFpmTT,
+  parsePhpVersion,
+  parsePoolSections,
+} from './parse/fpm';
+import { parseLogrotatePatterns } from './parse/logrotate';
 import { isNetworkFs, mountOf, parseMountinfo } from './parse/mounts';
 import { parseProcNetTcp } from './parse/net';
+import type { DumpedFile, IncludeSite } from './parse/nginx';
 import {
   confDIncludedInHttp,
   expandIncludes,
   findMapDefinitions,
   findServers,
+  includeSites,
+  mapConfigHash,
   matchServerNames,
   nginxRunUser,
   splitNginxT,
@@ -99,26 +143,38 @@ import {
   singlePorts,
   tcpPortTypes,
 } from './parse/selinux';
-import { SUDO_BIN, policyIncludesDir, sudoFlavor, sudoPolicyFile } from './parse/sudoers';
+import { policyIncludesDir, SUDO_BIN, sudoFlavor, sudoPolicyFile } from './parse/sudoers';
 import type { ListedUnit } from './parse/systemd';
-import { parseEnvironmentProp, parseExecStart, parseSystemdVersion, parseUnitList, parseUnitShow, unitSandbox } from './parse/systemd';
+import {
+  parseEnvironmentProp,
+  parseExecStart,
+  parseSystemdVersion,
+  parseUnitList,
+  parseUnitShow,
+  unitSandbox,
+} from './parse/systemd';
 import type { TreeReader } from './tree_copy';
 import { treeDigest } from './tree_copy';
-import { MARIADB_SOCKET_CANDIDATES, MARIADB_TCP_PORT } from './constants';
 import type {
+  AncestorProblem,
   DeclaredFacts,
   ExecResult,
   FpmInstall,
   GroupRow,
   HostFacts,
   InitIo,
+  InstallerMap,
   MapDef,
+  MariadbAdmin,
   PasswdRow,
   SecretFileMeta,
   UnitSandbox,
   Vhost,
+  WorkProcess,
   WorkUnit,
 } from './types';
+import { DRAFT_WORK_UNIT } from './types';
+import { configtestLines, handMapLines } from './web_txn';
 
 /* ── the doors ───────────────────────────────────────────────────────────────────── */
 
@@ -186,6 +242,8 @@ export interface ObserveDraft {
   readonly site?: { readonly domain?: string; readonly home?: string };
   readonly web?: { readonly server?: WebServer };
   readonly media?: { readonly root?: string };
+  /** The draft's `work` block (draft.ts DraftWork): the work system when no unit runs here. */
+  readonly work?: { readonly checkout: string; readonly user: string; readonly bun: string; readonly private_dir?: string };
   readonly paths?: {
     readonly config_base?: string;
     readonly sudoers_dir?: string;
@@ -200,16 +258,27 @@ function both(result: ExecResult): string {
   return `${result.stdout}\n${result.stderr}`;
 }
 
+/**
+ * A reading command that must succeed. Its failure carries the command's OWN words, every line of
+ * them (C10 S4 F5a: `httpd -S` cut at "Syntax error on line 1 of …conf:", the cause on the next
+ * line lost) — one per message line, as the web server's configtest is shown (configtestLines).
+ */
 function must(result: ExecResult, what: string): ExecResult {
   if (result.code !== 0) {
-    const line = (result.stderr.trim() || result.stdout.trim()).split('\n')[0] ?? '';
-    throw new Error(`init observe: ${what} exited ${result.code}: ${line.slice(0, 200)}`);
+    const said = configtestLines(result);
+    throw new Error([`init observe: ${what} exited ${result.code}${said.length > 0 ? ' — it said:' : ''}`, ...said.map(line => `    ${line}`)].join('\n'));
   }
   return result;
 }
 
 function decode(bytes: Uint8Array): string {
   return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+}
+
+/** The owner uid of what `path` resolves to (its target when a link), or null when nothing resolves. */
+function ownerOf(fs: ObserveFs, path: string): number | null {
+  const target = fs.realpath(path);
+  return target === null ? null : (fs.lstat(target)?.uid ?? null);
 }
 
 function isFile(fs: ObserveFs, path: string): boolean {
@@ -247,6 +316,9 @@ function draftConfigBase(draft: ObserveDraft): string {
 
 /** Where e2fsprogs puts chattr (usrmerge: both resolve to /usr/bin; EL: /usr/bin). PROVISION_PATH searches every one. */
 const CHATTR_PATHS = Object.freeze(['/usr/bin/chattr', '/bin/chattr', '/usr/sbin/chattr', '/sbin/chattr']);
+
+/** Where the package acl puts setfacl (usrmerge: both resolve to /usr/bin). */
+const SETFACL_PATHS = Object.freeze(['/usr/bin/setfacl', '/bin/setfacl']);
 
 /* ── pass 1 ──────────────────────────────────────────────────────────────────────── */
 
@@ -329,20 +401,88 @@ export function observeHostWide(draft: ObserveDraft, ports: ObservePorts): HostF
       io.readRootFile('/proc/cpuinfo') ?? '',
       (fs.readDir('/lib') ?? []).some(name => name.startsWith('ld-musl-')),
     ),
-    tools: Object.freeze({ unzip: isFile(fs, '/usr/bin/unzip'), chattr: CHATTR_PATHS.some(path => isFile(fs, path)) }),
+    tools: Object.freeze({ unzip: isFile(fs, '/usr/bin/unzip'), chattr: CHATTR_PATHS.some(path => isFile(fs, path)), setfacl: SETFACL_PATHS.some(path => isFile(fs, path)) }),
     nss: observeNss(ports),
     accounts,
     shells: Object.freeze((io.readRootFile('/etc/shells') ?? '').split('\n').map(line => line.trim()).filter(line => line.startsWith('/'))),
     web,
     fpm: Object.freeze(fpmLabelled),
     ports: Object.freeze(listening),
-    mariadb: Object.freeze({
-      // A socket is what lstat reports as none of file, directory or link (PathFacts 'other').
-      socket: MARIADB_SOCKET_CANDIDATES.find(path => fs.lstat(path)?.type === 'other') ?? null,
-      tcp3306: listening.includes(MARIADB_TCP_PORT),
-    }),
+    mariadb: observeMariadb(ports, listening, units),
     work: Object.freeze(observeWork(draft, ports, units, accounts.users, accounts.groups)),
   });
+}
+
+/**
+ * A local MariaDB: its socket file, whether TCP 3306 listens, and whether init — root, through
+ * that socket, no password — is its administrator (three read-only questions; none is asked
+ * without a socket file). A door that throws is "no answer", never a failed observation.
+ */
+function observeMariadb(ports: ObservePorts, listening: readonly number[], units: readonly ListedUnit[]): HostFacts['mariadb'] {
+  const { exec, fs } = ports;
+  // A socket is what lstat reports as none of file, directory or link (PathFacts 'other').
+  const socket = MARIADB_SOCKET_CANDIDATES.find(path => fs.lstat(path)?.type === 'other') ?? null;
+  let admin: MariadbAdmin = { reachable: false, reason: 'no_socket' };
+  if (socket !== null) {
+    try {
+      admin = judgeAdmin({
+        databases: () => exec.mariadbAdminDatabases(socket),
+        grants: () => exec.mariadbAdminGrants(socket),
+        accounts: () => exec.mariadbAdminAccounts(socket),
+      });
+    } catch {
+      admin = { reachable: false, reason: 'no_answer' };
+    }
+  }
+  const tcp3306 = listening.includes(MARIADB_TCP_PORT);
+  // No trace of a running MariaDB: is one installed at all? (compare host.mariadb: a prerequisite.)
+  const server = socket === null && !tcp3306 ? mariadbServerState(exec, units) : undefined;
+  return Object.freeze({ socket, tcp3306, admin: Object.freeze(admin), ...(server ?? {}) });
+}
+
+type MariadbServer = Pick<HostFacts['mariadb'], 'server' | 'serverUnit'>;
+
+/** What systemd says of one unit name: it runs, it is there and does not, it is not there — or null: no answer. */
+function unitServerState(exec: ObservePorts['exec'], name: string): 'running' | 'stopped' | 'none' | null {
+  let show: ReadonlyMap<string, string>;
+  try {
+    show = parseUnitShow(exec.unitShow(name).stdout);
+  } catch {
+    return null;
+  }
+  const load = show.get('LoadState');
+  if (load === undefined) return null;
+  if (load === 'not-found') return 'none';
+  return show.get('ActiveState') === 'active' ? 'running' : 'stopped';
+}
+
+/**
+ * What systemd knows of a MariaDB server on this machine, under EVERY name its unit goes by
+ * (constants.ts MARIADB_UNIT_NAMES, and the instances of a multi-instance one from the unit list —
+ * review febefad040 F8): `absent` (none of them: no package is installed), `stopped` (one that is
+ * not active, named), or undefined — one of them RUNS (on a socket file or a port discovery does
+ * not look at: the run then asks where, it is not stopped), or systemd did not answer. A door that
+ * throws is "no answer". NOT seen here, and so `absent`: a MariaDB in a container, which has no
+ * unit of these names — the operator says so (`--decide host.mariadb=elsewhere`, remembered).
+ */
+function mariadbServerState(exec: ObservePorts['exec'], units: readonly ListedUnit[]): MariadbServer | undefined {
+  const instances = units.filter(unit => MARIADB_INSTANCE_UNIT.test(unit.unit) && unit.load === 'loaded');
+  if (instances.some(unit => unit.active === 'active')) return undefined;
+  const named = stoppedNamedUnit(exec);
+  if (named === undefined) return undefined;
+  const stopped = named ?? instances[0]?.unit.replace(/\.service$/, '');
+  return stopped === undefined ? { server: 'absent' } : { server: 'stopped', serverUnit: stopped };
+}
+
+/** Of the plain unit names: the first that is there and stopped, null when none is there — undefined when one RUNS or systemd did not answer for one. */
+function stoppedNamedUnit(exec: ObservePorts['exec']): string | null | undefined {
+  let stopped: string | null = null;
+  for (const name of MARIADB_UNIT_NAMES) {
+    const state = unitServerState(exec, name);
+    if (state === null || state === 'running') return undefined;
+    if (state === 'stopped') stopped ??= name;
+  }
+  return stopped;
 }
 
 function observeAccounts(ports: ObservePorts): HostFacts['accounts'] {
@@ -441,6 +581,27 @@ function loaded(units: readonly ListedUnit[], unit: string): ListedUnit | undefi
   return units.find(entry => entry.unit === `${unit}.service` && entry.load === 'loaded');
 }
 
+/** Debian's Apache environment (parse/apache.ts parseApacheEnvvars) under the Defines `-S` lists: a Define wins, as in Apache. */
+function apacheVariables(ports: ObservePorts, flavor: string | null, defines: ReadonlyMap<string, string>): Map<string, string> {
+  const envvars = flavor === 'debian' && isFile(ports.fs, APACHE_ENVVARS) ? parseApacheEnvvars(decode(ports.io.readOperatorFile(APACHE_ENVVARS).bytes)) : new Map<string, string>();
+  return new Map([...envvars, ...defines]);
+}
+
+/** A block's log destinations as Apache expands them. */
+function expandedLogs(block: { readonly errorLog: string | null; readonly accessLogs: readonly string[] }, variables: ReadonlyMap<string, string>): Pick<Vhost, 'errorLog' | 'accessLogs'> {
+  return {
+    errorLog: block.errorLog === null ? null : expandApacheVariables(block.errorLog, variables),
+    accessLogs: Object.freeze(block.accessLogs.map(file => expandApacheVariables(file, variables))),
+  };
+}
+
+/** The rotation the web server's package installs (`/etc/logrotate.d/<unit>`), as its stanzas' patterns; null without the file. */
+function distributionLogRotation(ports: ObservePorts, unit: string): NonNullable<HostFacts['web']['logRotation']> | null {
+  const file = join(DEFAULT_PATHS.logrotateDir, unit);
+  const text = ports.io.readRootFile(file);
+  return text === null ? null : Object.freeze({ file, patterns: Object.freeze(parseLogrotatePatterns(text)) });
+}
+
 function sandboxOf(ports: ObservePorts, unit: string): UnitSandbox {
   return unitSandbox(parseUnitShow(ports.exec.unitShow(unit).stdout));
 }
@@ -453,7 +614,7 @@ function fileTrustProblems(fs: ObserveFs, path: string, rootUid: number): string
   if (facts.type !== 'file') problems.push(`'${path}' is a ${facts.type}, not a regular file`);
   const own = trustProblem(facts, rootUid);
   if (own) problems.push(`'${path}' is ${own}`);
-  problems.push(...judgeAncestorsLocal(path, '/', p => fs.lstat(p), rootUid, new Set()));
+  problems.push(...judgeAncestorsLocal(path, '/', p => fs.lstat(p), rootUid, new Set()).map(problem => problem.text));
   return problems;
 }
 
@@ -469,19 +630,19 @@ function judgeAncestorsLocal(
   rootUid: number,
   judged: Set<string>,
   label = `'${path}'`,
-): string[] {
-  const refusals: string[] = [];
+): AncestorProblem[] {
+  const refusals: AncestorProblem[] = [];
   for (const dir of ancestorsBelow(path, trustRoot)) {
     if (judged.has(dir)) continue;
     judged.add(dir);
     const facts = lstat(dir);
     if (!facts) continue;
     if (facts.type !== 'dir') {
-      refusals.push(`'${dir}' (above ${label}) is a ${facts.type}, not a real directory — declare the canonical path`);
+      refusals.push({ dir, text: `'${dir}' (above ${label}) is a ${facts.type}, not a real directory — declare the canonical path` });
       continue;
     }
     const problem = trustProblem(facts, rootUid);
-    if (problem) refusals.push(`'${dir}' (above ${label}) is ${problem}`);
+    if (problem) refusals.push({ dir, text: `'${dir}' (above ${label}) is ${problem}` });
   }
   return refusals;
 }
@@ -527,6 +688,7 @@ function observeWeb(
     globalPhpHandler: null,
     confDInHttp: null,
     foreignMaps: Object.freeze([]),
+    installerMaps: Object.freeze([]),
     vhosts: Object.freeze([]),
   } satisfies HostFacts['web'];
   if (server === null) return Object.freeze(empty);
@@ -539,7 +701,7 @@ function observeWeb(
   const configtestBin = isFile(fs, picked) ? picked : null;
   const dumpBin = server === 'apache' ? (APACHE_DUMP_CANDIDATES.find(path => isFile(fs, path)) ?? null) : configtestBin;
   const version = dumpBin === null ? null : parseWebVersion(server, both(exec.webVersion(dumpBin)));
-  const base = { ...empty, unit: entry.unit, flavor, configtestBin, dumpBin, version, unitSandbox: sandboxOf(ports, entry.unit) };
+  const base = { ...empty, unit: entry.unit, flavor, configtestBin, dumpBin, version, unitSandbox: sandboxOf(ports, entry.unit), logRotation: distributionLogRotation(ports, entry.unit) };
   if (dumpBin === null) return Object.freeze(base);
 
   const domain = draft.site?.domain ?? null;
@@ -569,6 +731,9 @@ function observeWeb(
       }
     }
     const vhosts: Vhost[] = [];
+    // What a `${NAME}` in a log path expands to: a Define (`-S` lists them), else — Debian — the
+    // environment apache2ctl gives the server (parse/apache.ts parseApacheEnvvars).
+    const variables = apacheVariables(ports, flavor, vhostsS.defines);
     if (domain !== null) {
       const referencePath = webIncludePath(configBase, draft.instance, 'apache');
       const read = new Map<string, { realpath: string; text: string; sha: string; trust: string[] }>();
@@ -597,8 +762,7 @@ function observeWeb(
             serverName: block.serverName ?? sEntry.serverName,
             matchedBy,
             documentRoot: block.documentRoot,
-            errorLog: block.errorLog,
-            accessLogs: block.accessLogs,
+            ...expandedLogs(block, variables),
             fpmHandler: block.fpmHandler,
             ourReference: block.ourReference,
             manualLines: block.manualLines,
@@ -629,7 +793,11 @@ function observeWeb(
   const confD = draft.paths?.nginx_conf_d ?? DEFAULT_PATHS.nginxConfD;
   const hostBase = draft.paths?.host_base ?? HOST_BASE;
   const ownMapFiles = (file: string): boolean => file === join(confD, NGINX_MAP_INCLUDE_NAME) || file.startsWith(`${hostBase}/`);
-  const foreignMaps: MapDef[] = foreignMapFacts(ports, findMapDefinitions(tree, OUR_MAP_VARIABLES).filter(map => !ownMapFiles(map.file)));
+  const loadedBy = includeSites(tree);
+  const maps = findMapDefinitions(tree, OUR_MAP_VARIABLES).filter(map => !ownMapFiles(map.file));
+  const installerMaps = installerMapFacts(files, loadedBy, maps, join(hostBase, 'nginx_map', HOST_MAP_LIVE_NAME));
+  const theirs = new Set(installerMaps.map(map => map.file));
+  const foreignMaps: MapDef[] = foreignMapFacts(ports, maps.filter(map => !theirs.has(map.file)), loadedBy);
   const vhosts: Vhost[] = [];
   if (domain !== null) {
     const servers = findServers(tree, files, { referenceInclude: webReferenceInclude(configBase, draft.instance) });
@@ -685,18 +853,49 @@ function observeWeb(
     runGroup: runAs?.group ?? runAs?.user ?? null,
     confDInHttp: confDIncludedInHttp(tree, confD, NGINX_MAP_INCLUDE_NAME),
     foreignMaps: Object.freeze(foreignMaps),
+    installerMaps: Object.freeze(installerMaps),
     vhosts: Object.freeze(vhosts),
   });
 }
 
 /**
+ * The first line of the include file Dédalo's Production installer writes for the work system's
+ * media map (src/core/install/host/web/nginx.ts mapInclude; the same text the manual install page
+ * prints). test/unit/publication_host_init_installer_map.test.ts holds the two equal.
+ */
+export const INSTALLER_MAP_MARKER = '# dedalo-install media map';
+
+/**
+ * The work system's own maps among `maps`: the files an include of an installer-marked file loads.
+ * Read from the dump alone (nothing else is opened): which map files, whether the host map is
+ * loaded too and says the same (`# config-hash:`), and — when they differ — which nginx loads last
+ * (`nginx -T` prints the files in the order it first loads them; the later map of a variable is
+ * the one in effect: measured, test/unit/publication_host_nginx_map_syntax.test.ts).
+ */
+export function installerMapFacts(files: readonly DumpedFile[], loadedBy: ReadonlyMap<string, readonly IncludeSite[]>, maps: readonly MapDef[], hostMapFile: string): InstallerMap[] {
+  const text = new Map(files.map(file => [file.file, file.text]));
+  const order = new Map(files.map((file, index) => [file.file, index]));
+  const hostHash = text.has(hostMapFile) ? mapConfigHash(text.get(hostMapFile) as string) : null;
+  const out: InstallerMap[] = [];
+  for (const file of new Set(maps.map(map => map.file))) {
+    const include = (loadedBy.get(file) ?? []).find(site => (text.get(site.file) ?? '').startsWith(INSTALLER_MAP_MARKER));
+    if (include === undefined) continue;
+    if (!text.has(hostMapFile)) out.push(Object.freeze({ file, include: include.file, hostMap: 'none' as const }));
+    else if (hostHash !== null && hostHash === mapConfigHash(text.get(file) ?? '')) out.push(Object.freeze({ file, include: include.file, hostMap: 'same' as const }));
+    else out.push(Object.freeze({ file, include: include.file, hostMap: 'differs' as const, inEffect: (order.get(file) ?? 0) > (order.get(hostMapFile) ?? 0) ? file : hostMapFile }));
+  }
+  return out;
+}
+
+/**
  * What the hand-map migration (compare `web.nginx_manual_map`, act `nginx_map_seed`) needs of each
- * file a foreign map lives in: its sha (act proves it unchanged), whether it holds only the maps
- * (`standalone`: the file is removed, else only the blocks), and why its blocks would not pass the
+ * file a foreign map lives in: its sha (act proves it unchanged), whether the whole file can go
+ * (`standalone`: it holds only the maps AND no include names it without a wildcard — else only the
+ * blocks are removed and the file stays, `namedBy` saying which include), and why its blocks would not pass the
  * map grammar as one contribution (null: they do). The same reading web_txn.seedNginxMap performs.
  */
-function foreignMapFacts(ports: ObservePorts, maps: readonly MapDef[]): ForeignMapFacts[] {
-  const byFile = new Map<string, { fileSha: string; standalone: boolean; parseProblem: string | null }>();
+function foreignMapFacts(ports: ObservePorts, maps: readonly MapDef[], loadedBy: ReadonlyMap<string, readonly IncludeSite[]>): ForeignMapFacts[] {
+  const byFile = new Map<string, { fileSha: string; standalone: boolean; parseProblem: string | null; namedBy?: string }>();
   for (const map of maps) {
     if (byFile.has(map.file)) continue;
     const realpath = ports.fs.realpath(map.file) ?? map.file;
@@ -709,7 +908,11 @@ function foreignMapFacts(ports: ObservePorts, maps: readonly MapDef[]): ForeignM
     }
     const all = text.split('\n');
     const own = new Set(found.lines);
-    const standalone = all.every((line, index) => own.has(index) || line.trim() === '' || line.trim().startsWith('#'));
+    // An include that names the file without a wildcard: nginx refuses its whole configuration
+    // when that file is gone, so the file is never removed — only its map blocks are.
+    const named = (loadedBy.get(map.file) ?? []).find(site => site.literal);
+    const namedBy = named === undefined ? undefined : `${named.file}:${named.line}`;
+    const standalone = named === undefined && all.every((line, index) => own.has(index) || line.trim() === '' || line.trim().startsWith('#'));
     const parsed = parseNginxMap(standalone ? text : `${found.lines.map(index => all[index]).join('\n')}\n`);
     let parseProblem: string | null = null;
     if (isMapRefusal(parsed)) parseProblem = `line ${parsed.line}: ${parsed.why}`;
@@ -717,7 +920,7 @@ function foreignMapFacts(ports: ObservePorts, maps: readonly MapDef[]): ForeignM
       const contribution = contributionOf(parsed, SEED_CONTRIBUTION);
       if (typeof contribution === 'string') parseProblem = contribution;
     }
-    byFile.set(map.file, { fileSha: file.sha, standalone, parseProblem });
+    byFile.set(map.file, { fileSha: file.sha, standalone, parseProblem, ...(namedBy === undefined ? {} : { namedBy }) });
   }
   return maps.map(map => Object.freeze({ ...map, ...(byFile.get(map.file) as object) }) as ForeignMapFacts);
 }
@@ -733,6 +936,16 @@ function observeFapolicyd(ports: ObservePorts): HostFacts['fapolicyd'] {
     active: parseUnitShow(exec.unitShow('fapolicyd').stdout).get('ActiveState') === 'active',
     installed,
     conf: text === null ? null : parseFapolicydConf(text),
+    rules: installed ? dedaloRules(ports) : [],
+  });
+}
+
+/** The texts of Dédalo's rule files (`40-dedalo-*.rules` carrying the marker); others are not read. */
+function dedaloRules(ports: ObservePorts): string[] {
+  const names = (ports.fs.readDir(FAPOLICYD_RULES_DIR) ?? []).filter(name => name.startsWith(FAPOLICYD_RULES_PREFIX) && name.endsWith('.rules'));
+  return names.flatMap(name => {
+    const text = ports.io.readRootFile(`${FAPOLICYD_RULES_DIR}/${name}`);
+    return text !== null && text.startsWith(`${FAPOLICYD_RULES_MARKER} `) ? [text] : [];
   });
 }
 
@@ -760,7 +973,11 @@ function observeFpm(ports: ObservePorts, units: readonly ListedUnit[]): FpmInsta
       const path = join(found.poolDir, name);
       for (const section of parsePoolSections(io.readRootFile(path) ?? '')) if (!sections.has(section)) sections.set(section, path);
     }
-    const pools = parseFpmTT(both(must(exec.fpmDump(found.bin), `${found.bin} -tt`)), sections);
+    // A refused configuration is a FACT, never an abort (measured 2026-11-28: an earlier run's v1
+    // pool whose chdir directory was missing stopped init before it could say anything useful).
+    const dump = exec.fpmDump(found.bin);
+    const failure = dump.code === 0 ? null : fpmConfigFailure(dump);
+    const pools = failure === null ? parseFpmTT(both(dump), sections) : [];
     return Object.freeze({
       flavor: found.flavor,
       version,
@@ -774,13 +991,55 @@ function observeFpm(ports: ObservePorts, units: readonly ListedUnit[]): FpmInsta
       cli,
       cliVersion,
       pools: Object.freeze(pools),
+      ...(failure === null ? {} : { configTestFailure: failure }),
     });
   });
+}
+
+const FPM_CHDIR_MISSING = /\[pool ([^\]\s]{1,64})\] the chdir path '(\/[^'\0\n]{1,4096})' does not exist/;
+
+/** `php-fpm -tt` refused: its ERROR lines (timestamps dropped, 200 chars each, 10 at most) and missing chdirs. */
+function fpmConfigFailure(result: ExecResult): NonNullable<FpmInstall['configTestFailure']> {
+  const errors: string[] = [];
+  const missingChdirs: { pool: string; path: string }[] = [];
+  for (const line of both(result).split('\n')) {
+    const at = line.indexOf('ERROR:');
+    if (at < 0) continue;
+    // The lines are another program's output, shown to the operator as facts: no control
+    // character (C0, DEL, C1 — an escape sequence starts with one) survives into them.
+    const text = stripControls(line.slice(at)).trim().slice(0, 200);
+    if (errors.length < 10 && !errors.includes(text)) errors.push(text);
+    const chdir = FPM_CHDIR_MISSING.exec(line);
+    if (chdir !== null && !missingChdirs.some(row => row.path === chdir[2])) missingChdirs.push({ pool: chdir[1] as string, path: chdir[2] as string });
+  }
+  if (errors.length === 0) {
+    errors.push(
+      `exit ${result.code}: ${stripControls((result.stderr.trim() || result.stdout.trim()).split('\n')[0] ?? '').slice(0, 200)}`,
+    );
+  }
+  return Object.freeze({ exit: result.code, errors: Object.freeze(errors), missingChdirs: Object.freeze(missingChdirs) });
 }
 
 /* ── the work engine (B5) ────────────────────────────────────────────────────────── */
 
 const WORK_UNIT = /^(dedalo-ts(?:@[^.]+)?)\.service$/;
+
+/** The gids the process `mainPid` holds (systemctl show's MainPID; `0` = none runs), or null. */
+export function processGroupsOf(io: Pick<InitIo, 'readProcFile'>, mainPid: string | undefined): readonly number[] | null {
+  if (mainPid === undefined || !/^[1-9][0-9]{0,9}$/.test(mainPid)) return null;
+  const text = io.readProcFile(`/proc/${mainPid}/status`);
+  return text === null ? null : parseStatusGroups(text);
+}
+
+/** lstat of the directory holding `bun` and of each directory above it (WorkUnit.bunLevels). */
+export function bunLevelsOf(fs: Pick<ObserveFs, 'lstat'>, bun: string): ReadonlyMap<string, PathFacts | null> {
+  const levels = new Map<string, PathFacts | null>();
+  if (!bun.startsWith('/')) return levels;
+  for (let at = dirname(bun); ; at = dirname(at)) {
+    levels.set(at, fs.lstat(at));
+    if (at === '/') return levels;
+  }
+}
 
 function observeWork(
   draft: ObserveDraft,
@@ -794,9 +1053,11 @@ function observeWork(
   const fragmentText = io.readRootFile(fragment);
   const fragmentPending = fragmentText === null ? null : fragmentText.includes(FINGERPRINT_PENDING);
   const out: WorkUnit[] = [];
+  let anyActive = false;
   for (const listed of units) {
     const match = WORK_UNIT.exec(listed.unit);
     if (!match || listed.load !== 'loaded') continue;
+    if (listed.active === 'active') anyActive = true;
     const show = parseUnitShow(exec.unitShow(match[1] as string).stdout);
     const user = show.get('User') ?? '';
     const primary = users.find(row => row.name === user);
@@ -809,6 +1070,8 @@ function observeWork(
       if (key.startsWith('DEDALO_') && !SECRET_LOOKING_KEY.test(key)) env[key] = value;
     }
     const privateDir = environment.DEDALO_PRIVATE_DIR ?? (checkout === '' ? '' : join(checkout, '..', 'private'));
+    // `privateUid` below is the owner of what the path RESOLVES to (a symlinked private dir is
+    // judged by its target, never by the link).
     out.push(
       Object.freeze({
         unit: match[1] as string,
@@ -816,14 +1079,70 @@ function observeWork(
         group,
         checkout,
         bun: command?.argv[0] ?? command?.path ?? '',
+        bunLevels: bunLevelsOf(fs, command?.argv[0] ?? command?.path ?? ''),
         env: Object.freeze(env),
         privateDir,
-        privateUid: privateDir === '' ? null : (fs.lstat(privateDir)?.uid ?? null),
+        privateUid: privateDir === '' ? null : ownerOf(fs, privateDir),
         fragmentPending,
+        processGroups: processGroupsOf(io, show.get('MainPID')),
+      }),
+    );
+  }
+  // No unit RUNS here: the draft's `work` block, written by the work system's own panel, names it.
+  // An active unit always wins (it is what actually serves); a loaded but stopped or failed one
+  // (a leftover, the work system now started another way) yields to the block, never beside it.
+  const work = draft.work;
+  if (!anyActive && work !== undefined) {
+    out.length = 0;
+    const primary = users.find(row => row.name === work.user);
+    const privateDir = work.private_dir ?? join(work.checkout, '..', 'private');
+    out.push(
+      Object.freeze({
+        unit: DRAFT_WORK_UNIT,
+        origin: 'draft' as const,
+        user: work.user,
+        group: groups.find(row => row.gid === primary?.gid)?.name ?? '',
+        checkout: work.checkout,
+        bun: work.bun,
+        bunLevels: bunLevelsOf(fs, work.bun),
+        // The private directory reaches the child the way a unit's Environment= would.
+        env: Object.freeze<Record<string, string>>(work.private_dir === undefined ? {} : { DEDALO_PRIVATE_DIR: work.private_dir }),
+        privateDir,
+        privateUid: ownerOf(fs, privateDir),
+        fragmentPending,
+        processes: draftWorkProcesses(ports, primary?.uid ?? null, work.bun, work.checkout),
       }),
     );
   }
   return out;
+}
+
+/** The comm a process gets from an executable: its basename, truncated by the kernel to 15 bytes. */
+const COMM_MAX = 15;
+
+/**
+ * The running processes of a work system no unit runs (WorkUnit.processes): /proc listed, each
+ * pid's status read through the allowlisted door — the account (effective uid) and the draft's bun
+ * (Name) — and its working directory resolved: the checkout. A shell of the account sitting in the
+ * checkout is not Dédalo (its Name is not bun). null when /proc cannot be listed or the account
+ * has no uid here.
+ */
+export function draftWorkProcesses(ports: Pick<ObservePorts, 'io' | 'fs'>, uid: number | null, bun: string, checkout: string): WorkProcess[] | null {
+  if (uid === null) return null;
+  const pids = ports.fs.readDir('/proc');
+  if (pids === null) return null;
+  const comm = basename(bun).slice(0, COMM_MAX);
+  const home = ports.fs.realpath(checkout) ?? checkout;
+  const found: WorkProcess[] = [];
+  for (const entry of pids) {
+    if (!/^[1-9][0-9]{0,9}$/.test(entry)) continue;
+    const status = ports.io.readProcFile(`/proc/${entry}/status`);
+    const identity = status === null ? null : parseStatusIdentity(status);
+    if (identity === null || identity.uid !== uid || identity.name !== comm) continue;
+    if (ports.fs.realpath(`/proc/${entry}/cwd`) !== home) continue;
+    found.push(Object.freeze({ pid: Number(entry), groups: Object.freeze(parseStatusGroups(status as string) ?? []) }));
+  }
+  return found;
 }
 
 /* ── pass 2 ──────────────────────────────────────────────────────────────────────── */
@@ -980,13 +1299,99 @@ function observeSiblings(layout: AgentLayout, ports: DeclaredPorts): Sibling[] {
 }
 
 /** DeclaredFacts for one derived layout (spec §3.1). */
+/**
+ * The agent's access to a SHARED media root (media_access.ts): its identity is the unit's — the
+ * account, Group= (the engine group on a unix listener, else the account's own group) and the
+ * supplementary groups, plus what the group database gives the account. The kernel is asked (the
+ * accessAs door) only when the account and every group it runs under already exist; before that
+ * the permission bits are exact.
+ */
+function observeMediaAccess(layout: AgentLayout, facts: HostFacts, ports: DeclaredPorts): MediaAccess | null {
+  if (layout.media.mode !== 'shared' || layout.media.root === null) return null;
+  const root = ports.fs.realpath(layout.media.root);
+  if (root === null) return null;
+  const { users, groups } = facts.accounts;
+  const user = layout.identity.agentUser;
+  const account = users.find(row => row.name === user) ?? null;
+  const unit = agentUnitGroups(layout);
+  const primary = unit.group ?? groups.find(row => row.gid === account?.gid)?.name ?? null;
+  const held = groups.filter(row => row.members.includes(user)).map(row => row.name);
+  const named = [...new Set([...unit.supplementary, ...held])].filter(name => name !== primary);
+  const gidOf = (name: string | null) => groups.find(row => row.name === name)?.gid ?? null;
+  const gids = [primary, ...named].map(gidOf).filter((gid): gid is number => gid !== null);
+  const askable = account !== null && primary !== null && [primary, ...named].every(name => gidOf(name) !== null);
+  return Object.freeze(
+    judgeMediaAccess(root, { uid: account?.uid ?? null, gids }, {
+      lstat: path => ports.fs.lstat(path),
+      asAgent: askable
+        ? (level) => {
+            // The door judges every value before it spawns and THROWS on a path it does not take
+            // (a space, an accent: realpath of a linked media root gave one, and every init run
+            // died here). This item never blocks: the level is reported as not judged.
+            try {
+              return ports.exec.accessAs({ user, group: primary, groups: named, path: level.path, need: level.need }).code === 0;
+            } catch (error) {
+              return { unaskable: stripControls(error instanceof Error ? error.message : String(error)).replace(/^exec: /, '') };
+            }
+          }
+        : null,
+    }),
+  );
+}
+
+/**
+ * The WEB SERVER's reach of a shared media root (media_access.ts header): its account as the web
+ * server itself names it (`-S` User:, nginx `user`), its primary group and every group the group
+ * database gives it; `search` at every level; the kernel asked as that identity where the bits
+ * say no (an access list counts). Null when the account is not known or not in the account
+ * database (nothing can be asked as it, and nothing is guessed).
+ */
+function observeMediaWebAccess(layout: AgentLayout, facts: HostFacts, ports: DeclaredPorts): DeclaredFacts['mediaWebAccess'] {
+  const root = sharedMediaRoot(layout, ports);
+  const who = webIdentity(facts);
+  if (root === null || who === null) return null;
+  const access = judgeMediaAccess(root, { uid: who.uid, gids: who.gids }, { lstat: path => ports.fs.lstat(path), asAgent: who.primary === null ? null : askedAs(ports, who.user, who.primary, who.named) }, 'search');
+  return Object.freeze({ ...access, user: who.user });
+}
+
+/** A shared media root as it resolves, or null (another mode, no root, or the mount itself is missing). */
+function sharedMediaRoot(layout: AgentLayout, ports: DeclaredPorts): string | null {
+  if (layout.media.mode !== 'shared' || layout.media.root === null) return null;
+  return ports.fs.realpath(layout.media.root);
+}
+
+/** The web server's account as the account database has it: its uid, primary group and every group that lists it. */
+function webIdentity(facts: HostFacts): { user: string; uid: number; primary: string | null; named: string[]; gids: number[] } | null {
+  const user = facts.web.runUser;
+  const { users, groups } = facts.accounts;
+  const account = users.find(row => row.name === user);
+  if (user === null || account === undefined) return null;
+  const member = groups.filter(row => row.members.includes(user) && row.gid !== account.gid);
+  return { user, uid: account.uid, primary: groups.find(row => row.gid === account.gid)?.name ?? null, named: member.map(row => row.name), gids: [account.gid, ...member.map(row => row.gid)] };
+}
+
+/**
+ * The kernel asked as one identity (exec door accessAs). The door judges every value before it
+ * spawns and THROWS on a path it does not take (a space, an accent): reported as not askable,
+ * never an abort.
+ */
+function askedAs(ports: DeclaredPorts, user: string, group: string, groups: readonly string[]): NonNullable<Parameters<typeof judgeMediaAccess>[2]['asAgent']> {
+  return level => {
+    try {
+      return ports.exec.accessAs({ user, group, groups: [...groups], path: level.path, need: level.need }).code === 0;
+    } catch (error) {
+      return { unaskable: stripControls(error instanceof Error ? error.message : String(error)).replace(/^exec: /, '') };
+    }
+  };
+}
+
 export function observeDeclared(layout: AgentLayout, facts: HostFacts, ports: DeclaredPorts, options: DeclaredOptions = {}): DeclaredFacts {
   const { fs, io, exec } = ports;
   const trustRoot = options.trustRoot ?? '/';
   const rootUid = facts.accounts.users.find(user => user.name === 'root')?.uid ?? 0;
 
   const paths = new Map<string, PathFacts>();
-  const ancestorProblems = new Map<string, readonly string[]>();
+  const ancestorProblems = new Map<string, readonly AncestorProblem[]>();
   for (const path of declaredWritePaths(layout)) {
     const found = fs.lstat(path);
     if (found) paths.set(path, found);
@@ -1044,6 +1449,8 @@ export function observeDeclared(layout: AgentLayout, facts: HostFacts, ports: De
     siblings: Object.freeze(siblings),
     stateRoot: stateRootKind(fs, io, layout),
     home: observeHome(layout, facts, ports, options),
+    mediaAccess: observeMediaAccess(layout, facts, ports),
+    mediaWebAccess: observeMediaWebAccess(layout, facts, ports),
     selinuxPending,
     hostShared: Object.freeze({
       group: facts.accounts.groups.some(group => group.name === PUBHOST_GROUP),

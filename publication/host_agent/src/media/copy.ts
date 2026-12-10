@@ -38,7 +38,16 @@
  * the disk is the truth); EVERY other non-directory entry (a symlink, never followed nor
  * descended; a fifo, socket or device; a hidden file; a file under a hidden directory) is
  * an `irregular` path on the page where it falls. A planted link or dotfile is therefore
- * visible to reconcile and to deletion verification, and deletable. An unreadable
+ * visible to reconcile and to deletion verification, and deletable. A leaf whose path is
+ * OUTSIDE the shared path grammar (a C0/DEL byte, a backslash, over 1024 bytes — what the
+ * engine can neither put nor name in a delete) is neither: it is counted in `unaddressable`
+ * `{count, sample}` on the page where it falls — the exact count, the first
+ * UNADDRESSABLE_SAMPLE_MAX names, and one `[media.manifest] unaddressable` journal line (W8b
+ * #9/#11: a whole-name list had no bound, so a root of such names outgrew the 16 MB cap again)
+ * — never counts toward the limit and never becomes a cursor (RCX-205: one
+ * such name in `entries` made the engine refuse the WHOLE manifest, stopping that host's media
+ * copy until someone removed the file by hand). It is reported, not deleted: it is not a file
+ * the engine put, and the operator decides. An unreadable
  * directory FAILS the call: a shorter list would let the engine record an unpublish as
  * verified while the bytes are still there.
  *
@@ -47,10 +56,18 @@
  * or body and a busy path are refused before any work and are not audited (the phase-2
  * release routes' rule).
  *
+ * MARKERS, PAGED (RCX-210): the manifest's first page carried EVERY marker, so past ~0.8–1M
+ * published keys the page outgrew the engine's 16 MB response cap and the host never converged
+ * again. `media.markers {cursor, limit}` pages them by key (cursor = the last key of the page);
+ * `media.manifest` with `markers=0` leaves them off its first page. A manifest asked without it
+ * keeps the old shape (an engine that has not moved yet).
+ *
  * Module state: `keyLocks` (per-key promise chains, shape copied from
  * src/diffusion/targets/mediastore/media_index.ts withKeyLock — entries deleted once their
- * chain drains) and `puttingPaths` (single-flight per path). Pure serialization; no request
- * identity is held.
+ * chain drains), `puttingPaths` (single-flight per path), and the marker snapshot
+ * (`markerSnapshot` + `markerGeneration`: the sorted pub/ list a markers walk pages through,
+ * dropped at the walk's last page or after its TTL — see markerKeys). No request identity is
+ * held.
  */
 
 import { randomBytes } from 'node:crypto';
@@ -97,6 +114,13 @@ export const INCOMING_DIR = join(COPY_STATE_DIR, 'incoming');
 export const MAX_DELETE_PATHS = 1000;
 export const MANIFEST_DEFAULT_LIMIT = 1000;
 export const MANIFEST_MAX_LIMIT = 5000;
+/**
+ * How many unaddressable names one manifest page names (W8b #9/#11). The COUNT is exact; the
+ * names are a sample, so a page stays bounded whatever the root holds — at most this many
+ * paths (each ≤ PATH_MAX, ≤ 6 JSON bytes a byte) ≈ 2.4 MB worst case, far under the engine's
+ * 16 MB response cap.
+ */
+export const UNADDRESSABLE_SAMPLE_MAX = 100;
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const CURSOR = /^[A-Za-z0-9_-]{1,2000}$/;
@@ -483,6 +507,14 @@ export async function markKey(target: CopyTarget, key: unknown, published: unkno
 
 /** lstat, not existsSync: a dangling or foreign marker link is present and removed by mark(false). */
 async function setMarker(root: string, key: string, published: boolean): Promise<boolean> {
+  try {
+    return await writeMarker(root, key, published);
+  } finally {
+    markerGeneration += 1; // after the write: a marker list read before it is no longer reused
+  }
+}
+
+async function writeMarker(root: string, key: string, published: boolean): Promise<boolean> {
   const marker = join(root, PUB_DIR, key);
   const st = await lstatOrNull(marker);
   const present = st !== null && !st.isDirectory();
@@ -511,7 +543,41 @@ export interface ManifestPage {
   irregular: string[];
   /** Every non-directory `pub/` entry named like a key, sorted — first page only; later pages carry []. */
   markers: string[];
+  /** Leaves on this page's range whose path is outside the shared grammar (RCX-205): reported only. */
+  unaddressable: UnaddressableTally;
   next: string | null;
+}
+
+/** The exact count of unaddressable leaves on a page, and the first UNADDRESSABLE_SAMPLE_MAX of them in path order. */
+export interface UnaddressableTally {
+  count: number;
+  sample: string[];
+}
+
+function emptyTally(): UnaddressableTally {
+  return { count: 0, sample: [] };
+}
+
+function tally(into: UnaddressableTally, path: string): void {
+  into.count += 1;
+  if (into.sample.length < UNADDRESSABLE_SAMPLE_MAX) into.sample.push(path);
+}
+
+/** `first` precedes `then` in path order, so its sample is full whenever `then` could add to it. */
+function joinTallies(first: UnaddressableTally, then: UnaddressableTally): UnaddressableTally {
+  return {
+    count: first.count + then.count,
+    sample: [...first.sample, ...then.sample].slice(0, UNADDRESSABLE_SAMPLE_MAX),
+  };
+}
+
+/**
+ * The journal line (the agent's log convention: `[<command>] <json>`, captured by systemd), so
+ * an operator learns of the names whatever the engine does with the key. JSON-escaped: a
+ * name's C0 bytes cannot forge a line.
+ */
+function logUnaddressable(found: UnaddressableTally): void {
+  if (found.count > 0) console.warn(`[media.manifest] unaddressable ${JSON.stringify(found)}`);
 }
 
 export function encodeCursor(path: string): string {
@@ -531,23 +597,38 @@ interface Listed {
   irregular: boolean;
 }
 
-export async function mediaManifest(target: CopyTarget, cursor: string | null, limit: number): Promise<ManifestPage> {
+export async function mediaManifest(
+  target: CopyTarget,
+  cursor: string | null,
+  limit: number,
+  withMarkers = true,
+): Promise<ManifestPage> {
   const root = requireCopyRoot(target);
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > MANIFEST_MAX_LIMIT) {
     throw new ValidationError(`limit must be an integer from 1 to ${MANIFEST_MAX_LIMIT}`, 'body_invalid');
   }
   const after = cursor === null ? null : decodeCursor(cursor);
-  const listed: Listed[] = [];
-  await walk(root, '', false, after, limit + 1, listed);
-  const page = listed.slice(0, limit);
+  const out: WalkOut = { listed: [], limit, onPage: emptyTally(), pastLast: emptyTally() };
+  await walk(root, '', false, after, out);
+  const page = out.listed.slice(0, limit);
   const { entries, irregular } = await describePage(root, page);
   const last = page[page.length - 1];
+  const next = out.listed.length > limit && last !== undefined ? last.path : null;
+  // past the page's last leaf, the next page walks them again: each is counted on exactly one page
+  const unaddressable = next === null ? joinTallies(out.onPage, out.pastLast) : out.onPage;
+  logUnaddressable(unaddressable);
   return {
     entries,
     irregular,
-    markers: after === null ? await listMarkers(root) : [],
-    next: listed.length > limit && last !== undefined ? encodeCursor(last.path) : null,
+    markers: after === null && withMarkers ? await listMarkers(root) : [],
+    unaddressable,
+    next: next === null ? null : encodeCursor(next),
   };
+}
+
+/** A path the engine can name (put, delete, verify): the agent's own delete grammar (RCX-205). */
+function addressable(path: string): boolean {
+  return classifyMediaPath(path, 'delete').ok;
 }
 
 async function describePage(root: string, page: Listed[]): Promise<{ entries: ManifestEntry[]; irregular: string[] }> {
@@ -600,23 +681,34 @@ function subtreeBefore(prefix: string, after: string | null): boolean {
   return after !== null && prefix < after && !after.startsWith(prefix);
 }
 
+interface WalkOut {
+  /** Addressable leaves, path order; the page limit counts these only (the walk stops at limit + 1). */
+  listed: Listed[];
+  limit: number;
+  /** Leaves outside the shared grammar met before the page's last leaf (never a cursor). Tallied, never listed whole. */
+  onPage: UnaddressableTally;
+  /** …and after it: on this page only if no further leaf follows, else the next page's. */
+  pastLast: UnaddressableTally;
+}
+
 /** `hidden`: an ancestor segment starts with '.' — every leaf below it is irregular. */
 async function walk(
   root: string,
   rel: string,
   hidden: boolean,
   after: string | null,
-  max: number,
-  out: Listed[],
+  out: WalkOut,
 ): Promise<void> {
   for (const child of await children(root, rel)) {
-    if (out.length >= max) return;
+    if (out.listed.length > out.limit) return;
     const path = rel === '' ? child.name : `${rel}/${child.name}`;
     if (child.kind !== 'dir') {
-      if (after === null || path > after) out.push({ path, irregular: hidden || child.kind === 'irregular' });
+      if (after !== null && path <= after) continue;
+      if (!addressable(path)) tally(out.listed.length < out.limit ? out.onPage : out.pastLast, path);
+      else out.listed.push({ path, irregular: hidden || child.kind === 'irregular' });
       continue;
     }
-    if (!subtreeBefore(`${path}/`, after)) await walk(root, path, hidden || child.name.startsWith('.'), after, max, out);
+    if (!subtreeBefore(`${path}/`, after)) await walk(root, path, hidden || child.name.startsWith('.'), after, out);
   }
 }
 
@@ -642,8 +734,103 @@ async function describeFile(root: string, path: string): Promise<ManifestEntry |
   return { path, size: st.size, sha256 };
 }
 
+export interface MarkersPage {
+  /** `pub/` markers named like a key, sorted, after the cursor. */
+  markers: string[];
+  /** The last key of this page when more follow, else null. */
+  next: string | null;
+}
+
+/** media.markers (RCX-210): the markers, `limit` at a time, by key; the cursor is the last key seen. */
+export async function mediaMarkers(target: CopyTarget, cursor: string | null, limit: number): Promise<MarkersPage> {
+  const root = requireCopyRoot(target);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MANIFEST_MAX_LIMIT) {
+    throw new ValidationError(`limit must be an integer from 1 to ${MANIFEST_MAX_LIMIT}`, 'body_invalid');
+  }
+  if (cursor !== null && !MARKER_KEY.test(cursor)) {
+    throw new ValidationError('cursor is not a marker key', 'body_invalid');
+  }
+  const keys = await markerKeys(root, cursor === null);
+  const start = cursor === null ? 0 : firstAfter(keys, cursor);
+  const page = keys.slice(start, start + limit);
+  const more = keys.length > start + limit;
+  if (!more) markerSnapshot = null; // the walk is done: release the list
+  return { markers: page, next: more ? (page[page.length - 1] ?? null) : null };
+}
+
+/**
+ * THE MARKER SNAPSHOT (W8b #15): a walk's first page (no cursor) always reads pub/ afresh and
+ * keeps the sorted list; each later page slices it at the cursor (binary search) instead of
+ * re-reading and re-sorting the whole directory — one convergence of 1M markers at 5000 a page
+ * was 200 full reads and sorts. The list is reused only while nothing could have changed it:
+ * same root, no media.mark since it was read (`markerGeneration`, bumped AFTER each marker write,
+ * so a write racing the read invalidates it), pub/ itself unchanged (dev, ino, mtime and ctime
+ * in ns: a marker added or removed by hand changes them), and younger than
+ * MARKER_SNAPSHOT_TTL_MS. Anything else re-reads, as before. A walk that outlives one same-tick
+ * hand edit behaves as if it had started a moment earlier; the next walk reads afresh.
+ */
+const MARKER_SNAPSHOT_TTL_MS = 10 * 60_000;
+
+interface MarkerSnapshot {
+  root: string;
+  keys: string[];
+  generation: number;
+  identity: string;
+  takenAt: number;
+}
+
+let markerSnapshot: MarkerSnapshot | null = null;
+let markerGeneration = 0;
+
+async function pubIdentity(root: string): Promise<string> {
+  try {
+    const st = await stat(join(root, PUB_DIR), { bigint: true });
+    return `${st.dev}:${st.ino}:${st.mtimeNs}:${st.ctimeNs}`;
+  } catch (error) {
+    if (errnoOf(error) === 'ENOENT') return 'absent';
+    throw error;
+  }
+}
+
+async function markerKeys(root: string, fresh: boolean): Promise<string[]> {
+  const identity = await pubIdentity(root);
+  const held = markerSnapshot;
+  if (
+    !fresh &&
+    held !== null &&
+    held.root === root &&
+    held.generation === markerGeneration &&
+    held.identity === identity &&
+    Date.now() - held.takenAt < MARKER_SNAPSHOT_TTL_MS
+  ) {
+    return held.keys;
+  }
+  const generation = markerGeneration;
+  const keys = await listMarkers(root);
+  markerSnapshot = { root, keys, generation, identity, takenAt: Date.now() };
+  return keys;
+}
+
+/** The index of the first key strictly after `cursor` in the sorted list. */
+function firstAfter(keys: string[], cursor: string): number {
+  let low = 0;
+  let high = keys.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if ((keys[mid] as string) <= cursor) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
 /** Any non-directory entry named like a key: the gate follows a marker link, so the engine must see it. */
+let markerScans = 0;
+export function markerScansForTests(): number {
+  return markerScans;
+}
+
 async function listMarkers(root: string): Promise<string[]> {
+  markerScans += 1;
   let dirents: Dirent[];
   try {
     dirents = await readdir(join(root, PUB_DIR), { withFileTypes: true });

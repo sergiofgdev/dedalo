@@ -112,7 +112,8 @@ Its guarantees, in the order they are enforced:
   (`ONTOLOGY_MAIN_SECTIONS`, `src/core/ontology/ontology_delete.ts`) in
   `delete_record` mode **uninstalls its whole TLD** — every `dd_ontology` node,
   the main record, and every node record. Global-admin only, matching the blast
-  radius.
+  radius. The uninstall is one transaction: an error part-way undoes all of it,
+  and the registry record stays locked until it ends.
 - **`delete_mode`** chooses the per-record operation: `delete_record` calls
   `deleteSectionRecord()` (full removal, Time-Machine-backed — see
   [`section_record`](section_record.md)); `delete_data` (the default) calls
@@ -184,7 +185,7 @@ const rqo = {
   source: { section_tipo: 'oh1', delete_mode: 'delete_record' },
   sqo: { section_tipo: ['oh1'], filter_by_locators: [{ section_tipo: 'oh1', section_id: 127 }] },
 };
-// → { result: ['127'], msg: 'OK. Request done' }
+// → { ok: true, request_id: '…', data: [127] } (parents refused for their children ride in notices: record.delete_children_refused)
 ```
 
 ## Related

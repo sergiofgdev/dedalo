@@ -22,30 +22,48 @@
  * helpers it reuses (draft.ts, diff.ts, parse/*, pair.ts's planners).
  */
 import { createHash } from 'node:crypto';
-import { basename, dirname, join } from 'node:path';
-import { APACHE_MODULES, BUN_ASSETS, NOLOGIN_SHELLS } from '../exec_contract';
+import { basename, dirname, join, posix } from 'node:path';
 import type { SelinuxBoolean } from '../exec_contract';
+import { APACHE_MODULES, BUN_ASSETS, NOLOGIN_SHELLS } from '../exec_contract';
+import { fapolicydRulesCommands, fapolicydRulesCover, fapolicydRulesPath, RECOMMENDED_RUNTIME_ROOT } from '../fapolicyd_rules';
 import type { AgentLayout, HostDeclaration } from '../layout';
 import {
   BUN_KERNEL_FLOOR,
+  canonicalDeclaration,
   DEFAULT_PATHS,
+  dedicatedEngineGroup,
+  ENGINE_ACCOUNT_PLACEHOLDER,
   FAPOLICYD_CONF,
-  FAPOLICYD_TRUST_DIR,
-  TRUST_UNIT_PREFIX,
-  trustFileName,
+  HOME_LAYOUT_NAMES,
   HOME_RELOCATED_NAMES,
   HOME_ROOT_MODE,
+  instanceFapolicydRulesPath,
   MODES,
   NGINX_FLOOR,
   PUBHOST_GROUP,
   SYSTEMD_FLOOR,
   V1_PHP_FLOOR,
-  canonicalDeclaration,
 } from '../layout';
 import { INIT_BASE } from '../lock';
-import { HOME_TRAVERSE_TYPE, HTTPD_READABLE_TYPES, escapeSpec, isHomeLayout, moduleNeeded } from '../selinux';
-import { FOREIGN_MODULE_HINT, SELINUX_MODULE_NAME, SELINUX_MODULE_PRIORITY, V2_TREE_TYPE, installedModule, selinuxModulePath } from '../selinux_module';
-import { unifiedDiff, lineEditDiff } from './diff';
+import { rotatedWebLog, rotatedWebLogName, WEB_LOG_SUFFIX } from '../render/logrotate';
+import {
+  escapeSpec,
+  HOME_TRAVERSE_TYPE,
+  HTTPD_READABLE_TYPES,
+  isHomeLayout,
+  moduleNeeded,
+} from '../selinux';
+import {
+  FOREIGN_MODULE_HINT,
+  installedModule,
+  SELINUX_MODULE_NAME,
+  SELINUX_MODULE_PRIORITY,
+  selinuxModulePath,
+  V2_TREE_TYPE,
+} from '../selinux_module';
+import { proposedAccount } from './api_ask';
+import { MARIADB_SERVER_PACKAGE, MARIADB_SOCKET_CANDIDATES, MARIADB_TCP_HOST, MARIADB_TCP_PORT, MARIADB_UNIT, MARIADB_UNIT_NAMES } from './constants';
+import { lineEditDiff, unifiedDiff } from './diff';
 import type { DraftCompletion, DraftDecision } from './draft';
 import {
   describeVhost,
@@ -60,38 +78,49 @@ import {
   versionAtLeast,
   vhostSha8,
 } from './draft';
-import { pairItem, pairPlan } from './pair';
-import { REFERENCE_MARKER } from './web_edit';
-import { soleMemberProblem } from './parse/accounts';
+import { siteOrigin } from './final_screen';
+import { DOCS_BASE } from './help';
+import { assertExplained, assertNoSkipTrap, shellWord, skipTrapChains } from './item_rules';
+import { BY_HAND, BY_HAND_LABEL, BY_HAND_ONLY_STOP, leaveIt, restartByHandLine, whyOf } from './item_text';
+import { MARIADB_ELSEWHERE, MARIADB_ITEM, mariadbMissing, socketWhere } from './mariadb_prerequisite';
+import type { MediaAccess } from './media_access';
+import { aclCommands, aclUnprintable } from './media_access';
+import { pairItem, pairPlan, WORK_PAIR_SOURCE, workRuleFiles, workUnitLabel } from './pair';
+import { groupHolders } from './parse/accounts';
 import { unsupportedReason } from './parse/os';
-import { STRICT_INTEGRITY } from './parse/fapolicyd';
 import { POLKIT_DBUS_SERVICE, POLKIT_JS_FLOOR, POLKIT_UNIT } from './parse/polkit';
 import type {
   Action,
+  ApiAccountSource,
   CompareCtx,
   DeclaredFacts,
   FpmInstall,
   HostFacts,
   InitAction,
+  InstallerMap,
   Item,
   ItemArea,
   ItemList,
   ItemOption,
   MapDef,
+  MariadbAccountRow,
   Vhost,
+  WorkUnit,
 } from './types';
 import { ITEM_ID_PATTERN } from './types';
-import { MARIADB_SOCKET_CANDIDATES, MARIADB_TCP_HOST, MARIADB_TCP_PORT } from './constants';
+import { REFERENCE_MARKER } from './web_edit';
+import { isUnresolvedLog, judgeSiteLogs } from './web_logs';
 
 /**
  * What allow_filesystem_mark = 1 does to polkit (measured, RHEL 10.2 two-machine drill, 2026-10-09):
  * polkit.service is sandboxed, so fapolicyd starts checking polkitd, which reads its rules files as
  * language files (application/javascript). fapolicyd-filter.conf leaves /usr/share out of the rpm
  * trust, so at polkit's next reload the distribution's own rules stop loading — host-wide. The
- * agent's own rule is in the instance's trust file (fapolicyd_trust.ts), so the agent keeps its grant.
+ * agent's own rule is named in the instance's fapolicyd rule file (fapolicyd_instance.ts: `allow
+ * perm=open all : path=<it>`), so the agent keeps its grant.
  */
 const FAPOLICYD_POLKIT_FACT =
-  "with allow_filesystem_mark = 1 fapolicyd also checks the sandboxed polkit.service: polkitd reads its rules as language files, and the distribution's own rules (/usr/share/polkit-1/rules.d, left out of the rpm trust by fapolicyd-filter.conf) stop loading at polkit's next reload, host-wide (measured, RHEL 10.2: journalctl -u polkit shows 'Error loading script'); this instance's own polkit rule is in its trust file, so the agent keeps its grant";
+  "with allow_filesystem_mark = 1 fapolicyd also checks the sandboxed polkit.service: polkitd reads its rules as language files, and the distribution's own rules (/usr/share/polkit-1/rules.d, left out of the rpm trust by fapolicyd-filter.conf) stop loading at polkit's next reload, host-wide (measured, RHEL 10.2: journalctl -u polkit shows 'Error loading script'); this instance's own polkit rule is named in its fapolicyd rule file, so the agent keeps its grant";
 
 /* ── the item catalog ─────────────────────────────────────────────────────────────── */
 
@@ -112,6 +141,7 @@ export const ITEM_IDS = Object.freeze([
   'host.systemd',
   'host.polkit',
   'host.sudo',
+  'host.mariadb',
   'host.web',
   'host.php_mode',
   'host.fpm_install',
@@ -119,10 +149,11 @@ export const ITEM_IDS = Object.freeze([
   'host.kernel',
   'host.noexec',
   'host.fapolicyd',
-  'host.fapolicyd_integrity',
   'host.fapolicyd_mounts',
+  'host.fapolicyd_work',
   'host.unit_sandbox',
   'host.remi_label',
+  'host.fpm_config_test',
   'host.fpm_cli',
   'host.cpu',
   'host.tools',
@@ -149,6 +180,8 @@ export const ITEM_IDS = Object.freeze([
   'account.v2_user',
   'account.v1_user',
   'account.engine_group',
+  'account.media_access',
+  'account.media_web_access',
   'home.root',
   'selinux.home_traverse',
   'selinux.proxy_connect',
@@ -161,6 +194,7 @@ export const ITEM_IDS = Object.freeze([
   'declaration.write',
   'provision.apply',
   'provision.restart',
+  'api_config.database_account',
   'api_config.v2_env',
   'api_config.v1_config',
   'web.modules',
@@ -204,20 +238,34 @@ export function unknownAnswers(items: readonly Item[], answers: ReadonlyMap<stri
 
 /* ── builders ─────────────────────────────────────────────────────────────────────── */
 
-const MANUAL: ItemOption = Object.freeze({ id: 'manual', label: 'I will do it by hand (the commands are printed)', resolves: 'manual' });
-const ACT: ItemOption = Object.freeze({ id: 'act', label: 'do it', resolves: 'act' });
-const SKIP: ItemOption = Object.freeze({ id: 'skip', label: 'leave it as it is', resolves: 'skip' });
+/** "By hand" beside an option init could take, with what THIS item's by-hand answer means. */
+function byHand(effect: string, label = BY_HAND_LABEL): ItemOption {
+  return Object.freeze({ ...BY_HAND, label, effect });
+}
+
+/** The option init carries out itself (id `act`): its own label and what it does. */
+function act(label: string, effect: string): ItemOption {
+  return Object.freeze({ id: 'act', label, resolves: 'act', effect });
+}
+
 /**
- * `act`, answered only by typing it (decision_class.ts): the option edits an operator file or sets
- * an SELinux boolean / label on the operator's path — Enter never takes it as a default.
+ * `act` on a file of the operator's (decision_class.ts): choosing it asks for a typed `yes`.
+ * Owner decision 2026-11-28: only an edit of the operator's own file (or the removal of a secret)
+ * is confirmed by typing; an SELinux boolean is an ordinary numbered choice.
  */
-const ACT_TYPED: ItemOption = Object.freeze({ ...ACT, confirm: 'typed' });
+function actOnYourFile(label: string, effect: string): ItemOption {
+  return Object.freeze({ ...act(label, effect), confirm: 'typed' });
+}
 
 type Draft = { -readonly [K in keyof ComparedItem]: ComparedItem[K] };
 
 function item(id: string, area: ItemArea, list: ItemList, title: string, extra: Partial<Draft> = {}): ComparedItem {
   if (!ITEM_ID_PATTERN.test(id)) throw new Error(`compare: item id '${id}' breaks ${ITEM_ID_PATTERN.source}`);
-  return Object.freeze({
+  assertNoSkipTrap(id, extra.options, extra.optional === true);
+  // Why it matters: the call site's own sentence, else the item's (item_text.ts). A decision
+  // without one is refused HERE (item_rules.ts), as is an option that does not say what it does.
+  const why = extra.why ?? (list === 'decision' ? whyOf(id) : undefined);
+  const row = {
     id,
     area,
     list,
@@ -230,7 +278,10 @@ function item(id: string, area: ItemArea, list: ItemList, title: string, extra: 
     operatorFile: false,
     hostWide: false,
     ...extra,
-  });
+    ...(why === undefined ? {} : { why }),
+  };
+  assertExplained(row);
+  return Object.freeze(row);
 }
 
 function right(id: string, area: ItemArea, title: string, facts: readonly string[] = [], extra: Partial<Draft> = {}): ComparedItem {
@@ -242,7 +293,7 @@ function blocked(id: string, area: ItemArea, title: string, facts: readonly stri
   return item(id, area, 'decision', title, {
     facts: [...facts],
     commands: [...commands],
-    options: [MANUAL],
+    options: [BY_HAND_ONLY_STOP],
     defaultOption: 'manual',
     blocking: true,
     ...extra,
@@ -254,11 +305,17 @@ function fromDecision(decision: DraftDecision, after: readonly string[] = []): C
     facts: [...decision.facts],
     commands: [...decision.commands],
     options: [...decision.options],
+    ...(decision.why === undefined ? {} : { why: decision.why }),
     ...(decision.defaultOption === undefined ? {} : { defaultOption: decision.defaultOption }),
+    ...(decision.noRecommendation === undefined
+      ? {}
+      : { noRecommendation: decision.noRecommendation }),
     blocking: decision.blocking,
     after: [...after],
   });
 }
+
+export { shellWord };
 
 function sha8(text: string): string {
   return createHash('sha256').update(text).digest('hex').slice(0, 8);
@@ -298,78 +355,115 @@ function fapolicydSet(key: string, value: string): string {
   return `grep -qE '^[[:space:]]*${key}[[:space:]]*=' ${FAPOLICYD_CONF} && sed -i -E 's/^[[:space:]]*${key}[[:space:]]*=.*/${key} = ${value}/' ${FAPOLICYD_CONF} || echo '${key} = ${value}' >> ${FAPOLICYD_CONF}`;
 }
 
-/** `integrity = sha256`, then the restart that reads it. */
-export const FAPOLICYD_INTEGRITY_COMMANDS: readonly string[] = Object.freeze([fapolicydSet('integrity', 'sha256'), 'systemctl try-restart fapolicyd']);
-/** `allow_filesystem_mark = 1`, then the restart that reads it. */
-export const FAPOLICYD_MOUNTS_COMMANDS: readonly string[] = Object.freeze([fapolicydSet('allow_filesystem_mark', '1'), 'systemctl try-restart fapolicyd']);
+/**
+ * `allow_filesystem_mark = 0` (fapolicyd's default), then the restart that reads it. NOT 1 (C6 campaign
+ * 2026-11-30, S4, RHEL 10.2): with 1 fapolicyd also checks the sandboxed web server, which is then
+ * denied every untrusted language file it serves — the work system's published client (`.js`)
+ * answered 403 — and polkit (FAPOLICYD_POLKIT_FACT).
+ */
+export const FAPOLICYD_MOUNTS_COMMANDS: readonly string[] = Object.freeze([fapolicydSet('allow_filesystem_mark', '0'), 'systemctl try-restart fapolicyd']);
 
+/**
+ * host.fapolicyd_mounts. 0 (the default) is RIGHT: the sandboxed services (the agent, v2, the
+ * web server) are not checked — the instance's rule file lets the agent's code run anyway. 1 is the
+ * one worth changing back: the web server is checked too and denied the untrusted `.js` it serves.
+ */
+function fapolicydMountsItem(filesystemMark: boolean): ComparedItem {
+  const unchecked =
+    "allow_filesystem_mark = 0 (fapolicyd's default): it marks mounts, so it never sees what a service with its own mount namespace opens — the agent, v2 and the web server (ProtectSystem=, ProtectHome=, PrivateTmp=) run unchecked, whatever its rules say (measured, RHEL 9.8)";
+  if (!filesystemMark) {
+    return right('host.fapolicyd_mounts', 'host', 'fapolicyd and the services', [
+      unchecked,
+      "allow_filesystem_mark = 1 would check them, and then denies the sandboxed web server every untrusted language file it serves: the work system's published client (.js) answered 403 (measured, RHEL 10.2) — keep 0",
+    ]);
+  }
+  return item('host.fapolicyd_mounts', 'host', 'decision', 'fapolicyd and the services', {
+    facts: [
+      'allow_filesystem_mark = 1: fapolicyd also checks the sandboxed web server, which is then denied every untrusted language file it serves — the work system\'s published client (.js) answered 403 (measured, RHEL 10.2), and so would the Publication API v1 release',
+      FAPOLICYD_POLKIT_FACT,
+      'allow_filesystem_mark = 0 (the default) stops that: the sandboxed services run unchecked by fapolicyd (recommended)',
+    ],
+    commands: [...FAPOLICYD_MOUNTS_COMMANDS],
+    options: [
+      byHand('you set allow_filesystem_mark = 0 yourself with the two commands shown (it changes fapolicyd for the whole server). init goes on with the install meanwhile', "I'll change it by hand"),
+      leaveIt('fapolicyd keeps checking the sandboxed services: the web server stays denied the untrusted .js it serves (403) unless a rules file of yours allows it'),
+    ],
+    defaultOption: 'manual',
+    optional: true,
+    hostWide: true,
+  });
+}
+
+/**
+ * host.fapolicyd_work (C6 campaign 2026-11-30, S4): the work system on this host runs the pairing
+ * as its account with its own Bun, which reads its checkout's TypeScript — and fapolicyd's default
+ * rules deny an unprivileged account an untrusted program and every untrusted `.js`/`.ts` (measured:
+ * EPERM reading scripts/publication_host_pair.ts, no pairing). Right when one of Dédalo's rule files
+ * (the work installer writes one per instance) already lets that Bun run and open the checkout;
+ * else the rule file to write, by directory — never trust entries (35 318 of them overflowed
+ * fapolicyd's database). One file per work account with all its runtimes and trees, and an execute
+ * rule only for a Bun directory that is root's alone (pair.ts workRuleFiles). Printed, written by
+ * the operator: init writes no file under /etc/fapolicyd.
+ */
+function fapolicydWorkItem(facts: HostFacts): ComparedItem | null {
+  if (facts.work.length === 0) return null;
+  const rules = facts.fapolicyd.rules ?? [];
+  const uncovered = facts.work.filter(unit => !fapolicydRulesCover(rules, unit.bun, `${unit.checkout}/${WORK_PAIR_SOURCE}`));
+  if (uncovered.length === 0) {
+    return right('host.fapolicyd_work', 'host', 'fapolicyd and the work system', [
+      `a Dédalo rule file in /etc/fapolicyd/rules.d lets the work system's Bun run and open its checkout (${facts.work.map(unit => unit.checkout).join(', ')}): the pairing can run`,
+    ]);
+  }
+  const { files, refused } = workRuleFiles(facts.work, uncovered);
+  const commands = files.map(file => fapolicydRulesCommands(file)[0] as string);
+  if (commands.length > 0) commands.push('fagenrules --load');
+  const paths = files.map(file => fapolicydRulesPath(file.name));
+  return item('host.fapolicyd_work', 'host', 'decision', 'fapolicyd and the work system', {
+    facts: [
+      `fapolicyd is installed (${facts.fapolicyd.active ? 'running' : 'not running now'}) and no Dédalo rule file lets the work system's Bun (${uncovered.map(unit => unit.bun).join(', ')}) run and open its checkout: the pairing runs that Bun as ${uncovered.map(unit => unit.user).join(', ')}, and fapolicyd denies it (EPERM, 'Operation not permitted' — measured, RHEL 10.2)`,
+      ...(paths.length === 0
+        ? []
+        : [`the commands write ${paths.join(', ')} (one file per work account, with every Bun directory and checkout of that account's work systems): that Bun's directory may run and open the checkout, by directory — no file is added to the trust database (trusting the tree file by file overflowed it: MDB_MAP_FULL), then fagenrules loads it`]),
+      ...refused,
+    ],
+    commands,
+    options: [
+      commands.length === 0
+        ? byHand(`there is no command to run: you install Bun under ${RECOMMENDED_RUNTIME_ROOT} (root-owned) and point the work system's service at it, then run init again for the rule. init goes on meanwhile; the pairing ${facts.fapolicyd.active ? 'fails until then' : 'needs it once fapolicyd runs'}`, "I'll move Bun by hand")
+        : byHand(`you run the commands shown as root (a file of Dédalo's own under /etc/fapolicyd/rules.d; one already there that is not Dédalo's is left as it is). init goes on meanwhile; the pairing ${facts.fapolicyd.active ? 'fails until it is loaded' : 'needs it once fapolicyd runs'}`, "I'll write it by hand"),
+      leaveIt(`no rule is written: while fapolicyd runs, the pairing fails with EPERM (init names fapolicyd as the cause)`),
+    ],
+    defaultOption: 'manual',
+    optional: true,
+    hostWide: true,
+  });
+}
+
+/**
+ * host.fapolicyd (C7 campaign 2026-11-30, S4). Nothing to decide: provision apply writes ONE rule
+ * file for the instance (fapolicyd_instance.ts) — its Bun directory may run and open the agent's
+ * code and the releases, BY DIRECTORY — and loads it. No trust entry: the trust file it replaced
+ * (one line per file of every release) overflowed fapolicyd's database at the first push, and so
+ * neither fapolicyd's `trust` backends nor its `integrity` mode decide anything for Dédalo any
+ * more (the two items that judged them are gone: a question whose answer changes nothing).
+ */
 function fapolicydItems(facts: HostFacts, layout: AgentLayout | null, decl: HostDeclaration | null): ComparedItem[] {
   const fapolicyd = facts.fapolicyd;
   if (!fapolicyd.installed) return [right('host.fapolicyd', 'host', 'fapolicyd', ['fapolicyd is not installed'])];
   const instance = layout?.instance ?? decl?.instance ?? '<instance>';
-  const unit = `${TRUST_UNIT_PREFIX}${instance}.service`;
-  const file = join(FAPOLICYD_TRUST_DIR, trustFileName(instance));
+  // `<instance>` before a declaration exists: the same spelling, as a placeholder the operator reads.
+  const file = instanceFapolicydRulesPath(instance);
   const conf = fapolicyd.conf;
-  if (conf === null) {
-    return [
-      blocked('host.fapolicyd', 'host', 'fapolicyd', [`fapolicyd is installed but ${FAPOLICYD_CONF} could not be read: whether it reads ${FAPOLICYD_TRUST_DIR} cannot be judged`], [`fapolicyd-cli --check-config`], { hostWide: true }),
-    ];
-  }
-  const out: ComparedItem[] = [];
-  if (!conf.trust.includes('file')) {
-    out.push(
-      blocked(
-        'host.fapolicyd',
-        'host',
-        'fapolicyd',
-        [`fapolicyd's trust = ${conf.trust.join(',') || '(empty)'} has no 'file' backend: it never reads ${FAPOLICYD_TRUST_DIR}, so the agent and its releases would stay untrusted — add it, then answer manual`],
-        [`sed -i -E 's/^([[:space:]]*trust[[:space:]]*=[[:space:]]*)(.*)$/\\1\\2,file/' ${FAPOLICYD_CONF}`, 'systemctl try-restart fapolicyd'],
-        { hostWide: true },
-      ),
-    );
-  } else {
-    out.push(
-      right('host.fapolicyd', 'host', 'fapolicyd', [
-        `fapolicyd is installed (${fapolicyd.active ? 'running' : 'not running'}; trust = ${conf.trust.join(',')})`,
-        `trust is automatic: provision apply writes ${file} (bun_bin, agent_dir and each served API's current and previous release) and renders ${unit}, the one unit the agent may start — after every release install or rollback; nothing to run by hand`,
-      ]),
-    );
-  }
-  if (conf.filesystemMark) {
-    out.push(right('host.fapolicyd_mounts', 'host', 'fapolicyd and the services', ['allow_filesystem_mark = 1: fapolicyd checks what the sandboxed services open too', FAPOLICYD_POLKIT_FACT]));
-  } else {
-    out.push(
-      item('host.fapolicyd_mounts', 'host', 'decision', 'fapolicyd and the services', {
-        facts: [
-          "allow_filesystem_mark = 0 (fapolicyd's default): it marks mounts, so it never sees what a service with its own mount namespace opens — the agent, v2 and the trust service (ProtectSystem=, ProtectHome=, PrivateTmp=) run unchecked, trusted or not (measured, RHEL 9.8)",
-          'allow_filesystem_mark = 1 makes fapolicyd check them (recommended; host-wide: what containers and overlayfs mounts open is checked too)',
-          FAPOLICYD_POLKIT_FACT,
-        ],
-        commands: [...FAPOLICYD_MOUNTS_COMMANDS],
-        options: [MANUAL, SKIP],
-        defaultOption: 'manual',
-        optional: true,
-        hostWide: true,
-      }),
-    );
-  }
-  if (STRICT_INTEGRITY.includes(conf.integrity)) {
-    out.push(right('host.fapolicyd_integrity', 'host', 'fapolicyd integrity', [`integrity = ${conf.integrity}: a trusted file changed after it was trusted is denied`]));
-  } else {
-    out.push(
-      item('host.fapolicyd_integrity', 'host', 'decision', 'fapolicyd integrity', {
-        facts: [
-          `integrity = ${conf.integrity}: fapolicyd re-checks a trusted file by ${conf.integrity === 'size' ? 'its size only' : 'its path only'} — a release or agent file changed AFTER it was trusted would still run`,
-          'integrity = sha256 makes fapolicyd hash a trusted file when it is opened and deny it on any change (recommended; a host-wide setting — every trusted program pays the first hash)',
-        ],
-        commands: [...FAPOLICYD_INTEGRITY_COMMANDS],
-        options: [MANUAL, SKIP],
-        defaultOption: 'manual',
-        optional: true,
-        hostWide: true,
-      }),
-    );
-  }
+  const out: ComparedItem[] = [
+    right('host.fapolicyd', 'host', 'fapolicyd', [
+      `fapolicyd is installed (${fapolicyd.active ? 'running' : 'not running'})`,
+      `nothing to run by hand: provision apply writes ${file} — the agent's Bun directory may run, and open the agent's code and the releases, by directory — and has fapolicyd read it. A release pushed later needs nothing more, and no file is added to fapolicyd's trust database`,
+      ...(conf === null ? [`${FAPOLICYD_CONF} could not be read: allow_filesystem_mark is not judged (fapolicyd-cli --check-config)`] : []),
+    ]),
+  ];
+  if (conf !== null) out.push(fapolicydMountsItem(conf.filesystemMark));
+  const work = fapolicydWorkItem(facts);
+  if (work !== null) out.push(work);
   return out;
 }
 
@@ -448,6 +542,8 @@ export function compare(
     ...hostItems(env),
     ...declarationItems(env),
     ...accountItems(env),
+    ...mediaAgentAccessItem(env),
+    ...mediaWebAccessItem(env),
     ...homeItems(env),
     ...selinuxItems(env),
   ];
@@ -458,10 +554,99 @@ export function compare(
   items.push(...tailItems(env, items));
   // `after` names only items this run emits (an absent dependency is no dependency).
   const ids = new Set(items.map(row => row.id));
-  return items.map(row => (row.after.every(id => ids.has(id)) ? row : Object.freeze({ ...row, after: row.after.filter(id => ids.has(id)) })));
+  const list = items.map((row) =>
+    row.after.every((id) => ids.has(id))
+      ? row
+      : Object.freeze({ ...row, after: row.after.filter((id) => ids.has(id)) }),
+  );
+  // No trap answer, across items (item_rules.ts): a required item never runs after a skippable one.
+  const chains = skipTrapChains(list);
+  if (chains.length > 0) throw new Error(`compare: ${chains.join('; ')}`);
+  return list;
 }
 
 /* ── 1. host.* (never acted on) ───────────────────────────────────────────────────── */
+
+/**
+ * host.mariadb (C7 S3 F5, mariadb_prerequisite.ts): a configuration file this run writes reaches a
+ * MariaDB of this server, and there is none (or it is stopped) — a prerequisite, said before the
+ * first question with its command. Nothing when a MariaDB was found. `--decide
+ * host.mariadb=elsewhere` says it is reachable somewhere discovery does not look — another
+ * machine, a container, a socket file or a port of its own: init then asks where, as before, and
+ * remembers the answer (answers_kept.ts STATED_ANSWERS: a re-run needs no flag).
+ */
+function mariadbItems(env: Env, install: (packages: string) => string): ComparedItem[] {
+  const { facts, declared, layout } = env;
+  const missing = mariadbMissing(facts.mariadb, {
+    v2Configured: declared?.apiConfig.v2?.exists === true,
+    v1Pending: layout?.v1 != null && declared?.apiConfig.v1?.exists !== true,
+    v1OverNetwork: env.answers.get('api_config.v1_db_transport') === 'tcp',
+    configuredHere: env.ctx.account?.configuredHere ?? null,
+  });
+  if (missing === null) return [];
+  if (env.answers.get(MARIADB_ITEM) === MARIADB_ELSEWHERE) {
+    return [right(MARIADB_ITEM, 'host', 'MariaDB', [MARIADB_ELSEWHERE_FACT])];
+  }
+  const elsewhere = `a MariaDB that is reachable elsewhere instead (another machine, a container, a socket file or a port of its own): run init again with --decide ${MARIADB_ITEM}=${MARIADB_ELSEWHERE}, and it asks where — its socket file, or its host and port. The answer is remembered`;
+  const { title, found, command } = missing === 'absent' ? mariadbAbsent(install) : mariadbStopped(facts.mariadb.serverUnit ?? MARIADB_UNIT);
+  // C11 S3#1: an instance already configured against this MariaDB is not "already right" while it
+  // is gone — said as such, beside what was measured of the server itself.
+  const configured = (env.ctx.account?.configuredHere ?? null) !== null ? [MARIADB_CONFIGURED_FACT] : [];
+  return [blocked(MARIADB_ITEM, 'host', title, [found, ...configured, elsewhere], [command], { options: [BY_HAND_ONLY_STOP, MARIADB_ELSEWHERE_OPTION], why: mariadbWhy(missing, configured.length > 0) })];
+}
+
+/** Said when an API configuration file on this server reads from this machine's MariaDB (run.ts configuredHere). */
+export const MARIADB_CONFIGURED_FACT =
+  "the public APIs' configuration on this server reads from this machine's MariaDB (its socket file, or this machine's address): until MariaDB runs here, they cannot answer — API v2's health check answers 503";
+
+/**
+ * WHY, by what was measured (C10 F8, C11 S3#2): a MariaDB that is installed and stopped is never
+ * explained as one to install. item_text.ts WHY['host.mariadb'] is the absent, not-configured case.
+ */
+function mariadbWhy(missing: 'absent' | 'stopped', configured: boolean): string | undefined {
+  if (missing === 'absent') {
+    return configured
+      ? 'the public APIs of this instance are configured to read the published data from a MariaDB of this server, and none is installed now: until there is one, they cannot answer. Installing a database server is yours to do: init installs none'
+      : whyOf(MARIADB_ITEM);
+  }
+  return configured
+    ? 'the public APIs of this instance read the published data from the MariaDB of this server, which is installed and not running: until it runs again, they cannot answer. Starting it is yours to do: init never runs a database server'
+    : 'the public APIs read the published data from MariaDB, and the one of this server is installed and not running. Starting it is yours to do: init never runs a database server. Once it runs, init creates the databases and the read-only account of the public APIs itself';
+}
+
+interface MariadbStop {
+  readonly title: string;
+  readonly found: string;
+  readonly command: string;
+}
+
+/** No MariaDB server on this machine: what was looked at, and the package. */
+function mariadbAbsent(install: (packages: string) => string): MariadbStop {
+  return {
+    title: 'MariaDB is not installed on this server',
+    found: `MariaDB is not installed on this server: no socket file, nothing listening on port 3306, and systemd knows no unit of a MariaDB or MySQL server (${MARIADB_UNIT_NAMES.map(name => `${name}.service`).join(', ')}, or an instance of one)`,
+    command: install(MARIADB_SERVER_PACKAGE),
+  };
+}
+
+/** One is installed and stopped: the unit systemd has, named and started. */
+function mariadbStopped(unit: string): MariadbStop {
+  return {
+    title: 'MariaDB is not running on this server',
+    found: `MariaDB is installed on this server (${unit}.service) but is not running: no socket file, nothing listening on port 3306`,
+    command: `systemctl enable --now ${unit}`,
+  };
+}
+
+/** Offered to `--decide` only (both options are the operator's to do, so the item is never prompted: decision_class.ts). */
+const MARIADB_ELSEWHERE_OPTION: ItemOption = Object.freeze({
+  id: MARIADB_ELSEWHERE,
+  label: 'MariaDB is reachable elsewhere (another machine, a container, a non-default socket or port)',
+  resolves: 'manual',
+  effect: 'init looks for no MariaDB server of this machine: it asks where the one you run is (its socket file, or its host and port), and the read-only account you create there. The answer is remembered for later runs',
+});
+/** The item once that answer was given (this run's `--decide`, or an earlier run's, remembered). */
+export const MARIADB_ELSEWHERE_FACT = `MariaDB is reachable elsewhere, as you said (another machine, a container, or a socket file or port of its own): init asks where it is and the account of the public APIs. To take it back: --decide ${MARIADB_ITEM}=manual`;
 
 function hostItems(env: Env): ComparedItem[] {
   const { facts, layout, decl, el, pkg } = env;
@@ -475,7 +660,7 @@ function hostItems(env: Env): ComparedItem[] {
   } else {
     // parse/os.ts names why (Ubuntu 22.04: polkit; EL 8: systemd and kernel; the rest: not supported).
     const why = unsupportedReason({ id: facts.os.id, versionId: facts.os.versionId, idLike: facts.os.family === 'el' ? ['rhel'] : [], prettyName: os }) ?? `${os} is not supported`;
-    out.push(blocked('host.os', 'host', 'operating system', [why], ['docs/install/publication_host.md (the manual guide)']));
+    out.push(blocked('host.os', 'host', 'operating system', [why], [`${DOCS_BASE}install/publication_host_manual/ (the manual install)`]));
   }
 
   // host.panel
@@ -531,6 +716,8 @@ function hostItems(env: Env): ComparedItem[] {
     out.push(right('host.sudo', 'host', 'sudo', [`${facts.sudo.flavor} reads ${sudoersDir} (through ${facts.sudo.policyFile})`, ...facts.sudo.skipped.map(line => `not followed: ${line}`)]));
   }
 
+  out.push(...mariadbItems(env, install));
+
   // host.web (several servers is a completion decision)
   const webDecision = env.completion.decisions.find(row => row.id === 'host.web');
   if (webDecision !== undefined) out.push(fromDecision(webDecision));
@@ -547,7 +734,7 @@ function hostItems(env: Env): ComparedItem[] {
     if (facts.web.phpModuleOnly) {
       phpFacts.push(
         'mod_php runs under prefork with no FPM handler: `php_admin_flag engine off` in our <Directory> keeps it off the v1 tree; v1 runs in its own FPM pool',
-        'proxy_fcgi must be loaded (10-proxy_h2.conf/00-proxy.conf); web.modules checks it',
+        'proxy_fcgi must be loaded (10-proxy_h2.conf/00-proxy.conf); the Apache modules are checked further down',
       );
     } else if (facts.web.phpModule) {
       phpFacts.push('v1 runs in its own FPM pool alongside mod_php; proxy_fcgi required; the v1 <Directory> turns the module\'s engine off');
@@ -569,7 +756,15 @@ function hostItems(env: Env): ComparedItem[] {
     const declaredFpm = decl?.site?.fpm;
     if (facts.fpm.length === 0) {
       // EL 9's default AppStream PHP is 8.0, below the floor: the module stream is the only command that works
-      out.push(blocked('host.fpm_install', 'host', 'PHP-FPM', ['no PHP-FPM is installed: v1 runs in its own PHP-FPM pool (decision A)'], el ? [fpmInstallCommand('el', V1_PHP_FLOOR, env.dnfModules)] : [install('php-fpm')]));
+      out.push(
+        blocked(
+          'host.fpm_install',
+          'host',
+          'PHP-FPM',
+          ['no PHP-FPM is installed: v1 runs in its own PHP-FPM pool'],
+          el ? [fpmInstallCommand('el', V1_PHP_FLOOR, env.dnfModules)] : [install('php-fpm')],
+        ),
+      );
     } else if (candidates.length === 0) {
       out.push(
         blocked(
@@ -650,9 +845,8 @@ function hostItems(env: Env): ComparedItem[] {
   // host.noexec
   out.push(noexecItem(env));
 
-  // host.fapolicyd, host.fapolicyd_integrity (owner decision 2026-10-09): the trust is AUTOMATIC —
-  // provision apply writes the instance's trust file and renders the root oneshot its agent starts
-  // after every release change; init only judges whether fapolicyd will read the file.
+  // host.fapolicyd (C7 campaign 2026-11-30): AUTOMATIC — provision apply writes the instance's
+  // fapolicyd rule file (by directory, no trust entry) and loads it; nothing is asked.
   out.push(...fapolicydItems(facts, layout, decl));
 
   // host.unit_sandbox
@@ -676,6 +870,68 @@ function hostItems(env: Env): ComparedItem[] {
     }
   }
 
+  // host.fpm_config_test (v1): PHP-FPM's own configuration test must pass before init can read its
+  // pools. A failure is a stop with its fix, never an abort (measured 2026-11-28).
+  if (env.v1) {
+    const title = "PHP-FPM's configuration test";
+    if (env.fpm === null) {
+      // No PHP-FPM is chosen yet (another item says why and stops the run): a failing install is
+      // NAMED, every one of them, and blocks nothing by itself — it matters only once it is the
+      // one v1 runs in, and the run that chooses it judges it then.
+      const failing = fpmCandidates(facts).filter((row) => row.configTestFailure !== undefined);
+      if (failing.length > 0) {
+        out.push(
+          right('host.fpm_config_test', 'host', title, [
+            ...failing.map(
+              (row) =>
+                `${row.flavor} PHP ${row.version}: ${row.bin} -tt refuses its configuration (exit ${row.configTestFailure?.exit}): ${row.configTestFailure?.errors[0] ?? ''}`,
+            ),
+            'no PHP-FPM is chosen for v1 yet: this stops the install only if a failing one is the one chosen',
+          ]),
+        );
+      }
+    } else if (env.fpm.configTestFailure === undefined) {
+      out.push(right('host.fpm_config_test', 'host', title, [`${env.fpm.bin} -tt passes`]));
+    } else {
+      const row = env.fpm;
+      const failure = env.fpm.configTestFailure;
+      const ownPool = layout?.site?.v1?.fpm.pool ?? `dedalo_${env.ctx.args.instance}_v1`;
+      const chdirs = failure.missingChdirs;
+      const ours = chdirs.length > 0 && chdirs.every((missing) => missing.pool === ownPool);
+      // A directory is created by a command only when its path can be written as ONE shell word
+      // (shellWord): a path holding a control character is named as a fact and left to the operator.
+      const creatable = chdirs.filter((missing) => shellWord(missing.path) !== null);
+      const unprintable = chdirs.length - creatable.length;
+      out.push(
+        blocked(
+          'host.fpm_config_test',
+          'host',
+          "PHP-FPM's configuration test fails",
+          [
+            `${row.bin} -tt refuses the configuration (exit ${failure.exit}), so init cannot read the PHP-FPM pools, and ${row.unit} would not restart either`,
+            ...failure.errors,
+            ...(chdirs.length === 0
+              ? ['fix what the lines above name (a pool file under ' + row.poolDir + '), then run init again']
+              : ours
+                ? [`the pool '${ownPool}' is THIS instance's own v1 pool, left by an earlier run; its directories are missing. Create them (provision apply sets their final owner and mode), then run init again`]
+                : ['a pool names a working directory (chdir) that does not exist: create it, or fix that pool, then run init again']),
+            ...(unprintable > 0
+              ? [
+                  `${plural(unprintable, 'missing directory')} cannot be shown as a command (its path holds control characters): read the path in the pool file and create it by hand`,
+                ]
+              : []),
+          ],
+          [
+            ...creatable.map(
+              (missing) => `install -d -o root -g root -m 0755 ${shellWord(missing.path)}`,
+            ),
+            `${row.bin} -t`,
+          ],
+        ),
+      );
+    }
+  }
+
   // host.fpm_cli (v1)
   if (env.v1 && env.fpm !== null) {
     out.push(
@@ -692,7 +948,16 @@ function hostItems(env: Env): ComparedItem[] {
 
   // host.tools: unzip is blocking only when bun.install must extract an archive.
   if (facts.tools.unzip) out.push(right('host.tools', 'host', 'tools', ['unzip present']));
-  else if (bunNeedsInstall(env)) out.push(blocked('host.tools', 'host', 'tools', ['unzip is missing: bun.install extracts the verified archive with it'], [install('unzip')]));
+  else if (bunNeedsInstall(env))
+    out.push(
+      blocked(
+        'host.tools',
+        'host',
+        'tools',
+        ['unzip is missing: the Bun install extracts the verified archive with it'],
+        [install('unzip')],
+      ),
+    );
   else out.push(right('host.tools', 'host', 'tools', ['unzip is missing; nothing needs it in this run']));
   // chattr: provision apply makes the audit trail append-only (chattr +a) on every run that creates it.
   if (!facts.tools.chattr) {
@@ -705,7 +970,7 @@ function hostItems(env: Env): ComparedItem[] {
     right('host.nss', 'host', 'account databases (NSS)', [
       filesOnly
         ? 'passwd and group come from local files'
-        : `passwd/group come from a directory service${facts.nss.sssDomains ? ' (sssd with domains)' : ''}: every account is looked up by name before it is created; the engine group is checked by hand`,
+        : `passwd/group come from a directory service${facts.nss.sssDomains ? ' (sssd with domains)' : ''}: every account is looked up by name before it is created; the group of the account that runs Dédalo is checked by hand`,
     ]),
   );
 
@@ -719,7 +984,11 @@ function hostItems(env: Env): ComparedItem[] {
       ]),
     );
   } else if (el && facts.selinux.policy === 'targeted') {
-    out.push(right('host.selinux', 'host', 'SELinux', [`SELinux ${mode}, policy targeted: labels will be managed (S9)`]));
+    out.push(
+      right('host.selinux', 'host', 'SELinux', [
+        `SELinux ${mode}, policy targeted: init manages the labels`,
+      ]),
+    );
     const missing: string[] = [];
     if (!facts.selinux.tools.semanage) missing.push('dnf install policycoreutils-python-utils');
     if (!facts.selinux.tools.restorecon || !facts.selinux.tools.getsebool) missing.push('dnf install policycoreutils libselinux-utils');
@@ -771,7 +1040,7 @@ function noexecItem(env: Env): ComparedItem {
   const { facts, layout, decl } = env;
   const bun = layout?.bunBin ?? decl?.bun_bin ?? null;
   const agent = layout?.agentDir ?? decl?.agent_dir ?? null;
-  const paths: [string, string][] = [['INIT_BASE', INIT_BASE]];
+  const paths: [string, string][] = [["init's own directory", INIT_BASE]];
   if (bun !== null) paths.push(["bun_bin's directory", bun.slice(0, bun.lastIndexOf('/')) || '/']);
   if (agent !== null) paths.push(['agent_dir', agent]);
   const hits: string[] = [];
@@ -872,14 +1141,18 @@ function declarationItems(env: Env): ComparedItem[] {
     echo('declaration.vhost', 'vhost', env.vhost === null ? null : [env.vhost, ...env.vhostTwins].map(describeVhost).join(' + '));
   }
   if (decl?.listen.kind !== 'tls') {
-    echo('declaration.work_unit', 'work engine unit', completion.workUnit === null ? null : `${completion.workUnit.unit} (group ${completion.workUnit.group})`);
+    echo('declaration.work_unit', 'work engine unit', completion.workUnit === null ? null : `${workUnitLabel(completion.workUnit)} (group ${completion.workUnit.group})`);
   }
   echo('declaration.v2_port', 'v2 port', decl === null ? null : `v2 listens on 127.0.0.1:${decl.v2.port}`);
 
   // declaration.home
   if (site !== undefined && decl !== null) {
     const home = site.home ?? join('/home', site.domain);
-    const homeFacts = [`home ${home}`];
+    const homeFacts = [
+      completion.homeFromVhost === true
+        ? `home ${home}: where the site's own vhost serves it from (DocumentRoot ${env.vhost?.documentRoot}); the draft names no home, so it is read, not asked. To install elsewhere, set site.home in the draft`
+        : `home ${home}`,
+    ];
     if (env.vhost?.documentRoot && !env.vhost.documentRoot.startsWith(`${home}/`) && env.vhost.documentRoot !== home) {
       homeFacts.push(`the vhost's DocumentRoot ${env.vhost.documentRoot} lies outside ${home}`);
     }
@@ -901,7 +1174,12 @@ function declarationItems(env: Env): ComparedItem[] {
   // declaration.v1_user
   const v1 = decision('declaration.v1_user');
   if (v1 !== undefined) out.push(fromDecision(v1));
-  else if (decl?.v1 !== undefined) out.push(right('declaration.v1_user', 'declaration', 'the v1 account', [`v1 runs as ${decl.v1.user}, in its own PHP-FPM pool (decision A)`]));
+  else if (decl?.v1 !== undefined)
+    out.push(
+      right('declaration.v1_user', 'declaration', 'the v1 account', [
+        `v1 runs as ${decl.v1.user}, in its own PHP-FPM pool`,
+      ]),
+    );
 
   // declaration.state_root
   if (decl !== null && declared !== null) {
@@ -911,7 +1189,17 @@ function declarationItems(env: Env): ComparedItem[] {
       out.push(
         item('declaration.state_root', 'declaration', 'decision', 'the state root', {
           facts: [`${decl.state_root} exists and is not an agent state tree: it is never taken over`, ...(relocatable ? [`proposed: ${proposal}`] : [])],
-          options: relocatable ? [{ id: 'relocate', label: `use ${proposal}`, resolves: 'relocate' }, MANUAL] : [MANUAL],
+          options: relocatable
+            ? [
+                {
+                  id: 'relocate',
+                  label: `Use ${proposal} instead`,
+                  resolves: 'relocate',
+                  effect: `this install keeps its state in ${proposal}. ${decl.state_root} is left exactly as it is. init recomputes the plan and shows it again`,
+                },
+                BY_HAND,
+              ]
+            : [BY_HAND_ONLY_STOP],
           defaultOption: relocatable ? 'relocate' : 'manual',
           blocking: true,
         }),
@@ -938,7 +1226,16 @@ function declarationItems(env: Env): ComparedItem[] {
         ? right('declaration.layout_dirs', 'declaration', 'the home layout directories', ['no existing directory is in the way'])
         : item('declaration.layout_dirs', 'declaration', 'decision', 'the home layout directories', {
             facts: foreign,
-            options: [{ id: 'relocate', label: 'use the relocated names', resolves: 'relocate' }, MANUAL],
+              options: [
+                {
+                  id: 'relocate',
+                  label: 'Use the other directory names',
+                  resolves: 'relocate',
+                  effect:
+                    "Bun and the agent's code are installed under the names shown above. The directories that already exist are left exactly as they are",
+                },
+                BY_HAND,
+              ],
             defaultOption: 'relocate',
             blocking: true,
           }),
@@ -952,7 +1249,16 @@ function declarationItems(env: Env): ComparedItem[] {
       out.push(
         item('declaration.shared_code', 'declaration', 'decision', 'code shared with other instances', {
           facts: sharing.map(row => `${row.source} uses the same ${row.layout.agentDir === decl.agent_dir ? `agent_dir ${decl.agent_dir}` : `bun_bin ${decl.bun_bin}`}: its agent ${row.layout.agentUnitName} runs the code this run installs`),
-          options: [{ id: 'act', label: 'restart them after the update', resolves: 'act' }, MANUAL],
+            options: [
+              act(
+                'Restart them too',
+                "after installing the new code init also restarts the other installs' agents, so every agent on this server runs the same code",
+              ),
+              byHand(
+                "init restarts only this install's agent. The others keep running the old code until you restart their agents yourself",
+                "I'll restart them myself",
+              ),
+            ],
           defaultOption: 'manual',
         }),
       );
@@ -963,6 +1269,162 @@ function declarationItems(env: Env): ComparedItem[] {
 }
 
 /* ── 3. account.* ─────────────────────────────────────────────────────────────────── */
+
+/**
+ * WHAT THE SOCKET GROUP NEEDS (owner decision 2026-11-29). The agent's socket is 0660
+ * <agent>:<engine_group>, so the group must hold the account that runs Dédalo and nobody else —
+ * and the RUNNING Dédalo must have it (a process started before its account joined does not).
+ * Measured, Debian 13 (C5, 2026-11-28): the work system's installer puts www-data in that
+ * account's own group, so init refused the group the panel proposed and the operator had to
+ * create one by hand. Now the dedicated group (layout.ts dedicatedEngineGroup) is init's to
+ * create; any other group is judged, never changed; a member is never removed from any group.
+ */
+export type EngineGroupNeed =
+  /** Held by the account alone, and the running Dédalo has it (or no process can be read). */
+  | { readonly kind: 'ready' }
+  /** init can finish it: `create` the group, `join` the account, then restart Dédalo. */
+  | { readonly kind: 'act'; readonly create: boolean; readonly join: boolean }
+  /** Other accounts hold it: never removed. */
+  | { readonly kind: 'shared'; readonly others: readonly string[] }
+  /** Absent, or without the account, and not the dedicated group: init never creates or fills it. */
+  | { readonly kind: 'not_ours'; readonly exists: boolean };
+
+export function engineGroupNeed(
+  group: string,
+  work: Pick<WorkUnit, 'user' | 'processGroups'>,
+  accounts: HostFacts['accounts'],
+): EngineGroupNeed {
+  const holders = groupHolders(group, accounts.users, accounts.groups);
+  const others = (holders ?? []).filter(name => name !== work.user);
+  if (others.length > 0) return { kind: 'shared', others };
+  const join = holders === null || !holders.includes(work.user);
+  if (join) {
+    return dedicatedEngineGroup(work.user) === group ? { kind: 'act', create: holders === null, join } : { kind: 'not_ours', exists: holders !== null };
+  }
+  const gid = accounts.groups.find(row => row.name === group)?.gid;
+  const stale = work.processGroups != null && gid !== undefined && !work.processGroups.includes(gid);
+  return stale ? { kind: 'act', create: false, join: false } : { kind: 'ready' };
+}
+
+/** The decision init can carry out: create the dedicated group, add the one account, restart Dédalo. */
+function engineGroupDecision(group: string, work: WorkUnit, need: Extract<EngineGroupNeed, { kind: 'act' }>, title: string, ours: readonly string[]): ComparedItem {
+  const unit = work.origin === 'draft' ? null : work.unit;
+  const user = work.user;
+  const steps = [
+    ...(need.create ? [`creates the group ${group}`] : []),
+    ...(need.join ? [`adds ${user} to it, and no other account`] : []),
+    ...(unit === null ? [] : [`restarts ${unit} so that the running Dédalo has the group`]),
+  ];
+  const does =
+    unit === null
+      ? `init ${steps.join(', then ')}. It cannot restart Dédalo here (no service runs it), and until Dédalo runs with the group the work system's panel shows this host as unreachable. Afterwards: ${restartByHandLine(user, group)}`
+      : `init ${steps.join(', then ')}. Dédalo does not answer for a few seconds while it restarts`;
+  const facts = [
+    need.create
+      ? `no group named '${group}' exists yet`
+      : need.join
+        ? `the group '${group}' exists and ${user}, the account that runs Dédalo, is not in it yet`
+        : `${user} is in '${group}', but the Dédalo that is running was started before that: it does not have the group yet`,
+    `only ${user} may be in '${group}': every account in it can give orders to the publication agent`,
+    'no other account and no other group is changed: the web server account stays exactly where it is',
+  ];
+  const label = need.create ? `Create ${group}` : need.join ? `Add ${user} to ${group}` : 'Restart Dédalo';
+  return item('account.engine_group', 'account', 'decision', title, {
+    facts,
+    commands: [
+      ...(need.create ? [`groupadd --system ${group}`] : []),
+      ...(need.join ? [`usermod -aG ${group} ${user}`] : []),
+      ...(unit === null ? [] : [`systemctl restart ${unit}`]),
+    ],
+    options: [act(label, does), BY_HAND],
+    defaultOption: 'act',
+    blocking: true,
+    action: { kind: 'engine_group', group, user, unit, installAccounts: [...ours] },
+  });
+}
+
+/**
+ * The account databases AS THEY WILL BE once the socket-group item of `items` has acted: pairing is
+ * planned from them (it runs later in the same run, and reads the databases again then — run.ts
+ * pairNow). Unchanged when that item is right or cannot act.
+ */
+export function accountsAfterEngineGroup(accounts: HostFacts['accounts'], items: readonly Pick<Item, 'id' | 'list' | 'action'>[]): HostFacts['accounts'] {
+  const action = items.find(row => row.id === 'account.engine_group' && row.list !== 'right')?.action;
+  if (action?.kind !== 'engine_group') return accounts;
+  const existing = accounts.groups.find(row => row.name === action.group);
+  const joined = Object.freeze({ name: action.group, gid: existing?.gid ?? -1, members: Object.freeze([...new Set([...(existing?.members ?? []), action.user])]) });
+  return { users: accounts.users, groups: [...accounts.groups.filter(row => row.name !== action.group), joined] };
+}
+
+function engineGroupItem(env: Env, engineGroup: string, ours: readonly string[]): ComparedItem {
+  const { facts } = env;
+  const { users, groups } = facts.accounts;
+  const work = env.completion.workUnit;
+  const workUser = work === null || work.user === '' ? null : work.user;
+  const title = `the group that may reach the publication agent (${engineGroup})`;
+  const checks = [`getent group ${engineGroup}`, `id -nG ${workUser ?? '<the account that runs Dédalo>'}`];
+  const group = groups.find(row => row.name === engineGroup);
+  const held = group === undefined ? [] : ours.filter(name => group.members.includes(name) || users.find(user => user.name === name)?.gid === group.gid);
+  if (held.length > 0) {
+    return blocked('account.engine_group', 'account', title, [
+      `${held.join(', ')} ${held.length === 1 ? 'is' : 'are'} in '${engineGroup}': the accounts of this install must stay out of the group that may reach the agent (its members can open the agent's socket)`,
+    ], checks);
+  }
+  // The account that runs Dédalo (for a draft-origin unit: text of the draft) must not be one of
+  // this install's own: its group would hand the agent's socket to the agent or to an API account.
+  if (workUser !== null && ours.includes(workUser)) {
+    return blocked('account.engine_group', 'account', title, [
+      `the draft names ${workUser} as the account that runs Dédalo, but ${workUser} is one of the accounts of this install (${ours.join(', ')}): init never puts one of them in the group that may reach the agent`,
+      'name the account that really runs Dédalo in the draft (its work block, which the Dédalo panel writes), then run install.sh again',
+    ], checks);
+  }
+  if (!(facts.nss.passwdFilesOnly && facts.nss.groupFilesOnly)) {
+    return blocked('account.engine_group', 'account', title, [
+      `accounts and groups come from a directory service here, so init cannot read who is in '${engineGroup}', and never creates a group there: it must hold the account that runs Dédalo and nobody else. Check it with the commands shown`,
+    ], checks);
+  }
+  if (work === null || workUser === null) {
+    // No account to judge it by: an existing group is taken as declared; an absent one cannot be created for nobody.
+    if (group !== undefined) return right('account.engine_group', 'account', title, [`${engineGroup} exists; no account of this install is in it`]);
+    return blocked('account.engine_group', 'account', title, [
+      `the draft names the group '${engineGroup}', and no group of that name exists on this server`,
+      'init creates that group only for an account it knows, and it found no Dédalo here: name the account that runs Dédalo in the draft (its work block, which the Dédalo panel writes), or create the group with that account alone in it, then run install.sh again',
+    ], checks);
+  }
+  const need = engineGroupNeed(engineGroup, work, facts.accounts);
+  if (need.kind === 'ready') {
+    return right('account.engine_group', 'account', title, [`${engineGroup}: only ${workUser}, the account that runs Dédalo, is in it`]);
+  }
+  // A service that sets Group= to another group does not give its process the account's own
+  // (primary) group at all: a restart changes nothing, so it is never offered.
+  const viaPrimary = group !== undefined && !group.members.includes(workUser);
+  if (need.kind === 'act' && !need.join && viaPrimary && work.origin !== 'draft' && work.group !== engineGroup) {
+    return blocked('account.engine_group', 'account', title, [
+      `${workUser} is in '${engineGroup}', but ${work.unit} is started with the group '${work.group}' instead of the account's own, so the running Dédalo does not have '${engineGroup}' and cannot reach the agent`,
+      `restarting it would not change that: remove the Group= line from the service file of ${work.unit} and restart it, or use a group of its own (put '${dedicatedEngineGroup(workUser) ?? `a group with ${workUser} alone in it`}' in the draft as engine_group), then run init again`,
+    ], [...checks, `systemctl cat ${work.unit}`]);
+  }
+  if (need.kind === 'act') return engineGroupDecision(engineGroup, work, need, title, ours);
+  const dedicated = dedicatedEngineGroup(workUser);
+  const useDedicated =
+    dedicated === null || dedicated === engineGroup
+      ? null
+      : `use a group of its own instead: put '${dedicated}' in the draft as engine_group and run install.sh again. init creates it, with ${workUser} alone in it`;
+  if (need.kind === 'shared') {
+    const names = need.others.map(name => `'${name}'`).join(', ');
+    return blocked('account.engine_group', 'account', title, [
+      `the group '${engineGroup}' is also held by ${names}: every account in it could give orders to the publication agent`,
+      `init never takes an account out of a group: ${names} ${need.others.length === 1 ? 'stays' : 'stay'} where ${need.others.length === 1 ? 'it is' : 'they are'}, and init changes nothing`,
+      useDedicated ?? `'${engineGroup}' is the group init keeps for ${workUser} alone: take the other accounts out of it yourself (the command shown, once per account), then run init again`,
+    ], useDedicated === null ? [...checks, `gpasswd -d <account> ${engineGroup}`] : checks);
+  }
+  return blocked('account.engine_group', 'account', title, [
+    need.exists
+      ? `${workUser}, the account that runs Dédalo, is not in the group '${engineGroup}' the draft names, so it could not reach the agent`
+      : `the draft names the group '${engineGroup}', and no group of that name exists on this server`,
+    useDedicated ?? `init changes only a group it keeps for one account, and '${workUser}' is not a name it can build one from: create a group with ${workUser} alone in it, name it in the draft as engine_group and run install.sh again`,
+  ], checks);
+}
 
 function accountItems(env: Env): ComparedItem[] {
   const { facts, decl, layout } = env;
@@ -1020,34 +1482,176 @@ function accountItems(env: Env): ComparedItem[] {
     out.push(accountItem('account.v1_user', v1User, v1User, { kind: 'user_add_own', name: v1User }, `useradd --system --no-create-home --shell ${shell} --user-group ${v1User}`, []));
   }
 
-  // account.engine_group (unix listener; never acted on)
-  if (engineGroup !== null) {
-    const filesOnly = facts.nss.passwdFilesOnly && facts.nss.groupFilesOnly;
-    const workUser = env.completion.workUnit?.user ?? null;
-    const checks = [`getent group ${engineGroup}`, ...(workUser === null ? ['id -nG <the account that runs Dédalo>'] : [`id -nG ${workUser}`])];
-    const ours = [agentUser, ...(v1User === null ? [] : [v1User]), v2User];
-    const group = groupNamed(engineGroup);
-    const problems: string[] = [];
-    if (group === undefined) problems.push(`group '${engineGroup}' does not exist: init never creates the engine group; name the group the work system runs with`);
-    else {
-      const held = ours.filter(name => group.members.includes(name) || users.find(user => user.name === name)?.gid === group.gid);
-      if (held.length > 0) problems.push(`${held.join(', ')} ${held.length === 1 ? 'is' : 'are'} in '${engineGroup}': our accounts must not open the agent's socket`);
-      if (workUser !== null) {
-        const sole = soleMemberProblem(engineGroup, workUser, users, groups);
-        if (sole !== null) problems.push(sole);
-      }
-    }
-    if (!filesOnly) problems.push(`passwd/group come from a directory service: '${engineGroup}' is checked by hand`);
-    out.push(
-      problems.length === 0
-        ? right('account.engine_group', 'account', `the engine group ${engineGroup}`, [`${engineGroup}: the work system's group, holding no account of ours`])
-        : blocked('account.engine_group', 'account', `the engine group ${engineGroup}`, problems, checks),
-    );
-  }
+  // account.engine_group (unix listener)
+  if (engineGroup !== null) out.push(engineGroupItem(env, engineGroup, [agentUser, ...(v1User === null ? [] : [v1User]), v2User]));
   return out;
 }
 
 /* ── 4. home.* (layout home) ──────────────────────────────────────────────────────── */
+
+/**
+ * account.media_access (media_access.ts): on a SHARED media root the agent only reads — and it
+ * must be able to. Right when its identity passes every directory above the root and lists the
+ * root and its marker directories; else something only the operator can grant (the directories
+ * are theirs): named with the exact ACL lines, and the group alternative with what it opens.
+ * Never blocking: the APIs install and answer without it; the panel's media checks do not.
+ */
+function mediaAgentAccessItem(env: Env): ComparedItem[] {
+  const { layout, declared, facts } = env;
+  const access = declared?.mediaAccess ?? null;
+  if (layout === null || access === null || access.levels.length === 0) return [];
+  const agent = layout.identity.agentUser;
+  const title = `the agent can read the media directory ${access.root}`;
+  const nameOf = (uid: number) => facts.accounts.users.find(row => row.uid === uid)?.name ?? `uid ${uid}`;
+  const groupOf = (gid: number) => facts.accounts.groups.find(row => row.gid === gid)?.name ?? `gid ${gid}`;
+  const unprintable = aclUnprintable(access).map(path => `${JSON.stringify(path)} holds a control character: no command can carry it safely — grant it by hand (setfacl, the same entry)`);
+  if (access.blocked === null && access.unjudged != null) return [mediaUnjudgedItem(env, access, access.unjudged, agent, nameOf, groupOf, unprintable)];
+  if (access.blocked === null) {
+    return [right('account.media_access', 'account', title, [`${agent} passes every directory above ${access.root} and can list it${access.judgedBy === 'kernel' ? ' (asked of the system as that account: an access list counts)' : ''}`])];
+  }
+  const { blocked } = access;
+  const group = groupOf(blocked.gid);
+  const groupBits = (blocked.mode >> 3) & 0o7;
+  return [
+    item('account.media_access', 'account', 'decision', `let the agent read the media directory ${access.root}`, {
+      facts: [
+        `${blocked.path} is ${nameOf(blocked.uid)}:${group} ${modeText(blocked.mode)}: the agent's account ${agent} is neither its owner nor in its group, so it cannot ${blocked.need === 'search' ? 'pass through it' : 'list it'}`,
+        `until it can, the agent cannot check that directory for the work system (that it is there, that it cannot be written from here, which records are published): Probe media in the work system's panel answers that the media root cannot be inspected (EACCES). The public APIs are not affected`,
+        ...setfaclMissingFact(env),
+        ...aclLinesFact(env, agent),
+        `the other way is to put ${agent} in the group ${group} (usermod -aG ${group} ${agent}, then systemctl restart ${layout.agentUnitName}): the agent then reads everything that group reads on this server${(groupBits & 0o2) !== 0 ? `, and may WRITE where the group may — a shared media directory must be read-only to the agent, so prefer the lines below` : ''}`,
+        ...unprintable,
+      ],
+      commands: aclLines(env, access, agent),
+      options: [
+        byHand(
+          `init changes nothing in your directories and shows you the lines. It goes on with the whole install; run them at any time, then run init again (or press Probe media in the work system's panel) to see it right`,
+          "I'll grant it",
+        ),
+      ],
+      defaultOption: 'manual',
+      optional: true,
+    }),
+  ];
+}
+
+/**
+ * THE PREREQUISITE OF EVERY setfacl LINE (C7 campaign 2026-11-30: Debian 13 and a minimal Ubuntu
+ * ship no `setfacl`; the lines were printed, typed, and answered "command not found", with the
+ * package named only inside a sentence). Where setfacl is absent the FIRST line installs it, and
+ * a fact says so before anything else; where it is there, nothing is said about it.
+ */
+function setfaclMissingFact(env: Env): string[] {
+  return env.facts.tools.setfacl ? [] : [`setfacl is not installed on this server (the package acl): the first line below installs it, and the others need it`];
+}
+/** Does the account exist on the host as observed? (A name in an ACL line must resolve, or setfacl answers "Invalid argument".) */
+function accountExists(env: Env, account: string): boolean {
+  return env.facts.accounts.users.some(row => row.name === account);
+}
+
+/** What the lines below give — or, for an account this install has not created yet, when they come (C8 campaign S2 F1). */
+function aclLinesFact(env: Env, account: string): string[] {
+  if (!accountExists(env, account)) {
+    return [`the account ${account} does not exist yet: this install creates it. The setfacl lines that give it, and no other account, that passage are printed once it exists — at the end of the run that creates it`];
+  }
+  return [`the lines below give ${account}, and no other account, passage through the directories above the media directory and the right to list it and its publication markers. They change no owner and no mode`];
+}
+
+/** The ACL lines — never for an account that does not exist yet (setfacl refuses the name); the acl package first where it is missing. */
+function aclLines(env: Env, access: MediaAccess, account: string): string[] {
+  const lines = accountExists(env, account) ? aclCommands(access, account) : [];
+  const needed = lines.length > 0 || !accountExists(env, account);
+  return env.facts.tools.setfacl || !needed ? lines : [`${env.pkg} install acl`, ...lines];
+}
+
+/**
+ * account.media_web_access (C7 campaign 2026-11-30, S1 F4; media_access.ts header): the generated
+ * media rules make the WEB SERVER stat the publication marker and serve the file from the work
+ * system's media directory. Its account must pass every directory down to it — under a home of
+ * mode 0750 it cannot, and every media file answers 404, published or not; nothing said so (the
+ * panel: "MEDIA REACHABLE BY THE WEB SERVER UNKNOWN"). Judged exactly as the agent's access is
+ * (the bits for that identity, then the kernel asked as it: an access list counts), with the same
+ * fix for that account. Never blocking: the APIs install and answer without it.
+ */
+function mediaWebAccessItem(env: Env): ComparedItem[] {
+  const access = judgedWebAccess(env);
+  if (access === null) return [];
+  const stands = access.blocked ?? access.unjudged ?? null;
+  return [stands === null ? mediaWebRight(access) : mediaWebBlocked(env, access, stands)];
+}
+
+/** The web server's judged access, or null: no layout, no shared root that resolves, an account not known, or nothing to judge. */
+function judgedWebAccess(env: Env): NonNullable<DeclaredFacts['mediaWebAccess']> | null {
+  const access = env.declared?.mediaWebAccess ?? null;
+  return env.layout === null || access === null || access.levels.length === 0 ? null : access;
+}
+
+function mediaWebRight(access: NonNullable<DeclaredFacts['mediaWebAccess']>): ComparedItem {
+  return right('account.media_web_access', 'account', `the web server can reach the media directory ${access.root}`, [
+    `the web server's account ${access.user} passes every directory down to ${access.root} and its publication markers${access.judgedBy === 'kernel' ? ' (asked of the system as that account: an access list counts)' : ''}`,
+    "whether each media file is readable by it is not checked here: the public gate probe in the work system's panel proves it once a record is published",
+  ]);
+}
+
+function mediaWebBlocked(env: Env, access: NonNullable<DeclaredFacts['mediaWebAccess']>, stands: NonNullable<MediaAccess['blocked']>): ComparedItem {
+  const { users, groups } = env.facts.accounts;
+  const web = access.user;
+  const owner = users.find(row => row.uid === stands.uid)?.name ?? `uid ${stands.uid}`;
+  const group = groups.find(row => row.gid === stands.gid)?.name ?? `gid ${stands.gid}`;
+  const where = `${JSON.stringify(stands.path).slice(1, -1)} is ${owner}:${group} ${modeText(stands.mode)}`;
+  const unprintable = aclUnprintable(access).map(path => `${JSON.stringify(path)} holds a control character: no command can carry it safely — grant it by hand (setfacl, the same entry)`);
+  return item('account.media_web_access', 'account', 'decision', `let the web server reach the media directory ${access.root}`, {
+    facts: [
+      access.blocked !== null
+        ? `${where}: the web server's account ${web} is neither its owner nor in its group, so it cannot pass through it`
+        : `init cannot tell whether the web server's account ${web} can pass through it: ${where}, its permission bits do not let it, and whether an access list does could not be asked — ${access.unjudged?.why ?? ''}`,
+      `the website serves the media files from this directory, and the generated media rules look for each record's publication marker in it. Until the web server can pass every directory down to it, every media file answers 404, published or not. The public APIs are not affected`,
+      ...setfaclMissingFact(env),
+      `the lines below give ${web}, and no other account, passage through those directories. They change no owner and no mode, and give no right to list a directory or to write`,
+      `the media files themselves must be readable by ${web} too. That is not checked here: the public gate probe in the work system's panel proves it once a record is published`,
+      `the other way is to put ${web} in the group ${group} (usermod -aG ${group} ${web}, then restart the web server): it then reads everything that group reads on this server`,
+      ...unprintable,
+    ],
+    commands: aclLines(env, access, web),
+    options: [byHand(`init changes nothing in your directories and shows you the lines. It goes on with the whole install; run them at any time, then run init again to see it right`, "I'll grant it")],
+    defaultOption: 'manual',
+    optional: true,
+  });
+}
+
+/**
+ * account.media_access when ONE level could not be judged (review 2c8d3d9bb9 F3): its permission
+ * bits refuse the agent, and the system could not be asked as the agent there (the access check
+ * takes no path with a space, an accent…). Said as what it is — unknown at that level, nothing
+ * below it judged — with the grant that settles it. Never blocking, and "leave it" is offered:
+ * where an access list already grants it, there is nothing to do and init stops asking.
+ */
+function mediaUnjudgedItem(
+  env: Env,
+  access: MediaAccess,
+  unjudged: NonNullable<MediaAccess['unjudged']>,
+  agent: string,
+  nameOf: (uid: number) => string,
+  groupOf: (gid: number) => string,
+  unprintable: readonly string[],
+): ComparedItem {
+  return item('account.media_access', 'account', 'decision', `check that the agent can read the media directory ${access.root}`, {
+    facts: [
+      `init cannot tell whether the agent's account ${agent} can ${unjudged.need === 'search' ? 'pass through' : 'list'} ${JSON.stringify(unjudged.path)} (${nameOf(unjudged.uid)}:${groupOf(unjudged.gid)} ${modeText(unjudged.mode)}): its permission bits do not let it, and whether an access list does could not be asked — ${unjudged.why}`,
+      `the directories below it were not judged. When the agent cannot read the media directory it cannot check it for the work system: Probe media in the work system's panel answers that the media root cannot be inspected (EACCES). The public APIs are not affected`,
+      ...setfaclMissingFact(env),
+      `the lines below give ${agent}, and no other account, that passage; they change no owner and no mode, and are harmless where the entry is already there. To see what is granted now: getfacl on that directory`,
+      ...unprintable,
+    ],
+    commands: aclLines(env, access, agent),
+    options: [
+      byHand(`init changes nothing in your directories and shows you the lines. It goes on with the whole install; run them at any time, then press Probe media in the work system's panel to see the media directory read`, "I'll grant it"),
+      leaveIt(`nothing is granted: right when an access list already lets ${agent} in — the panel's Probe media tells. init does not ask again until something about it changes`),
+    ],
+    defaultOption: 'manual',
+    optional: true,
+  });
+}
 
 function homeItems(env: Env): ComparedItem[] {
   const { declared, facts } = env;
@@ -1073,7 +1677,9 @@ function homeItems(env: Env): ComparedItem[] {
     const nameOf = (uid: number) => facts.accounts.users.find(row => row.uid === uid)?.name ?? `uid ${uid}`;
     const groupOf = (gid: number) => facts.accounts.groups.find(row => row.gid === gid)?.name ?? `gid ${gid}`;
     const why = own.uid === 0 ? `the instance's accounts cannot traverse it` : 'root runs bun_bin and agent_dir from beneath it';
-    const homeFacts = [`${home} is ${nameOf(own.uid)}:${groupOf(own.gid)} ${modeText(own.mode)}; ${why}, so it becomes root:root ${mode} (decision B)`];
+    const homeFacts = [
+      `${home} is ${nameOf(own.uid)}:${groupOf(own.gid)} ${modeText(own.mode)}; ${why}, so it becomes root:root ${mode}`,
+    ];
     if ((HOME_ROOT_MODE & ~own.mode & 0o077) !== 0) {
       homeFacts.push(
         `the mode widens from ${modeText(own.mode)} to ${mode}: other local accounts, including other sites' PHP-FPM users, gain r-x on ${home}: its listing and every file whose own mode allows it become reachable`,
@@ -1092,13 +1698,35 @@ function homeItems(env: Env): ComparedItem[] {
       );
     }
     if (declared.home.poolRefs.length > 0) homeFacts.push(`PHP-FPM pool paths point into it: ${declared.home.poolRefs.join('; ')}`);
-    out.push(
-      item('home.root', 'home', 'change', own.uid === 0 ? `make ${home} ${mode}` : `give ${home} to root`, {
-        facts: homeFacts,
-        commands: [`chown root:root ${home} && chmod ${mode} ${home}`],
-        action: { kind: 'path_meta', path: home, uid: 0, gid: 0, mode: HOME_ROOT_MODE },
-      }),
-    );
+    const command = `chown root:root ${home} && chmod ${mode} ${home}`;
+    const action: InitAction = { kind: 'path_meta', path: home, uid: 0, gid: 0, mode: HOME_ROOT_MODE };
+    if (own.uid === 0) {
+      // Root's own directory, only its mode is short: a plain change.
+      out.push(item('home.root', 'home', 'change', `make ${home} ${mode}`, { facts: homeFacts, commands: [command], action }));
+    } else {
+      // A directory that EXISTS and is somebody's (the museum's site home): its owner is never
+      // changed inside "Apply these N changes?" (C6, every OS: root:root over the site account's
+      // home, not asked). A decision, confirmed by typing — or done by hand, or not at all.
+      const owner = nameOf(own.uid);
+      out.push(
+        item('home.root', 'home', 'decision', `give ${home} to root`, {
+          facts: homeFacts,
+          commands: [command],
+          options: [
+            actOnYourFile(
+              `Give ${home} to root`,
+              `init runs chown root:root and chmod ${mode} on ${home} itself, nothing inside it: every file and directory in it keeps its owner. ${owner} keeps what it has there but can no longer create a new entry directly in ${home}`,
+            ),
+            byHand(
+              `init changes nothing in ${home} and shows you the command. Everything this install places under ${home} waits for it: run it, then run init again. To leave ${home} to ${owner} for good, install under the system directories instead: set "layout": "system" in the draft`,
+            ),
+          ],
+          defaultOption: 'act',
+          blocking: true,
+          action,
+        }),
+      );
+    }
   }
 
   return out;
@@ -1135,14 +1763,29 @@ function selinuxItems(env: Env): ComparedItem[] {
             facts: [
               `an exact rule on the directory ${home} only (${HOME_TRAVERSE_TYPE}); files under it keep their labels; local rules take precedence over the home-directory templates`,
               'applied by provision apply and monitored by provision check',
-              'option boolean: httpd_enable_homedirs lets httpd search every home directory and read httpd_user_content_t content in all of them (host-wide)',
-              'option relocate: switch this instance to the system layout (the completion is recomputed and the diff shown)',
+              'the alternative, turning on httpd_enable_homedirs, lets httpd search every home directory on this server and read httpd_user_content_t content in all of them',
+              'or this install can live in the system directories instead of the home',
             ],
             commands: [`semanage fcontext -a -f d -t ${HOME_TRAVERSE_TYPE} '${escapeSpec(home)}'`, `restorecon -v ${home}`],
             options: [
-              { id: 'act', label: `an exact ${HOME_TRAVERSE_TYPE} rule on ${home}`, resolves: 'act' },
-              { id: 'boolean', label: 'setsebool -P httpd_enable_homedirs on (every home, host-wide)', resolves: 'act', confirm: 'typed' },
-              { id: 'relocate', label: 'use the system layout instead', resolves: 'relocate' },
+              act(
+                `Label only ${home}`,
+                `the web server may pass through this one directory (an exact ${HOME_TRAVERSE_TYPE} rule on it). Files under it keep their labels and no other home is affected`,
+              ),
+              {
+                id: 'boolean',
+                label: 'Turn on httpd_enable_homedirs',
+                resolves: 'act',
+                effect:
+                  'the web server may search every home directory on this server and read web content in all of them: more than this install needs',
+              },
+              {
+                id: 'relocate',
+                label: 'Use the system directories instead',
+                resolves: 'relocate',
+                effect:
+                  'this install is kept under /srv and /opt and the home is not touched. init recomputes the plan and shows it again',
+              },
             ],
             defaultOption: 'act',
             optionActions: { boolean: sebool(env, 'httpd_enable_homedirs') },
@@ -1164,12 +1807,24 @@ function selinuxItems(env: Env): ComparedItem[] {
       } else {
         out.push(
           item('selinux.proxy_connect', 'selinux', 'decision', 'let httpd proxy to v2', {
-            facts: [`httpd connects to 127.0.0.1:${port} (${type ?? 'http_port_t after provision apply'}); neither httpd_graceful_shutdown nor httpd_can_network_relay is on`, 'option connect: httpd_can_network_connect lets httpd connect to any port (host-wide)'],
+            facts: [
+              `httpd connects to 127.0.0.1:${port} (${type ?? 'http_port_t after provision apply'}); neither httpd_graceful_shutdown nor httpd_can_network_relay is on`,
+              'httpd_can_network_connect would do it too, but it lets httpd connect to any port',
+            ],
             commands: ['setsebool -P httpd_can_network_relay on'],
             options: [
-              { id: 'act', label: 'setsebool -P httpd_can_network_relay on', resolves: 'act', confirm: 'typed' },
-              { id: 'connect', label: 'setsebool -P httpd_can_network_connect on (any port)', resolves: 'act', confirm: 'typed' },
-              MANUAL,
+              act(
+                'Turn on httpd_can_network_relay',
+                'the web server may connect to the ports labelled for web traffic, which is how it reaches the API. The setting applies to every site on this server',
+              ),
+              {
+                id: 'connect',
+                label: 'Turn on httpd_can_network_connect',
+                resolves: 'act',
+                effect:
+                  'the web server may connect to any port on any machine: more than the API needs. The setting applies to every site on this server',
+              },
+              BY_HAND,
             ],
             defaultOption: 'act',
             action: sebool(env, 'httpd_can_network_relay'),
@@ -1186,22 +1841,53 @@ function selinuxItems(env: Env): ComparedItem[] {
   // default follows discovery (facts.mariadb): the local socket when one exists, else TCP
   // 127.0.0.1:3306 — still a decision either way (--yes never settles it).
   const transport = v1Transport(env);
-  if (decl !== null && env.v1 && !v1Right) {
+  // A MariaDB socket file found on this server IS the answer (C6: asked on every v1 install,
+  // answered Enter on every one, while v2 was told the same file as a fact): said, not asked.
+  // `--decide api_config.v1_db_transport=tcp` still brings the decision, for a MariaDB elsewhere.
+  const v1SocketKnown = facts.mariadb.socket !== null && !env.answers.has('api_config.v1_db_transport');
+  if (decl !== null && env.v1 && !v1Right && v1SocketKnown) {
+    out.push(
+      right('api_config.v1_db_transport', 'api_config', 'how v1 reaches MariaDB', [
+        `through the local socket file ${facts.mariadb.socket}, ${socketWhere(facts.mariadb.socketExpected === true)}: no network and no port (not asked)`,
+        'when the MariaDB that v1 reads runs on another machine, run init with --decide api_config.v1_db_transport=tcp: it then asks its host and port',
+      ]),
+    );
+  } else if (decl !== null && env.v1 && !v1Right) {
     const found = facts.mariadb.socket;
     out.push(
       item('api_config.v1_db_transport', 'api_config', 'decision', 'how v1 reaches MariaDB', {
         facts: [
           found !== null
-            ? `a local MariaDB socket: ${found}`
+            ? facts.mariadb.socketExpected === true
+              ? `a local MariaDB socket, once MariaDB runs: ${found} (${socketWhere(true)})`
+              : `a local MariaDB socket: ${found}`
             : `no local MariaDB socket (looked at ${MARIADB_SOCKET_CANDIDATES.join(', ')}); the default is TCP ${MARIADB_TCP_HOST}:${MARIADB_TCP_PORT}`,
           ...(found === null
-            ? [facts.mariadb.tcp3306 ? `TCP ${MARIADB_TCP_PORT} is listening on this host` : `nothing listens on TCP ${MARIADB_TCP_PORT} here: if MariaDB is on another host, choose tcp and type its host and port`]
+            ? [
+                facts.mariadb.tcp3306
+                  ? `TCP ${MARIADB_TCP_PORT} is listening on this host`
+                  : `nothing listens on TCP ${MARIADB_TCP_PORT} here: if MariaDB is on another host, choose TCP and type its host and port`,
+              ]
             : []),
-          'socket: the MariaDB unix socket; tcp: host and port (never `localhost`: the v1 PHP driver reads it as the socket)',
+          'over TCP, give the host as an address or as a name other than `localhost`: the v1 PHP driver reads `localhost` as "use the socket file"',
         ],
         options: [
-          { id: 'socket', label: 'the unix socket', resolves: 'act' },
-          { id: 'tcp', label: 'TCP (host and port)', resolves: 'act' },
+          {
+            id: 'socket',
+            label: 'Through the local socket file',
+            resolves: 'act',
+            effect:
+              found !== null
+                ? `v1 connects through ${found}: no network and no port. Right when MariaDB runs on this machine`
+                : 'v1 connects through a socket file whose path you type with the database account. Right only when MariaDB runs on this machine',
+          },
+          {
+            id: 'tcp',
+            label: 'Over TCP (host and port)',
+            resolves: 'act',
+            effect:
+              'v1 connects to a host and port you type with the database account. Needed when MariaDB runs on another machine',
+          },
         ],
         defaultOption: found !== null ? 'socket' : 'tcp',
       }),
@@ -1215,9 +1901,17 @@ function selinuxItems(env: Env): ComparedItem[] {
         on('httpd_can_network_connect_db')
           ? right('selinux.db_connect', 'selinux', 'v1 may reach MariaDB over TCP', ['httpd_can_network_connect_db is on'])
           : item('selinux.db_connect', 'selinux', 'decision', 'let v1 reach MariaDB over TCP', {
-              facts: ['the v1 pool runs as httpd_t: a TCP connection to MariaDB needs httpd_can_network_connect_db (host-wide)'],
+              facts: [
+                'the v1 pool runs as httpd_t: a TCP connection to MariaDB needs httpd_can_network_connect_db',
+              ],
               commands: ['setsebool -P httpd_can_network_connect_db on'],
-              options: [ACT_TYPED, MANUAL],
+              options: [
+                act(
+                  'Turn on httpd_can_network_connect_db',
+                  'PHP run by the web server may connect to database servers over the network. The setting applies to every site on this server',
+                ),
+                BY_HAND,
+              ],
               defaultOption: 'act',
               action: sebool(env, 'httpd_can_network_connect_db'),
               hostWide: true,
@@ -1286,16 +1980,25 @@ function mediaAccessItem(env: Env, root: string, mount: ReturnType<typeof mountO
     return item('selinux.media_access', 'selinux', 'decision', title, {
       facts: [
         `${root} is on ${mount.mountPoint} (${mount.fsType}) without seclabel: httpd_t reads it only through the mount's context= or a boolean`,
-        `option boolean: ${boolean} lets httpd read every ${mount.fsType} mount on this host (host-wide)`,
+        `the alternative, turning on ${boolean}, lets httpd read every ${mount.fsType} mount on this server`,
       ],
       commands: [
         `in /etc/fstab, add context="system_u:object_r:httpd_sys_content_t:s0" to the options of ${mount.mountPoint} (it labels only that mount), then: umount ${mount.mountPoint} && mount ${mount.mountPoint}`,
       ],
       options: [
-        // Both typed: a mount option (done by hand, but a choice about the operator's fstab) and a
-        // host-wide boolean are never taken by Enter.
-        { id: 'mount', label: 'add the context= mount option (only this mount)', resolves: 'manual', confirm: 'typed' },
-        { id: 'boolean', label: `setsebool -P ${boolean} on (every ${mount.fsType} mount)`, resolves: 'act', confirm: 'typed' },
+        {
+          id: 'mount',
+          label: "Label only this mount (I'll edit /etc/fstab)",
+          resolves: 'manual',
+          effect:
+            'you add the context= option shown to this mount in /etc/fstab and remount it: only this mount becomes readable to the web server. init goes on with the install meanwhile',
+        },
+        {
+          id: 'boolean',
+          label: `Turn on ${boolean}`,
+          resolves: 'act',
+          effect: `the web server may read every ${mount.fsType} mount on this server, this one and any added later`,
+        },
       ],
       defaultOption: 'mount',
       optionActions: { boolean: sebool(env, boolean) },
@@ -1313,9 +2016,17 @@ function mediaAccessItem(env: Env, root: string, mount: ReturnType<typeof mountO
     ]);
   }
   return item('selinux.media_access', 'selinux', 'decision', title, {
-    facts: [`${root} is ${label ?? 'unlabelled'}: labels the operator's media directory ${root} httpd_sys_content_t (provision apply registers the rule)`],
+    facts: [
+      `${root} is ${label === null ? 'not labelled' : `labelled ${label}`}: the web server cannot read it. It is your media directory, so init asks before it relabels it`,
+    ],
     commands: [`semanage fcontext -a -f a -t httpd_sys_content_t '${escapeSpec(root)}(/.*)?'`, `restorecon -R -v ${root}`],
-    options: [ACT_TYPED, MANUAL],
+    options: [
+      actOnYourFile(
+        `Label ${root} for the web server`,
+        'everything under it is labelled httpd_sys_content_t (the rule is registered, so it survives a relabel). The files, their owners and their permissions are not changed',
+      ),
+      BY_HAND,
+    ],
     defaultOption: 'act',
     hostWide: true,
     operatorFile: true,
@@ -1323,6 +2034,21 @@ function mediaAccessItem(env: Env, root: string, mount: ReturnType<typeof mountO
 }
 
 /* ── 6-8. bun.install, code.install, declaration.write ────────────────────────────── */
+
+/**
+ * The home layout's levels above `bun_bin` that ANOTHER item answers for (RCX-112): the home itself
+ * (home.root gives it to root before bun.install runs) and a `.bun/` another account owns
+ * (declaration.layout_dirs blocks on it and offers the other name). Every other level is judged
+ * like any chain: an account-owned `<home>/.dedalo_bun` — the relocated name, which layout_dirs
+ * does not look at — or a writable directory under `.bun/` is never where root installs and runs Bun.
+ */
+function homeLevelsAnsweredElsewhere(env: Env, bunBin: string): string[] {
+  if (!env.homeLayout || env.home === null) return [];
+  const standard = join(env.home, HOME_LAYOUT_NAMES.bunDir);
+  const row = env.declared?.home.layoutDirs['.bun'] ?? null;
+  const foreignStandard = row !== null && row.uid !== 0 && bunBin.startsWith(`${standard}/`);
+  return foreignStandard ? [env.home, standard] : [env.home];
+}
 
 function codeItems(env: Env, earlier: readonly ComparedItem[]): ComparedItem[] {
   const { ctx, layout, decl, declared } = env;
@@ -1332,7 +2058,9 @@ function codeItems(env: Env, earlier: readonly ComparedItem[]): ComparedItem[] {
 
   // bun.install
   const pin = ctx.pin ?? ctx.source?.pin ?? null;
-  const bunProblems = env.homeLayout ? [] : (declared?.ancestorProblems.get(layout.bunBin) ?? []);
+  const answeredElsewhere = homeLevelsAnsweredElsewhere(env, layout.bunBin);
+  // Keyed on the DIRECTORY the judge named (types.ts AncestorProblem), never on its sentence.
+  const bunProblems = (declared?.ancestorProblems.get(layout.bunBin) ?? []).filter(problem => !answeredElsewhere.includes(problem.dir)).map(problem => problem.text);
   if (pin === null) out.push(right('bun.install', 'bun', 'Bun', ['no source given: Bun is left as it is']));
   else if (bunProblems.length > 0) {
     out.push(blocked('bun.install', 'bun', 'Bun', [...bunProblems, 'an existing ancestor is never chowned: declare a bun_bin under a root-owned chain']));
@@ -1364,10 +2092,13 @@ function codeItems(env: Env, earlier: readonly ComparedItem[]): ComparedItem[] {
       ...(source.devDependenciesPresent.length > 0 ? [`development dependencies present: ${source.devDependenciesPresent.join(', ')}`] : []),
       ...(source.testScratchPresent ? ['the source holds publication/host_agent/.test-tmp'] : []),
     ];
-    const prefix = source.devDependenciesPresent.length > 0 ? 'rm -rf node_modules && ' : '';
+    // node_modules afresh (a --production install over a development one keeps the dev packages),
+    // and Bun's cache OUTSIDE the tree: an account with no home of its own (the Dédalo service
+    // user) makes Bun keep it in node_modules/.cache, absolute links install.sh refuses. The same
+    // line as the panel's install block (src/core/publication_host/drafts.ts agentDepsInstallCommand).
     out.push(
       blocked('code.install', 'code', 'agent code', why, [
-        `cd <the work checkout>/publication/host_agent && ${prefix}sudo -u <the checkout's owner> bun install --frozen-lockfile --production`,
+        `cd <the work checkout>/publication/host_agent && sudo -u <the checkout's owner> sh -c 'rm -rf node_modules && c=$(mktemp -d) || exit 1; BUN_INSTALL_CACHE_DIR="$c" <the pinned bun> install --frozen-lockfile --production --linker hoisted --ignore-scripts; s=$?; rm -rf "$c"; exit $s'`,
         'then re-run install.sh with --source',
       ]),
     );
@@ -1400,10 +2131,29 @@ function codeItems(env: Env, earlier: readonly ComparedItem[]): ComparedItem[] {
     out.push(
       existing !== null && ctx.args.draft !== null
         ? item('declaration.write', 'declaration', 'decision', `the draft differs from ${path}`, {
-            facts: ['the draft given with --draft and the declaration on the host differ: the diff shows what changes'],
+            facts: [
+              'the draft given with --draft and the declaration on the host differ: the diff shows what changes',
+              'to keep the declaration on the host instead, run init again WITHOUT --draft (it then reads the host\'s own)',
+            ],
             diff,
-            options: [{ id: 'act', label: 'write the draft', resolves: 'act' }, { id: 'skip', label: 'keep the declaration on the host', resolves: 'skip' }],
+            // No `skip` (owner decision 2026-11-28): skipping a required item refused the whole run.
+            options: [
+              act(
+                'Use the draft',
+                `${path} is rewritten with the draft's settings (the differences are shown above) and the rest of this run follows them`,
+              ),
+              byHand(
+                `init does not rewrite ${path}, and does nothing that depends on it: the rest of this run was planned from the draft. To go on with the settings this server already has, run init again without --draft`,
+                'Stop and keep the file on this server',
+              ),
+            ],
             defaultOption: 'act',
+            // BLOCKING: every later step (provision apply, the API configuration, the vhost include,
+            // the restart, the pairing) was computed from the DRAFT's layout, while provision apply
+            // reads the file on the host. Answered "keep the file", a non-blocking item held nothing
+            // back and the two mixed on one host (review of 1f882bd3bb); a blocking one holds back
+            // everything that runs after it (run.ts heldBackByManual).
+            blocking: true,
             action,
             after: prior,
           })
@@ -1415,7 +2165,10 @@ function codeItems(env: Env, earlier: readonly ComparedItem[]): ComparedItem[] {
 
 /* ── 9-10. provision.apply, provision.restart ─────────────────────────────────────── */
 
-const HAND_EDIT = /edited by hand|not written by this provisioner|is stamped for/;
+/** A provisioned file whose bytes no longer match its stamp. */
+const HAND_EDIT = /edited by hand/;
+/** A file at a path the provisioner owns that it did not write (another instance's, or unstamped). */
+const FOREIGN_FILE = /not written by this provisioner|is stamped for/;
 const SELINUX_REFUSAL = /fcontext|semanage|typed /;
 
 function applyItems(env: Env, earlier: readonly ComparedItem[]): ComparedItem[] {
@@ -1423,7 +2176,11 @@ function applyItems(env: Env, earlier: readonly ComparedItem[]): ComparedItem[] 
   if (decl === null || layout === null) return [];
   const out: ComparedItem[] = [];
   const instance = decl.instance;
-  const pending = earlier.filter(row => row.list !== 'right' && /^(account|home|bun|code|declaration\.write)/.test(row.id)).map(row => row.id);
+  const pending = earlier
+    .filter(
+      (row) => row.list !== 'right' && /^(account|home|bun|code|declaration\.write)/.test(row.id),
+    )
+    .map((row) => row.title);
   const after = ['declaration.write'];
   const command = `provision apply ${instance}`;
   const plan = declared?.plan ?? null;
@@ -1439,8 +2196,15 @@ function applyItems(env: Env, earlier: readonly ComparedItem[]): ComparedItem[] 
       }),
     );
   } else if (!Array.isArray(plan)) {
-    const reasons = (plan as { readonly reasons: readonly string[] }).reasons;
-    const handEdits = reasons.filter(reason => HAND_EDIT.test(reason));
+    // The plan reads the declaration alone, which does not name the account that runs Dédalo; init
+    // knows it (the work system it found, or the draft's work block): never a placeholder (C6).
+    const account = env.completion.workUnit?.user ?? null;
+    const reasons = (plan as { readonly reasons: readonly string[] }).reasons.map(reason =>
+      account === null ? reason : reason.replaceAll(ENGINE_ACCOUNT_PLACEHOLDER, account),
+    );
+    const handEdits = reasons.filter(
+      (reason) => HAND_EDIT.test(reason) || FOREIGN_FILE.test(reason),
+    );
     const selinux = reasons.filter(reason => SELINUX_REFUSAL.test(reason));
     const rest = reasons.filter(reason => !handEdits.includes(reason) && !selinux.includes(reason));
     if (selinux.length > 0) {
@@ -1448,7 +2212,10 @@ function applyItems(env: Env, earlier: readonly ComparedItem[]): ComparedItem[] 
     } else if (rest.length > 0 && pending.length > 0) {
       out.push(
         item('provision.apply', 'provision', 'change', 'provision apply (after the steps above)', {
-          facts: [`the plan refuses today, before ${pending.join(', ')}: it is recomputed after them, and a refusal then stops the run`, ...reasons],
+          facts: [
+            `the plan refuses today, before these steps: ${pending.join('; ')}. It is recomputed after them, and a refusal then stops the run`,
+            ...reasons,
+          ],
           commands: [command],
           action: { kind: 'provision_apply', instance },
           after,
@@ -1457,36 +2224,42 @@ function applyItems(env: Env, earlier: readonly ComparedItem[]): ComparedItem[] 
     } else if (rest.length > 0) {
       out.push(blocked('provision.apply', 'provision', 'provision apply is refused', reasons, [command]));
     } else {
+      // BLOCKING (review of 1f882bd3bb): a manual-only item that is not blocking is answered by
+      // init itself and holds nothing back — the restart then ran code provision apply had not
+      // trusted. blocked() stops the run before anything is done. No `skip` (owner decision
+      // 2026-11-28): leaving apply out dropped every item after it.
+      const foreign = handEdits.some((reason) => FOREIGN_FILE.test(reason));
       out.push(
-        item('provision.apply', 'provision', 'decision', 'a provisioned file was edited by hand', {
-          facts: handEdits,
-          commands: ['move it aside or restore it, then re-run'],
-          options: [MANUAL, { id: 'skip', label: 'leave provision apply out of this run', resolves: 'skip' }],
-          defaultOption: 'manual',
-          after,
-        }),
+        blocked(
+          'provision.apply',
+          'provision',
+          foreign
+            ? 'a file is in the way of provision apply'
+            : 'a provisioned file was edited by hand',
+          [
+            ...handEdits,
+            foreign
+              ? 'a file init did not write sits at a path this install needs: it is never overwritten. Move it aside (or choose another name in the declaration), then run init again'
+              : 'a file init wrote was changed afterwards: it is never overwritten. Move it aside to have it written again, or restore it, then run init again',
+          ],
+          [],
+          { after },
+        ),
       );
     }
   } else {
     actions = plan;
-    // fapolicyd: the trust file lists every file of the agent's code and its Bun by sha256, so new
-    // code or a new Bun is drift the plan computed NOW cannot see — apply must run after them, or the
-    // restart runs code fapolicyd does not trust (measured, RHEL 10.2 two-machine drill, 2026-10-09:
-    // an upgrade from a kit with nothing else to change restarted into "EPERM reading …/src/index.ts").
-    const retrust =
-      layout.trust !== null && earlier.some(row => (row.id === 'code.install' || row.id === 'bun.install') && row.list === 'change');
     out.push(
-      actions.length === 0 && pendingFacts.length === 0 && !retrust
+      actions.length === 0 && pendingFacts.length === 0
         ? right('provision.apply', 'provision', 'provisioned files', ['provision apply has nothing to do'])
         : item('provision.apply', 'provision', 'change', actions.length === 0 ? 'provision apply (after the steps above)' : `provision apply: ${plural(actions.length, 'step')}`, {
             facts: [
               ...actions.map(describeAction),
               ...pendingFacts,
-              ...(retrust ? [`fapolicyd: ${layout.trust?.file} is rewritten for the code and Bun this run installs, before the agent restarts`] : []),
             ],
             commands: [command],
             action: { kind: 'provision_apply', instance },
-            after: retrust ? [...after, 'code.install', 'bun.install'] : after,
+            after,
           }),
     );
   }
@@ -1533,6 +2306,361 @@ function v1Transport(env: Env): 'socket' | 'tcp' {
 }
 
 
+/**
+ * What the plan says BEFORE the first database question (C5 Debian 13, F5: the questions came with
+ * no prior word that the APIs need a MariaDB): that the API reads MariaDB and whether one answers
+ * here, that a READ-ONLY account of the APIs' own is asked for, and the databases the work system
+ * named in the draft (or that init will ask for them).
+ */
+function databaseFacts(env: Env, secret: 'v2_env' | 'v1_config', account: AccountSettling): string[] {
+  const api = secret === 'v2_env' ? 'v2' : 'v1';
+  const socket = env.facts.mariadb.socket;
+  const found =
+    socket !== null
+      ? env.facts.mariadb.socketExpected === true
+        ? `one will answer on this server once it runs (its socket file ${socket}, ${socketWhere(true)})`
+        : `one answers on this server (its socket file is ${socket})`
+      : env.facts.mariadb.tcp3306
+        ? 'one answers on this server, on TCP port 3306'
+        : 'none was found on this server: install MariaDB first, or have the address of the one the work system publishes to at hand';
+  const named = secret === 'v2_env' ? (env.completion.databases?.v2 ?? []) : env.completion.databases?.v1 === undefined ? [] : [env.completion.databases.v1];
+  return [
+    `the public API ${api} reads the published data from MariaDB, so it needs a MariaDB it can reach: ${found}`,
+    named.length > 0
+      ? `the work system named, in the draft, the ${named.length === 1 ? 'database' : 'databases'} it reads: ${named.join(', ')}`
+      : 'the draft names no database: init asks for the name after you confirm the changes',
+    accountFact(account),
+  ];
+}
+
+/* ── who creates the APIs' MariaDB account (owner decision 2026-11-30) ───────────────── */
+
+/** The item that creates it (ITEM_IDS). */
+export const DATABASE_ACCOUNT_ITEM = 'api_config.database_account';
+
+/**
+ * How the account the public APIs connect as is settled, for the configuration files this run is
+ * to write (run.ts apiAccountPlan reads the same answer from the items):
+ *   - `init` — init is the administrator of this server's MariaDB (facts.mariadb.admin) and every
+ *     file to write reaches it through the socket file: init settles `user` itself. `hosts`: the
+ *     host parts it already has in MariaDB (none: it does not exist, and is created at
+ *     'localhost'; some: a decision — keep its password, or a new one on a typed yes). `sibling`:
+ *     the other API's configuration file names this account (`accepted`: MariaDB lets it in with
+ *     the password that file holds — it is then only given what it lacks). `refused`: what
+ *     MariaDB answered when an earlier run sent it the statements;
+ *   - `sibling` — the other API's file is on this server and init is NOT the administrator: the
+ *     account and password it holds are used when MariaDB still accepts them (run.ts), else asked;
+ *   - `by_hand` — asked, with the statements, and `reason` said.
+ */
+export type AccountSettling =
+  | {
+      readonly how: 'init';
+      readonly user: string;
+      readonly socket: string;
+      readonly hosts: readonly string[];
+      readonly existing: readonly string[];
+      readonly sibling: { readonly from: 'v2' | 'v1'; readonly accepted: boolean } | null;
+      readonly refused: string | null;
+    }
+  | { readonly how: 'sibling'; readonly from: 'v2' | 'v1' }
+  | { readonly how: 'by_hand'; readonly reason: string };
+
+/** Why init is not MariaDB's administrator here, in the operator's words (types.ts MariadbAdminRefusal). */
+export const ADMIN_REFUSAL_WORDS: Readonly<Record<Exclude<HostFacts['mariadb']['admin'], { reachable: true }>['reason'], string>> = Object.freeze({
+  no_socket: 'no MariaDB socket file was found on this server (MariaDB is on another machine, or is not installed yet)',
+  no_client: 'this server has no MariaDB command-line client (the command mariadb)',
+  refused: 'MariaDB did not let root in through its socket file without a password',
+  not_administrator:
+    'init could not confirm that root, through the socket file, may create databases and accounts and grant SELECT (after a MariaDB upgrade, the command mariadb-upgrade brings its privileges up to date)',
+  no_answer: 'MariaDB did not answer through its socket file',
+});
+
+/** This server's MariaDB as its administrator: the socket file init reaches it through, and what it holds. */
+interface AdministeredMariadb {
+  readonly socket: string;
+  readonly accounts: readonly MariadbAccountRow[];
+  readonly databases: readonly string[];
+}
+
+/**
+ * The MariaDB init may create the account in — it is its administrator through the socket file
+ * and no file to write goes over the network — or why it does not create it.
+ */
+function administered(env: Env, writes: readonly ('v2' | 'v1')[]): AdministeredMariadb | { readonly reason: string } {
+  const { socket, admin } = env.facts.mariadb;
+  if (!admin.reachable) return { reason: ADMIN_REFUSAL_WORDS[admin.reason] };
+  if (socket === null) return { reason: ADMIN_REFUSAL_WORDS.no_socket };
+  const v1OverNetwork = writes.includes('v1') && v1Transport(env) === 'tcp';
+  if (v1OverNetwork) return { reason: 'API v1 reaches MariaDB over the network, as decided, and init creates an account only for a MariaDB reached through its socket file' };
+  return { socket, accounts: admin.accounts, databases: admin.databases };
+}
+
+/**
+ * The host parts `user` has in MariaDB — at ANY host, not only 'localhost' (review d85c7665e6 F1:
+ * an account at '%' read as absent was shadowed by a new one at 'localhost'). Null when one of
+ * them cannot be written in a statement: the account exists, and init cannot name it.
+ */
+function hostsOf(mariadb: AdministeredMariadb, user: string): readonly string[] | null {
+  const hosts = mariadb.accounts.filter(row => row.user === user).map(row => row.host);
+  return hosts.includes(null) ? null : (hosts as string[]);
+}
+
+/** `user` in the MariaDB init administers, as the settling states it; by hand when a host part of it cannot be named. */
+function settledByInit(env: Env, mariadb: AdministeredMariadb, user: string, sibling: { from: 'v2' | 'v1'; accepted: boolean } | null): AccountSettling {
+  const hosts = hostsOf(mariadb, user);
+  if (hosts === null) return { how: 'by_hand', reason: `the account ${user} exists in this MariaDB at a host part init cannot write in a statement` };
+  return { how: 'init', user, socket: mariadb.socket, hosts, existing: mariadb.databases, sibling, refused: env.ctx.account?.refused ?? null };
+}
+
+/**
+ * The other API's file is already on this server (`from`). Where init is the administrator and
+ * the account that file names exists in MariaDB, init settles it (a grant when MariaDB accepts
+ * the file's password, the keep-or-reset decision when it does not); otherwise the file's
+ * account is used as it is, or asked (run.ts).
+ */
+function siblingSettling(env: Env, writes: readonly ('v2' | 'v1')[], from: 'v2' | 'v1'): AccountSettling {
+  const mariadb = administered(env, writes);
+  const held = env.ctx.account?.held[from];
+  if ('reason' in mariadb || held === undefined) return { how: 'sibling', from };
+  const settled = settledByInit(env, mariadb, held.user, { from, accepted: held.accepted });
+  const unknown = settled.how === 'init' && settled.hosts.length === 0;
+  return unknown ? { how: 'sibling', from } : settled;
+}
+
+/** See AccountSettling. `writes`: the APIs whose file this run writes; `present`: those whose file already exists. */
+function accountSettling(env: Env, writes: readonly ('v2' | 'v1')[], present: readonly ('v2' | 'v1')[]): AccountSettling {
+  if (present.length > 0) return siblingSettling(env, writes, present[0] as 'v2' | 'v1');
+  const mariadb = administered(env, writes);
+  if ('reason' in mariadb) return { how: 'by_hand', reason: mariadb.reason };
+  const entity = env.completion.entity ?? env.ctx.args.instance;
+  const user = proposedAccount(entity);
+  if (user === null) return { how: 'by_hand', reason: `the name init would give the account (${entity}_ro) is longer than an account name may be` };
+  return settledByInit(env, mariadb, user, null);
+}
+
+/** The answer that leaves the statements to the operator, offered once MariaDB refused init's own. */
+export const BY_HAND_ANSWER = 'by_hand';
+
+/** MariaDB refused init's statements in an earlier run and the operator chose to create the account by hand: why, as the files' plan says it. */
+function chosenByHand(env: Env, account: AccountSettling): string | null {
+  if (account.how !== 'init' || account.refused === null) return null;
+  if (env.answers.get(DATABASE_ACCOUNT_ITEM) !== BY_HAND_ANSWER) return null;
+  return `in an earlier run ${account.refused}, and you chose to create the databases and the account by hand`;
+}
+
+/** The settling accepted by MariaDB through another API's file: only a grant is left to init. */
+const onlyGrants = (account: AccountSettling): account is Extract<AccountSettling, { how: 'init' }> & { sibling: { from: 'v2' | 'v1'; accepted: true } } =>
+  account.how === 'init' && account.sibling?.accepted === true;
+
+/** What the configuration file's action carries of it (types.ts ApiAccountSource): how, never a name. */
+function accountSource(account: AccountSettling): ApiAccountSource {
+  if (onlyGrants(account)) return { how: 'sibling', from: account.sibling.from };
+  if (account.how === 'init') return { how: 'init' };
+  return account.how === 'sibling' ? { how: 'sibling', from: account.from } : { how: 'by_hand', reason: account.reason };
+}
+
+const SIBLING_FACT = (from: 'v2' | 'v1'): string =>
+  `the MariaDB account and its password are taken from API ${from}'s configuration file, already on this server, when MariaDB still accepts them (not asked); otherwise init asks for them after you confirm the changes`;
+
+/** The plan's line about an account init settles itself. */
+function initAccountFact(account: Extract<AccountSettling, { how: 'init' }>): string {
+  if (onlyGrants(account)) return SIBLING_FACT(account.sibling.from);
+  const decided = account.hosts.length > 0 || account.refused !== null;
+  return decided
+    ? `the MariaDB account the public APIs connect as, ${account.user}: see "${accountTitle(account)}" among the decisions`
+    : `init creates the MariaDB account the public APIs connect as, ${account.user}, itself: it can only read, it is never the one the work system uses, and nothing about it is asked`;
+}
+
+/** The plan's line about the account, under each configuration file to write. */
+function accountFact(account: AccountSettling): string {
+  if (account.how === 'init') return initAccountFact(account);
+  if (account.how === 'sibling') return SIBLING_FACT(account.from);
+  return `after you confirm the changes, init asks for a MariaDB account that can only read, and its password: an account of the public APIs, never the one the work system uses. init does not create it itself here: ${account.reason}`;
+}
+
+/** Where the password in the file comes from, and that it is never shown. */
+function passwordFact(account: AccountSettling, owner: string, mode: number): string {
+  const generated = account.how === 'init' && account.hosts.length === 0 && account.refused === null;
+  const read = account.how === 'sibling' || onlyGrants(account);
+  const from = generated ? 'the password is generated by init' : read ? 'the password is read from that file, or typed on this terminal' : 'the password is typed on this terminal';
+  return `${from}, never shown or logged; the file's owner is ${owner} ${modeText(mode)}`;
+}
+
+/** The databases the draft names for both APIs, each once. */
+function namedDatabases(env: Env): string[] {
+  const { v2, v1 } = env.completion.databases ?? {};
+  return [...new Set([...(v2 ?? []), ...(v1 === undefined ? [] : [v1])])];
+}
+
+/** `the database a` / `the databases a, b`. */
+function databasesWord(names: readonly string[]): string {
+  return `${names.length === 1 ? 'the database' : 'the databases'} ${names.join(', ')}`;
+}
+
+/** What the plan says about the databases themselves: asked, all there, or which ones init creates. */
+function databasesFact(named: readonly string[], missing: readonly string[]): string {
+  if (named.length === 0) return 'the draft names no database: init asks for the names after you confirm the changes, and creates each one that is missing';
+  const present = named.filter(name => !missing.includes(name));
+  if (missing.length === 0) return `${databasesWord(named)} ${existWord(named)} in this MariaDB already (init asked it): nothing is created there`;
+  const created = `init creates, empty, ${databasesWord(missing)}: the work system fills ${missing.length === 1 ? 'it' : 'them'} when it publishes`;
+  return present.length === 0 ? created : `${created}; ${present.join(', ')} ${existWord(present)} already`;
+}
+
+/** `exists` for one name, `exist` for several. */
+function existWord(names: readonly string[]): string {
+  return names.length === 1 ? 'exists' : 'exist';
+}
+
+/** The two answers when the account already exists: keep its password (typed, checked), or a new one (a typed yes). */
+function existingAccountOptions(account: Extract<AccountSettling, { how: 'init' }>): ItemOption[] {
+  const { user, sibling } = account;
+  // init never rewrites a configuration file that exists: a new password leaves that file with the old one.
+  const stale = sibling === null ? '' : `. API ${sibling.from}'s configuration file keeps the password MariaDB no longer accepts: init never rewrites a file that exists, so copy the new one into it from the file init writes`;
+  return [
+    Object.freeze({
+      id: 'keep',
+      label: 'I know its password: I will type it',
+      resolves: 'act' as const,
+      effect: `the account keeps its password, and whatever already connects as ${user} goes on working. init asks you for that password after you confirm the changes, checks it against MariaDB, and writes it into the API configuration files`,
+    }),
+    Object.freeze({
+      id: 'reset',
+      label: 'Give it a new password',
+      resolves: 'act' as const,
+      confirm: 'typed' as const,
+      effect: `init generates a new password for ${user}, sets it in MariaDB and writes it into the API configuration files. Anything else that connects to MariaDB as ${user} with the old password stops working until you give it the new one${stale}`,
+    }),
+  ];
+}
+
+/** "By hand", offered only once MariaDB refused init's own statements: the way that does not repeat them. */
+function byHandOption(): ItemOption {
+  return Object.freeze({
+    id: BY_HAND_ANSWER,
+    label: 'I will create them by hand',
+    resolves: 'act' as const,
+    effect:
+      'init sends MariaDB nothing. After you confirm the changes it shows the statements that create the databases and the account, with a password of your own choosing, and asks for the account and that password',
+  });
+}
+
+/** The title of the item, by what it is about: the one string the files' plan points at. */
+function accountTitle(account: Extract<AccountSettling, { how: 'init' }>): string {
+  if (account.hosts.length > 0) return `the MariaDB account ${account.user} already exists`;
+  return account.refused === null ? `create the MariaDB account ${account.user}, read-only` : `the MariaDB account ${account.user}: MariaDB refused it in an earlier run`;
+}
+
+/** `'u'@'h'`, each host part the account has. */
+function accountRows(account: Extract<AccountSettling, { how: 'init' }>): string {
+  return account.hosts.map(host => `'${account.user}'@'${host}'`).join(', ');
+}
+
+/** What the decision says first: where the account is, and why its password is not known here. */
+function existingAccountFact(account: Extract<AccountSettling, { how: 'init' }>): string {
+  const where = `the account the public APIs connect as, ${account.user}, is already in this server's MariaDB (${accountRows(account)})`;
+  return account.sibling === null
+    ? `${where}, and no API configuration on this server holds its password`
+    : `${where}, and MariaDB does not accept the password API ${account.sibling.from}'s configuration file on this server holds for it`;
+}
+
+const REFUSED_WHY =
+  'the public APIs read the published data as a MariaDB account of their own, one that can only read. init tried to create it and MariaDB refused, so sending the same statements again would be refused again unless something changed: a password rule this MariaDB enforces, a read-only server, a full disk. By hand, you choose the password yourself and see what MariaDB says';
+
+/** What an earlier refusal adds to the item: its fact, and "by hand" as the recommended answer. */
+function refusalParts(account: Extract<AccountSettling, { how: 'init' }>): { readonly facts: string[]; readonly options: ItemOption[] } {
+  if (account.refused === null) return { facts: [], options: [] };
+  return { facts: [`in an earlier run ${account.refused}: nothing of the API configuration was written then`], options: [byHandOption()] };
+}
+
+/**
+ * `api_config.database_account`: what init does in MariaDB before it writes the configuration
+ * files.
+ *   - the account does not exist → a plain change: created at 'localhost';
+ *   - it exists (at any host part) → a decision: its password is somebody's — kept (and typed)
+ *     unless the operator types yes to a new one;
+ *   - another API's file holds it and MariaDB accepts that → a plain change: only what it lacks;
+ *   - MariaDB refused init's statements in an earlier run → a decision that offers "by hand"
+ *     first: the same act is never simply repeated.
+ */
+function databaseAccountItem(env: Env, account: Extract<AccountSettling, { how: 'init' }>, after: readonly string[]): ComparedItem {
+  const named = namedDatabases(env);
+  const missing = named.filter(name => !account.existing.includes(name));
+  // Said as measured: under the facts of a MariaDB still to be installed or started, init is its
+  // administrator only once it runs (C11 S1#3: said as a fact while MariaDB was down).
+  const reach =
+    env.facts.mariadb.socketExpected === true
+      ? `once MariaDB runs, init is its administrator (root, through the socket file ${account.socket}, ${socketWhere('expected')}; with no password, as the distribution installs it), so it does this itself instead of asking you to`
+      : `init is the administrator of this server's MariaDB (root, through the socket file ${account.socket}, with no password), so it does this itself instead of asking you to`;
+  const shared = [reach, databasesFact(named, missing), `the account gets the right to read (SELECT) ${named.length === 0 ? 'the named databases' : named.join(', ')} and nothing else, on nothing else`];
+  if (onlyGrants(account)) return grantOnlyItem(account, shared, after);
+  const refusal = refusalParts(account);
+  if (account.hosts.length > 0) return existingAccountItem(account, [existingAccountFact(account), ...refusal.facts, ...shared], refusal.options, after);
+  const created = [...shared, 'its password is generated by init, sent to MariaDB and written into the API configuration files: it is never shown or logged'];
+  if (account.refused === null) {
+    return item(DATABASE_ACCOUNT_ITEM, 'api_config', 'change', `${accountTitle(account)}${missing.length > 0 ? `, and ${databasesWord(missing)}` : ''}`, { facts: created, action: accountAct(account, 'create'), after: [...after] });
+  }
+  return item(DATABASE_ACCOUNT_ITEM, 'api_config', 'decision', accountTitle(account), {
+    why: REFUSED_WHY,
+    facts: [...refusal.facts, ...created],
+    options: [
+      ...refusal.options,
+      Object.freeze({ id: 'retry', label: 'Let init try again', resolves: 'act' as const, effect: 'init sends MariaDB the same statements again, with a newly generated password. Right only when what made MariaDB refuse is gone' }),
+    ],
+    defaultOption: BY_HAND_ANSWER,
+    optionActions: { retry: accountAct(account, 'create') },
+    after: [...after],
+  });
+}
+
+/** The action for one way of settling the account: at 'localhost' when it is created, at every host part it has otherwise. */
+function accountAct(account: Extract<AccountSettling, { how: 'init' }>, mode: 'create' | 'reset' | 'keep'): InitAction {
+  return { kind: 'mariadb_account', socket: account.socket, account: mode, user: account.user, hosts: mode === 'create' ? ['localhost'] : [...account.hosts] };
+}
+
+/** Another API's file holds the account and MariaDB accepts it: init only gives it what the file to write reads. */
+function grantOnlyItem(account: Extract<AccountSettling, { how: 'init' }> & { sibling: { from: 'v2' | 'v1' } }, shared: readonly string[], after: readonly string[]): ComparedItem {
+  const { from } = account.sibling;
+  return item(DATABASE_ACCOUNT_ITEM, 'api_config', 'change', `give the MariaDB account ${account.user} what API ${from === 'v2' ? 'v1' : 'v2'} reads`, {
+    facts: [`API ${from}'s configuration file on this server holds this account, and MariaDB accepts its password: nothing about it is asked, and its password is not changed`, ...shared],
+    action: accountAct(account, 'keep'),
+    after: [...after],
+  });
+}
+
+/** The decision for an account that exists: keep or reset, and "by hand" beside them once MariaDB refused init. */
+function existingAccountItem(account: Extract<AccountSettling, { how: 'init' }>, facts: readonly string[], byHand: readonly ItemOption[], after: readonly string[]): ComparedItem {
+  return item(DATABASE_ACCOUNT_ITEM, 'api_config', 'decision', accountTitle(account), {
+    facts: [...facts],
+    options: [...existingAccountOptions(account), ...byHand],
+    defaultOption: 'keep',
+    optionActions: { keep: accountAct(account, 'keep'), reset: accountAct(account, 'reset') },
+    after: [...after],
+  });
+}
+
+/** One API configuration file as compare judges it. */
+interface ApiConfigRow {
+  readonly secret: 'v2_env' | 'v1_config';
+  readonly meta: { readonly exists: boolean } | null;
+  readonly sample: string | null;
+}
+
+/**
+ * The account for the configuration files of this run: how it is settled, the item that settles
+ * it (none unless init does), and what every file to write then runs after.
+ */
+function apiAccount(env: Env, rows: readonly ApiConfigRow[]): { readonly account: AccountSettling; readonly items: ComparedItem[]; readonly after: readonly string[] } {
+  const apiOf = (row: ApiConfigRow): 'v2' | 'v1' => (row.secret === 'v2_env' ? 'v2' : 'v1');
+  const writes = rows.filter(row => row.meta?.exists !== true && row.sample !== null).map(apiOf);
+  const account = accountSettling(env, writes, rows.filter(row => row.meta?.exists === true).map(apiOf));
+  if (writes.length === 0 || account.how !== 'init') return { account, items: [], after: [] };
+  const after = writes.includes('v1') ? ['provision.apply', 'api_config.v1_db_transport'] : ['provision.apply'];
+  const byHand = chosenByHand(env, account);
+  // Chosen by hand: the files are written from what the operator types; the decision stays, answered.
+  const settled: AccountSettling = byHand === null ? account : { how: 'by_hand', reason: byHand };
+  return { account: settled, items: [databaseAccountItem(env, account, after)], after: [DATABASE_ACCOUNT_ITEM] };
+}
+
 function apiConfigItems(env: Env): ComparedItem[] {
   const { decl, layout, declared, ctx, facts } = env;
   if (decl === null || layout === null) return [];
@@ -1555,7 +2683,7 @@ function apiConfigItems(env: Env): ComparedItem[] {
     mode: MODES.v2Env.mode,
     owner: `root:${layout.identity.v2Group}`,
     sample: template('.env.example', 'publication/server_api/v2/.env.example'),
-    action: (sample: string, path: string): InitAction => ({ kind: 'v2_env', sample, path, deploymentMode: layout.web.server, socket: facts.mariadb.socket }),
+    action: (sample: string, path: string, account: ApiAccountSource): InitAction => ({ kind: 'v2_env', sample, path, deploymentMode: layout.web.server, socket: facts.mariadb.socket, account }),
   };
   const rows = [v2Row];
   // The v1 configuration: only for an instance that serves v1 (a v2-only one has no v1 tree).
@@ -1571,19 +2699,22 @@ function apiConfigItems(env: Env): ComparedItem[] {
       mode: MODES.v1Config.mode,
       owner: `${v1.user}:root`,
       sample: template('sample.server_config_api.php', 'publication/server_api/v1/config_api/sample.server_config_api.php'),
-      action: (sample: string, path: string): InitAction => ({
+      action: (sample: string, path: string, account: ApiAccountSource): InitAction => ({
         kind: 'v1_config',
         sample,
         path,
         owner: v1.user,
         transport: v1Transport(env),
         socket: facts.mariadb.socket,
+        account,
       }),
     });
   }
+  const { account, items: accountItems, after: afterAccount } = apiAccount(env, rows);
+  out.push(...accountItems);
   for (const row of rows) {
     const title = `the ${row.secret === 'v2_env' ? 'v2' : 'v1'} database configuration`;
-    const after = row.secret === 'v1_config' ? ['provision.apply', 'api_config.v1_db_transport'] : ['provision.apply'];
+    const after = [...(row.secret === 'v1_config' ? ['provision.apply', 'api_config.v1_db_transport'] : ['provision.apply']), ...afterAccount];
     if (row.meta?.exists === true) {
       if (row.meta.uid === row.uid && row.meta.gid === row.gid && row.meta.mode === row.mode) {
         out.push(right(row.id, 'api_config', title, [`${row.path} exists (${row.owner} ${modeText(row.mode)}); it is never overwritten`]));
@@ -1610,8 +2741,8 @@ function apiConfigItems(env: Env): ComparedItem[] {
     } else {
       out.push(
         item(row.id, 'api_config', 'change', `write ${row.path}`, {
-          facts: [`typed on this terminal, never shown or logged; owner ${row.owner} ${modeText(row.mode)}`],
-          action: row.action(row.sample, row.path),
+          facts: [...databaseFacts(env, row.secret, account), passwordFact(account, row.owner, row.mode)],
+          action: row.action(row.sample, row.path, accountSource(account)),
           secret: row.secret,
           after,
         }),
@@ -1624,6 +2755,17 @@ function apiConfigItems(env: Env): ComparedItem[] {
 /* ── 12-17. web.* ─────────────────────────────────────────────────────────────────── */
 
 /**
+ * The work system's own map beside the host map (types.ts InstallerMap): said, never acted on —
+ * Dédalo's installer wrote it, includes it by name and puts it back at every rules refresh.
+ */
+function installerMapFact(map: InstallerMap): string {
+  const kept = `the work system's own media map (${map.file}, loaded by ${map.include}, which Dédalo's installer wrote) is left exactly as it is`;
+  if (map.hostMap === 'none') return `${kept}; until the first rules push it is the only media map nginx loads`;
+  if (map.hostMap === 'same') return `${kept}; it and the host map are the same map, so nginx loading both changes nothing`;
+  return `${kept}; it and the host map differ, and nginx uses the one it loads last: ${map.inEffect}`;
+}
+
+/**
  * A foreign nginx map (spec §4.3 item 14). GAP (types.ts MapDef is P1's, observe.ts P2's): the seed
  * transaction needs the file's sha, whether it holds only the maps, and whether its three blocks
  * pass parseNginxMap — read here when observe adds them; without the sha the item stays a
@@ -1633,6 +2775,8 @@ export interface ForeignMapFacts extends MapDef {
   readonly fileSha?: string;
   readonly standalone?: boolean;
   readonly parseProblem?: string | null;
+  /** `<file>:<line>` of an include that names the map's file without a wildcard: the file stays, only its blocks go. */
+  readonly namedBy?: string;
 }
 
 /**
@@ -1704,11 +2848,17 @@ function webItems(env: Env): ComparedItem[] {
 
   const groups = vhost === null ? [] : siteFiles(vhost, env.vhostTwins);
 
-  // web.manual_lines.<sha8>: one item per file of the site (the guide's lines may sit in every block).
+  // web.manual_lines.<sha8>: one item per file of the site (the guide's lines may sit in every block)
+  // — unless the same file also needs the include: one file is ONE transaction (web.vhost below).
   const manualIds: string[] = [];
+  const mergedManual = new Map<string, readonly { readonly line: number; readonly text: string }[]>();
   for (const { lead, rows } of groups) {
     const manualLines = rows.flatMap(row => row.manualLines).sort((x, y) => x.line - y.line);
     if (manualLines.length === 0) continue;
+    if (lead.fileTrust.length === 0 && rows.some(row => !row.ourReference)) {
+      mergedManual.set(lead.realpath, manualLines);
+      continue;
+    }
     const id = `web.manual_lines.${vhostSha8(lead)}`;
     manualIds.push(id);
     out.push(
@@ -1717,7 +2867,15 @@ function webItems(env: Env): ComparedItem[] {
         : item(id, 'web', 'decision', `remove the hand-written Dédalo lines from ${lead.realpath}`, {
             facts: [`${plural(manualLines.length, 'line')} from the manual guide; the provisioned include replaces them`],
             diff: { path: lead.realpath, unified: lineEditDiff(lead.realpath, { removed: manualLines }) },
-            options: [ACT_TYPED, MANUAL],
+              options: [
+                actOnYourFile(
+                  'Remove them',
+                  `init removes those lines from ${lead.realpath} (the change is shown above), keeps a backup, tests the web server's configuration and reloads it. If the test fails the file is put back exactly as it was`,
+                ),
+                byHand(
+                  'you remove the lines yourself and reload the web server. init does everything else now; run it again afterwards so it can check the result',
+                ),
+              ],
             defaultOption: 'act',
             action: { kind: 'vhost_manual_removal', path: lead.realpath, beforeSha: lead.fileSha, server, edit: 'remove_manual', lines: manualLines.map(row => row.line) },
             operatorFile: true,
@@ -1741,15 +2899,23 @@ function webItems(env: Env): ComparedItem[] {
       const first = rows[0] as ForeignMapFacts;
       const problem = rows.find(row => row.parseProblem)?.parseProblem ?? null;
       const title = `the hand-placed media map in ${file}`;
-      const why = `${file} defines ${variables}: removing it first breaks the loaded media includes, adding the host map first defines them twice — so the switch is one transaction`;
+      const why = `${file} defines ${variables}: nginx would load this map and the host map together and use only the later one, so the two become one; and removing it before the host map is loaded leaves the media includes without their variables — so the switch is one transaction`;
       if (problem !== null) out.push(blocked(id, 'web', title, [why, `it does not parse as the generated map: ${problem}`]));
       else if (first.fileSha === undefined) out.push(blocked(id, 'web', title, [why, 'discovery did not hash the file, so init cannot prove it unchanged when it acts'], [`remove the three map blocks from ${file} by hand, then re-run`]));
       else {
         out.push(
           item(id, 'web', 'decision', `move the media map from ${file} into the host map`, {
-            facts: [why, first.standalone === true ? `${file} holds only those maps: it is removed (backed up)` : `the three map blocks are removed from ${file} (backed up)`],
+            facts: [why, first.standalone === true ? `${file} holds only those maps: it is removed (backed up)` : first.namedBy !== undefined ? `the three map blocks are removed from ${file} (backed up); the file itself stays: ${first.namedBy} includes it by name, and nginx refuses its configuration when a file named that way is missing` : `the three map blocks are removed from ${file} (backed up)`],
             commands: [`one configtest and reload under the host web lock; on failure ${file} is restored`],
-            options: [ACT_TYPED, MANUAL],
+            options: [
+              actOnYourFile(
+                'Move it',
+                `in one step init takes the map out of ${file} (a backup is kept), loads the one it manages, tests nginx's configuration and reloads it. On any failure ${file} is put back exactly as it was`,
+              ),
+              byHand(
+                'you take the map out of that file yourself and reload nginx. init does everything else now; run it again afterwards so it can check the result',
+              ),
+            ],
             defaultOption: 'act',
             action: { kind: 'nginx_map_seed', path: file, beforeSha: first.fileSha, standalone: first.standalone === true },
             operatorFile: true,
@@ -1779,15 +2945,36 @@ function webItems(env: Env): ComparedItem[] {
     else {
       const [first, ...also] = pending as [Vhost, ...Vhost[]];
       const opener = server === 'apache' ? '<VirtualHost>' : 'server {';
+      // The guide's hand-written lines this file also holds: removed in the SAME edit (one file,
+      // one beforeSha, one transaction — a second item would always meet "changed since shown").
+      const removedLines = mergedManual.get(lead.realpath) ?? [];
+      const alsoRemoved = removedLines.length > 0 ? ` and removes the ${plural(removedLines.length, 'hand-written line')} shown above` : '';
       out.push(
         item(id, 'web', 'decision', `add the instance's include to ${lead.realpath}`, {
           facts: [
             ...pending.map(row => `${where(row)}: two lines after the ${opener} line; a removed instance never breaks the server (zero-match include)`),
+            ...(removedLines.length > 0
+              ? [`${plural(removedLines.length, 'line')} from the manual guide are removed in the same edit: the provisioned include replaces them`]
+              : []),
             ...twinFact,
           ],
           commands: lines,
-          diff: { path: lead.realpath, unified: lineEditDiff(lead.realpath, { inserted: pending.map(row => ({ after: row.line, lines })) }) },
-          options: [ACT_TYPED, MANUAL],
+          diff: {
+            path: lead.realpath,
+            unified: lineEditDiff(lead.realpath, {
+              ...(removedLines.length > 0 ? { removed: removedLines } : {}),
+              inserted: pending.map(row => ({ after: row.line, lines })),
+            }),
+          },
+          options: [
+            actOnYourFile(
+              'Add the two lines',
+              `init adds the two lines shown above to ${lead.realpath}${alsoRemoved}, keeps a backup, tests the web server's configuration and reloads it. If the test fails the file is put back exactly as it was`,
+            ),
+            byHand(
+              `you make the change yourself (it is shown above)${removedLines.length > 0 ? ', removing those lines too' : ''} and reload the web server. init does everything else now; run it again afterwards so it can check the result`,
+            ),
+          ],
           defaultOption: 'act',
           action: {
             kind: 'vhost_reference',
@@ -1797,6 +2984,7 @@ function webItems(env: Env): ComparedItem[] {
             edit: 'reference',
             line: first.line,
             ...(also.length > 0 ? { alsoLines: also.map(row => row.line) } : {}),
+            ...(removedLines.length > 0 ? { removeLines: removedLines.map(row => row.line) } : {}),
           },
           operatorFile: true,
           after: ['provision.apply', 'web.modules', ...manualIds, ...mapIds],
@@ -1808,18 +2996,31 @@ function webItems(env: Env): ComparedItem[] {
   // web.nginx_map (Q1)
   if (server === 'nginx') {
     const shared = 'one map serves every instance on this host; the panel\'s apply_rules pushes it';
-    if (layout.web.nginxMap === 'conf_d') out.push(right('web.nginx_map', 'web', 'the host-wide nginx media map', [`provisioned as ${layout.host.nginxMapInclude}; ${shared}`]));
+    if (layout.web.nginxMap === 'conf_d') out.push(right('web.nginx_map', 'web', 'the host-wide nginx media map', [`provisioned as ${layout.host.nginxMapInclude}; ${shared}`, ...facts.web.installerMaps.map(installerMapFact)]));
     else if (facts.web.confDInHttp === false) {
       out.push(
         item('web.nginx_map', 'web', 'decision', 'the host-wide nginx media map', {
           facts: ['conf.d is not included inside http{}: put the one line there, then re-run (init never edits nginx.conf)', shared],
           commands: [`include ${layout.host.nginxMapInclude};`],
-          options: [MANUAL, SKIP],
+          options: [
+            byHand(
+              'you add the one line shown to nginx.conf, inside http { }, and run init again. Until then the shared media map is not loaded',
+              "I'll add the line",
+            ),
+            leaveIt(
+              'nothing is changed: nginx does not load the shared media map, so media rules applied from the Dédalo panel do not reach this server until it does',
+            ),
+          ],
           defaultOption: 'manual',
           optional: true,
         }),
       );
-    } else out.push(right('web.nginx_map', 'web', 'the host-wide nginx media map', ["web.nginx_map is 'none': the hand-placed map stays the operator's"]));
+    } else
+      out.push(
+        right('web.nginx_map', 'web', 'the host-wide nginx media map', [
+          "the declaration sets the nginx map to 'none': the map you placed by hand stays yours",
+        ]),
+      );
   }
 
   // web.logs (home layout; owner decision 1(c)): OUTSIDE the home, in the distribution's log
@@ -1828,42 +3029,93 @@ function webItems(env: Env): ComparedItem[] {
   if (env.homeLayout && vhost !== null) {
     const logsDir = layout.site.webLogsDir;
     // Every block of the site logs somewhere: the twins' logs are judged with the chosen vhost's.
-    const logOf = new Map<string, Vhost>();
-    for (const row of [vhost, ...env.vhostTwins]) {
-      for (const file of [row.errorLog, ...row.accessLogs]) if (file !== null && !logOf.has(file)) logOf.set(file, row);
-    }
-    const logs = [...logOf.keys()];
-    const outside = logs.filter(file => !file.startsWith(`${logsDir}/`));
-    const inHome = outside.filter(file => file === layout.site?.home || file.startsWith(`${layout.site?.home}/`));
+    // "Right" is ROTATED, not merely inside the directory: the stanza globs `<dir>/*.log` one level
+    // (render/logrotate.ts rotatedWebLog), so Apache's own `error_log` there grows unrotated.
+    // …or rotated by the web server package's OWN rotation, as that file says today (parse/logrotate.ts):
+    // a stock vhost logs `/var/log/apache2/<domain>_error.log`, which `/var/log/apache2/*.log` covers.
+    // Asking to move those was a question on a false premise, on every run (C6, every OS; C7 on
+    // Debian and Ubuntu, whose stock vhost spells it `${APACHE_LOG_DIR}/…`: observe resolves it now).
+    const distribution = facts.web.logRotation ?? null;
+    const { logOf, notFiles, logs, inSiteDir, byDistribution, unrotated, elsewhere } = judgeSiteLogs(logsDir, [vhost, ...env.vhostTwins], distribution);
+    const inHome = unrotated.filter(file => file === layout.site?.home || file.startsWith(`${layout.site?.home}/`));
     const sandboxed = facts.web.unitSandbox !== null && facts.web.unitSandbox.protectHome !== 'no' && facts.web.unitSandbox.protectHome !== '';
+    // Only a sandboxed unit with a log under the home cannot run: that alone is required (MANUAL
+    // only, blocking). Everything else is a recommendation the operator may skip — and a skippable
+    // item is OPTIONAL, or `skip` drops init.keep_ref and refuses the whole run (measured, a Debian
+    // site with its vhost logs under the home, 2026-11-28).
+    const required = inHome.length > 0 && sandboxed;
+    const targets = webLogTargets(logsDir, logs, unrotated);
     out.push(
-      outside.length === 0
+      unrotated.length === 0
         ? right('web.logs', 'web', 'the site logs', [
-            logs.length === 0 ? `the vhost names no log of its own; ${logsDir} is ready for it` : `the vhost logs into ${logsDir}`,
-            `${layout.logrotatePath} rotates ${logsDir}/*.log (the distribution's own rotation reads one level only)`,
+            ...(inSiteDir.length > 0 ? [`the vhost logs into ${logsDir}`] : []),
+            ...[...byDistribution].map(([file, pattern]) => `${file}: rotated by the distribution's own ${distribution?.file} (${pattern}); it stays where it is`),
+            ...notFiles.map(file => `${file}: not a file — the operator's own handling`),
+            ...(logs.length === 0 ? ['the vhost names no log file of its own: the site logs with the web server, where its own rotation applies'] : []),
+            elsewhere
+              ? `no log directory or rotation of this site's own is provisioned: nothing of the site would be written there (site.web_logs is 'elsewhere' in the declaration)`
+              : `${layout.logrotatePath} rotates ${logsDir}/*${WEB_LOG_SUFFIX} (the distribution's own rotation reads one level only)`,
           ])
         : item('web.logs', 'web', 'decision', `move the vhost logs to ${logsDir}`, {
             facts: [
-              `${logsDir}: root's, created by provision apply, rotated by ${layout.logrotatePath}; init never edits log destinations`,
-              ...outside.map(file => `${(logOf.get(file) ?? vhost).realpath}: ${file}`),
+              `${logsDir}: root's, created by provision apply; ${layout.logrotatePath} rotates ${logsDir}/*${WEB_LOG_SUFFIX} only; init never edits log destinations`,
+              ...unrotated.map(file => `${(logOf.get(file) ?? vhost).realpath}: ${file}${unrotatedReason(logsDir, file)}`),
+              ...notFiles.map(file => `${file}: not a file — the operator's own handling, left as it is`),
               ...(inHome.length > 0
                 ? [
                     sandboxed
                       ? `${facts.web.unit ?? 'the web server'} runs with ProtectHome=: a log under the home passes the configtest, then the unit cannot start`
-                      : 'a log under the home is a file root opens in a directory the home layout reserves for the site; logs stay outside it',
+                      : 'a log under the home is a file root opens in a directory the site account controls (it can replace it with a link); moving it is recommended, not required: left where it is, the web server still runs',
                   ]
                 : []),
             ],
-            commands: outside.map(file => `${file} → ${join(logsDir, basename(file))}`),
-            // A sandboxed unit cannot start with a log under the home: nothing to skip. Otherwise the
-            // home is no place for root-opened logs, but the server runs: a recommendation.
-            options: inHome.length > 0 && sandboxed ? [MANUAL] : [MANUAL, SKIP],
+            commands: unrotated.map(file => `${file} → ${targets.get(file)}`),
+            options: required
+              ? [BY_HAND_ONLY_STOP]
+              : [
+                  byHand(
+                    'you change the log paths in the vhost to the ones shown (init never edits them) and reload the web server. init goes on with the install meanwhile',
+                    "I'll move them",
+                  ),
+                  leaveIt(
+                    'nothing is changed: the site keeps logging where it does now, and those files are not covered by the rotation this install sets up',
+                    'Leave the logs where they are',
+                  ),
+                ],
             defaultOption: inHome.length > 0 ? 'manual' : 'skip',
-            optional: inHome.length === 0,
-            blocking: inHome.length > 0 && sandboxed,
+            optional: !required,
+            blocking: required,
             after: ['provision.apply'],
           }),
     );
+  }
+  return out;
+}
+
+/** Why a log inside the site directory is not rotated ('' for one outside it: the move says why). */
+function unrotatedReason(logsDir: string, file: string): string {
+  if (isUnresolvedLog(file)) return ' — where this leads is not known: it holds a variable init could not resolve (not in /etc/apache2/envvars, nor a Define), so init cannot tell whether it is rotated';
+  const path = posix.normalize(file);
+  if (!path.startsWith(`${posix.normalize(logsDir)}/`)) return '';
+  if (posix.dirname(path) !== posix.normalize(logsDir)) return ' — not rotated: the rotation reads the directory itself, not one below it';
+  return ` — not rotated: the rotation matches *${WEB_LOG_SUFFIX} names that do not start with a dot`;
+}
+
+/**
+ * Where each unrotated log goes: `<logsDir>/<name the stanza rotates>` (render/logrotate.ts
+ * rotatedWebLogName), never onto a log the site already writes there nor onto another moved log's
+ * target — two logs never merge into one file (`-2`, `-3`… before the suffix).
+ */
+function webLogTargets(logsDir: string, logs: readonly string[], unrotated: readonly string[]): Map<string, string> {
+  const taken = new Set(logs.filter(file => !unrotated.includes(file)));
+  const out = new Map<string, string>();
+  for (const file of unrotated) {
+    const name = rotatedWebLogName(basename(file));
+    const stem = name.slice(0, -WEB_LOG_SUFFIX.length);
+    let target = join(logsDir, name);
+    for (let n = 2; taken.has(target); n++) target = join(logsDir, `${stem}-${n}${WEB_LOG_SUFFIX}`);
+    taken.add(target);
+    out.set(file, target);
   }
   return out;
 }
@@ -1883,8 +3135,12 @@ function tailItems(env: Env, earlier: readonly ComparedItem[]): ComparedItem[] {
     }),
   );
   const chosen = env.completion.workUnit?.unit;
-  const plan = pairPlan(layout, facts, ctx.args, chosen === undefined ? {} : { chosenUnit: chosen });
-  out.push(Object.freeze({ ...pairItem(plan, layout) }) as ComparedItem);
+  // The socket group this run creates counts as held: the pairing runs after it, never before.
+  const planned = { work: facts.work, accounts: accountsAfterEngineGroup(facts.accounts, earlier) };
+  const publicUrl = siteOrigin(layout, env.completion.vhost);
+  const plan = pairPlan(layout, planned, ctx.args, { ...(chosen === undefined ? {} : { chosenUnit: chosen }), publicUrl });
+  const pairing = pairItem(plan, layout);
+  out.push(Object.freeze({ ...pairing, after: [...pairing.after, ...(planned.accounts === facts.accounts ? [] : ['account.engine_group'])] }) as ComparedItem);
   // keep_ref runs last, after every item a converged run needs — never after an OPTIONAL one: an
   // optional decision answered `skip` (web.logs's default, a stale pairing package kept) drops what
   // runs after it, and keep_ref is required, so the default answer refused the whole run (measured,

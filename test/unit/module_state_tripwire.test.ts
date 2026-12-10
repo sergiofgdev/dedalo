@@ -96,6 +96,10 @@ const SRC_DIR = join(import.meta.dir, '..', '..', 'src');
  * it here WITH justification that it carries no request identity.
  */
 const ALLOWLISTED_MODULE_LET = new Set<string>([
+	// The ONE write capability of matrix_pending_task (RCD-24 fourth review): a Symbol
+	// pending_task_store.ts registers once at module load; a second registration is
+	// refused. Process-lifetime, set once, never per request — no user, session or lang.
+	'core/db/matrix_write.ts:pendingTaskWriteCapability',
 	// The last "ts_state.json is unreadable — failing closed" line said (path + why),
 	// so a per-request read of a torn file logs once per damage, not once per call.
 	// A fact about one FILE on disk: no identity, no request state.
@@ -176,6 +180,7 @@ const ALLOWLISTED_MODULE_LET = new Set<string>([
 	// every user, session and language.
 	'core/ontology/model_section.ts:pairingEpoch',
 	'core/ontology/cache_invalidation.ts:ontologyGeneration', // invalidation counter, not request state: build-then-set caches skip a set that spans a clear
+	'core/section_record/save_event.ts:sectionDataGeneration', // invalidation counter (RCX-271), not request state: data-listener caches skip a set that spans a record-write clear
 	// Ontology-update single-flight latch (UPDATE_PROCESS Phase 2, WC-023):
 	// two concurrent ontology imports must never interleave DELETEs — ops
 	// state, never request identity; set/cleared around one admin operation.
@@ -223,15 +228,10 @@ const ALLOWLISTED_MODULE_LET = new Set<string>([
 	// rebuilt per scan, cleared by resetLoadedTools. No request identity.
 	'core/tools/loader.ts:failedLoads',
 	'core/tools/loader.ts:loadingPromise',
-	// Lang-INDEPENDENT registry row data only (S1-13): the per-request label is
-	// resolved per call in getElementTools, which also builds a fresh
-	// simpleContext per call — nothing cache-owned reaches a caller.
-	'core/tools/registry.ts:registeredToolsCache',
-	// The RAW rows the line above (and every other registry reader) is built
-	// from — same lifecycle, cleared by the same resetRegistryCache(). Raw rows
-	// only: the lang-dependent label is resolved per request by the callers, so
-	// nothing lang-bearing is cache-owned.
-	'core/tools/registry.ts:activeToolRowsCache',
+	// The SECURITY GENERATION (RCX-046/047/048): a counter every security-cache
+	// clear bumps, compared for equality by a read that captured it before its
+	// load. No request identity; never reset (monotonic within the process).
+	'core/security/security_cache.ts:securityGeneration',
 	'core/tools/paths.ts:rootsCache',
 	'core/tools/config.ts:defaultConfigCache',
 	'core/tools/config.ts:installConfigCache',
@@ -250,6 +250,11 @@ const ALLOWLISTED_MODULE_LET = new Set<string>([
 	// request path. Deliberately not the parsed bodies — a stale body could report
 	// a dead job as running.
 	'core/media/jobs.ts:mirrorScan',
+	// Single-flight TTL memo of `tesseract --list-langs` (RCD-39): ONE slot holding
+	// the binary path, a start time and the probe promise — a HOST fact (which
+	// models are installed), never a user, a session or a language. Replaced when
+	// the path changes or the TTL lapses; bounds get_system_info to one fork/minute.
+	'core/media/engine/ocr_langs.ts:lastListLangsProbe',
 	'core/section/locks.ts:tableReady',
 	// Bootstrap memo for the temporal scratch table (WC-079): a boolean, no
 	// request identity. Cleared only by a process restart, which is correct —
@@ -431,6 +436,17 @@ const ALLOWLISTED_MODULE_LET = new Set<string>([
  * list.
  */
 const ALLOWLISTED_MODULE_MAPSET = new Set<string>([
+	// Request-path export cursors held per owner user id (RCX-073, the per-user
+	// share of the selection slots): a keyed COUNTER — written by the open that
+	// took the slot, decremented by its close and DELETED at zero (so it holds at
+	// most one entry per live cursor) — never read as ambient identity.
+	'diffusion/export/selection_cursor.ts:requestSlotHolders',
+	// WHERE EVERY INVALIDATED CACHE WAS BUILT (W4 reviews 2 #4, 3 #7): keyed by
+	// the registered listener/clearer, one origin per LIVE invalidation-channel
+	// registration (unregister forgets it), BOUNDED by MAX_CACHE_ORIGINS — both
+	// measured in security_cache_generation_native. The census's runtime source.
+	// Holds repo paths + line numbers, no identity.
+	'core/ontology/cache_origins.ts:origins',
 	// The component-lock tokens held by ANY job manager in this process (A1-01
 	// review L3): process state, never request identity — added when a manager
 	// acquires a lock, deleted in the finally of its release / abandon. It answers
@@ -447,6 +463,10 @@ const ALLOWLISTED_MODULE_MAPSET = new Set<string>([
 	// verify options), deleted when the walk settles — the panel's bounded wait
 	// and the pipeline's settled ask share one walk. No request identity.
 	'core/area_maintenance/backup.ts:scanInFlight',
+	// Number-typed config keys already reported as non-numeric (RCX-053): one
+	// loud line per key per process, never the value. Process config, not
+	// request identity; bounded by the catalog's key count, never cleared.
+	'config/readers.ts:reportedNonNumeric',
 	// The update PANEL's code-tree size measurements (`du`): in flight or settled
 	// for 10 min, keyed on the tree path + preserved set — one walk shared by every
 	// asker, the pipeline never reads it. No request identity.
@@ -495,6 +515,10 @@ const ALLOWLISTED_MODULE_MAPSET = new Set<string>([
 	// download/repair claim currently running, so a second request refuses instead
 	// of racing. Cleared in the `finally` of the job it guards.
 	'tools/tool_transcription/server/index.ts:modelJobsInFlight',
+	// PROCESS-level drain liveness (RCD-24), not request state: the durable
+	// observer-obligation drains running now, so a graceful shutdown waits for
+	// them before closing the pool. Each promise removes itself in its `finally`.
+	'core/section_record/obligation_ledger.ts:inFlightDrains',
 	// --- invalidation/registration infrastructure (the channels the factory
 	// registers into; registration-only, grow with module loads, never cleared
 	// by design) --------------------------------------------------------------
@@ -1010,6 +1034,15 @@ function limiterSites(file: string, source: string): string[] {
  * may ever land in it.
  */
 const ALLOWLISTED_MODULE_CONST = new Set<string>([
+	// The page CSP's configured direct tile hosts (WC-2026-12-07-map-sources-delivery): the exact
+	// hosts of the ontology's map-source defaults declared `delivery: "direct"` and the generation
+	// of the load that produced them — a fact of the INSTALLED ONTOLOGY, the same for every request
+	// and user, replaced (never cleared) by the loader at boot and after every ontology write.
+	// It also hands out the load tickets that order two concurrent loads (the later wins).
+	'core/geo/direct_tile_hosts.ts:directHosts',
+	// …and its loader's coalescing state: the read in flight, whether another ontology write asked
+	// for one more, and a read counter (the coalescing gate) — process lifecycle, no request identity.
+	'core/geo/direct_tile_hosts_loader.ts:loader',
 	// Process-poison latch (first-load TDZ race detector): process-lifecycle
 	// health state flipped once on a fatal init race — never request identity.
 	'core/api/process_health.ts:poisonState',
@@ -1038,6 +1071,10 @@ const ALLOWLISTED_MODULE_CONST = new Set<string>([
 	// alone, with exactly its lifecycle (public provider data, no request identity);
 	// `clearAnswerMemoryForTests` zeroes it with the map.
 	'core/geo_services/answer_memory.ts:RUNNING',
+	// The SECURITY CACHE registry (RCX-046/047/048): every cache built through
+	// createSecurityCache, pushed once at module load, never per request — the
+	// interleave gate's derived list. Holds cache handles, no identity.
+	'core/security/security_cache.ts:registry',
 ]);
 
 /** Mutation shapes for a named binding: assignment, ++/--, mutating methods. */

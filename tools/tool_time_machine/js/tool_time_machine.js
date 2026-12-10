@@ -77,6 +77,11 @@
 // media query.
 const STACKED_LAYOUT_MAX_VIEWPORT = 1024
 
+// The bulk-process section (DEDALO_BULK_PROCESS_SECTION_TIPO) and its label
+// component (DEDALO_BULK_PROCESS_LABEL_TIPO, a component_input_text).
+const BULK_PROCESS_SECTION_TIPO	= 'dd800'
+const BULK_PROCESS_LABEL_TIPO		= 'dd796'
+
 
 
 /**
@@ -123,6 +128,9 @@ export const tool_time_machine = function () {
 	this.button_apply			= null
 	this.selected_matrix_id		= null
 	this.modal_container		= null
+	// bulk revert (select_bulk_row): the picked row's run id and its label TEXT
+	this.selected_bulk_process_id		= null
+	this.selected_bulk_process_label	= null
 }//end tool_time_machine
 
 
@@ -223,33 +231,9 @@ tool_time_machine.prototype.init = async function(options) {
 			// show Apply button
 			self.button_apply.classList.remove('hide','lock')
 
-			// bulk process remove the hide when the selected row has a bulk_process_id
-			// only global_admin can use it.
-			// if user pick a row with bulk_process_id it will show a message.
-			if( data.bulk_process_id ){
-				self.selected_bulk_process_id = data.bulk_process_id
-				if( self.button_bulk_revert_process ){
-					self.button_bulk_revert_process.classList.remove('hide','lock')
-				}
-
-				// Global admins see the actual process label; everyone else gets an advisory.
-				const label_bulk_revert_text = ( page_globals.is_global_admin === true )
-					? await self.get_bulk_process_label({
-						bulk_process_id : data.bulk_process_id
-					})
-					: self.get_tool_label('info_revert_bulk_process') || 'To revert this bulk process contact an administrator.'
-
-
-				self.label_bulk_revert_process.innerHTML = label_bulk_revert_text
-
-
-				self.label_bulk_revert_process.classList.remove('hide','lock')
-			}else{
-				// Row has no bulk_process_id — clear bulk controls
-				self.selected_bulk_process_id = null
-				self.button_bulk_revert_process.classList.add('hide','lock')
-				self.label_bulk_revert_process.classList.add('hide','lock')
-			}
+			// bulk-process controls for the picked row (select_bulk_row: guarded
+			// for the non-admin, who has no revert button — RCX-173)
+			await self.select_bulk_row(data.bulk_process_id || null)
 
 			// PHONE WIDTH. Long history: the row the user tapped is below the
 			// fold, so the version just picked — and the Apply button under it —
@@ -276,6 +260,77 @@ tool_time_machine.prototype.init = async function(options) {
 
 	return common_init
 }//end init
+
+
+
+/**
+* SELECT_BULK_ROW
+* Shows or hides the bulk-revert controls for the history row just picked in
+* the preview (tm_edit_record).
+*
+* - A row WITH a bulk_process_id: global admins see the run's label (fetched)
+*   and the revert button; everyone else sees a static advisory.
+* - A row WITHOUT one: the controls are hidden and the selection cleared.
+*
+* Two RC deep-audit defects live here (RCX-173, RCX-174):
+*   - the revert button exists ONLY for a global admin (render_tool_time_machine),
+*     so every access to it is guarded — an unguarded `.classList` threw for
+*     every non-admin on every non-bulk row, leaving a stale advisory on screen
+*     and skipping the phone-width reveal that follows in the caller;
+*   - the label fetch is async: a slower answer for an EARLIER row must never
+*     land on a LATER selection, or the revert of run 15 is recorded under run
+*     12's name. The fetched label is kept as TEXT in
+*     `self.selected_bulk_process_label` (never read back from the node's
+*     markup), and dropped when the selection moved during the await.
+*
+* @param {number|string|null} bulk_process_id - the row's bulk process id, or null
+* @returns {Promise<void>}
+*/
+tool_time_machine.prototype.select_bulk_row = async function(bulk_process_id) {
+
+	const self = this
+
+	if (!bulk_process_id) {
+		// Row has no bulk_process_id — clear bulk controls
+		self.selected_bulk_process_id		= null
+		self.selected_bulk_process_label	= null
+		self.button_bulk_revert_process?.classList.add('hide','lock')
+		self.label_bulk_revert_process?.classList.add('hide','lock')
+		return
+	}
+
+	self.selected_bulk_process_id		= bulk_process_id
+	self.selected_bulk_process_label	= null
+	// the button stays LOCKED until this row's own label has arrived: a click
+	// in between would name no run (or a previous one)
+	self.button_bulk_revert_process?.classList.add('lock')
+	self.button_bulk_revert_process?.classList.remove('hide')
+
+	// Global admins see the actual process label; everyone else gets an advisory.
+	const is_admin = page_globals.is_global_admin === true
+	const label_text = is_admin
+		? await self.get_bulk_process_label({
+			bulk_process_id : bulk_process_id
+		})
+		: (self.get_tool_label('info_revert_bulk_process') || 'To revert this bulk process contact an administrator.')
+
+	// the selection moved while the label was fetched: this answer is stale
+	if (self.selected_bulk_process_id !== bulk_process_id) {
+		return
+	}
+
+	if (is_admin) {
+		self.selected_bulk_process_label = label_text || ''
+	}
+
+	// textContent, never innerHTML: the label is record DATA (any
+	// user-entered process name), not markup.
+	if (self.label_bulk_revert_process) {
+		self.label_bulk_revert_process.textContent = label_text || ''
+		self.label_bulk_revert_process.classList.remove('hide','lock')
+	}
+	self.button_bulk_revert_process?.classList.remove('lock')
+}//end select_bulk_row
 
 
 
@@ -791,65 +846,75 @@ tool_time_machine.prototype.bulk_revert_process = function(options) {
 *   - dd796       = DEDALO_BULK_PROCESS_LABEL_TIPO, a component_input_text that
 *                   holds the operation's human-readable name
 *
-* The method bypasses tool_request and calls `dd_core_api` directly with
-* action='read' and a manually constructed source object, because the label
-* lives in a standard core component — no tool-specific dispatch is needed.
+* The label lives in a standard core component, so this is the ordinary
+* COMPONENT get_data read (dd_core_api read, source action 'get_data' + the
+* component model) — the server's component door, gated per record and per
+* component. Never an unrouted action: that fell through to the generic
+* section read, answered a whole read envelope (rendered "[object Object]")
+* and released every edit lock the admin held (RCD-42).
 *
 * The source object here is built inline rather than through `create_source()`
 * because this reads a different section/component than the one the tool is
 * managing; `create_source()` would populate the wrong tipo/section_tipo.
 *
-* (!) SHOW_DEVELOPER is a page-global not listed in the file /*global*\/ annotation;
-* the reference on line 710 will produce an eslint no-undef warning at lint time.
-*
 * @param {Object} options                    - Options
 * @param {number} options.bulk_process_id    - The bulk-process id (dd1371 value); used
-*                                             as both the filter value and as section_id
-*                                             when reading the dd800 record
-* @returns {Promise<string|null>} Resolves with the label text, or null/false when
-*                                 the record is not found or the API call fails
+*                                             as the dd800 record section_id
+* @returns {Promise<string|null>} Resolves with the label text, or null when
+*                                 the record has no label or the call fails
 */
 tool_time_machine.prototype.get_bulk_process_label = async function(options){
 
-	const self = this
+	const bulk_process_id = options.bulk_process_id
 
-	const bulk_process_id	= options.bulk_process_id
-	// dd800 = DEDALO_BULK_PROCESS_SECTION_TIPO; dd796 = DEDALO_BULK_PROCESS_LABEL_TIPO
-	const section_tipo		= 'dd800'
-	const component_tipo	= 'dd796'
+	const source = {
+		typo			: 'source',
+		type			: 'component',
+		action			: 'get_data',
+		model			: 'component_input_text',
+		tipo			: BULK_PROCESS_LABEL_TIPO,
+		section_tipo	: BULK_PROCESS_SECTION_TIPO,
+		section_id		: bulk_process_id,
+		mode			: 'list',
+		lang			: 'lg-nolan'
+	}
 
-	// source. Note that second argument is the name of the function to manage the tool request like 'apply_value'
-	// this generates a call as my_tool_name::my_function_name(options)
-		// (!) source is built inline — not via create_source() — because we are
-		// reading from a different section (dd800) than the tool's own target.
-		const source = {
-			typo			: 'source',
-			type			: 'component',
-			action			: 'get_value',
-			tipo			: component_tipo,
-			section_tipo	: section_tipo,
-			section_id		: bulk_process_id,
-		}
-
-	// rqo
-		const rqo = {
+	const api_response = await data_manager.request({
+		body : {
 			dd_api	: 'dd_core_api',
 			action	: 'read',
 			source	: source
 		}
+	})
+	if(SHOW_DEVELOPER===true) {
+		dd_console('-> get_bulk_process_label API response:', 'DEBUG', api_response);
+	}
 
-	// call to the API, fetch data and get response
-		const api_response = await data_manager.request({
-			body : rqo
-		})
-		if(SHOW_DEVELOPER===true) {
-			console.log("-------------> get_value:",'DEBUG', response_data(api_response));
-		}
-
-
-	// Returns the raw result value: a string label, or null/false on failure
-	return response_data(api_response)
+	return bulk_process_label_from_response(api_response)
 }//end get_bulk_process_label
+
+
+
+/**
+* BULK_PROCESS_LABEL_FROM_RESPONSE
+* Extracts the dd796 label text from a component get_data read response
+* ({ok, data:{context, data:[item]}}). The dd796 item carries `entries`
+* ([{id, lang, value}]); the first non-empty text value wins.
+* @param {Object|null} api_response
+* @returns {string|null} label text, or null when there is none
+*/
+export const bulk_process_label_from_response = function(api_response) {
+
+	const items = response_data(api_response)?.data
+	if (!Array.isArray(items)) {
+		return null
+	}
+	const item		= items.find(el => el && el.tipo===BULK_PROCESS_LABEL_TIPO)
+	const entries	= Array.isArray(item?.entries) ? item.entries : []
+	const found		= entries.find(entry => typeof entry?.value==='string' && entry.value.trim()!=='')
+
+	return found ? found.value : null
+}//end bulk_process_label_from_response
 
 
 

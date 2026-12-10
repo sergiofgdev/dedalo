@@ -1,5 +1,5 @@
 /**
- * initExec() — `provision init`'s closed set (spec §2.4): exactly 22 commands, disjoint from
+ * initExec() — `provision init`'s closed set (spec §2.4): exactly 31 commands, disjoint from
  * provisionExec()'s 24, every argument validated before anything spawns, exact argv through
  * the injected spawner (seam: SyncSpawner + ExecProbe, no real fs, no root). The pairing child
  * gets the token on stdin only, starts with `setsid --wait`, and sees an allowlisted env.
@@ -8,9 +8,10 @@
 import { describe, expect, test } from 'bun:test';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { ExecProbe, ExecResult, SyncSpawnOptions, SyncSpawner } from '../src/exec';
-import { COMMAND_TIMEOUT_MS, PAIR_SCRIPT, PROVISION_PATH, initExec, provisionExec, provisionSpawner } from '../src/exec';
+import { COMMAND_TIMEOUT_MS, PAIR_SCRIPT, PROVISION_PATH, UNIT_JOB_TIMEOUT_MS, initExec, provisionExec, provisionSpawner } from '../src/exec';
 import type { PairInvocation } from '../src/provision/exec_contract';
-import { CANDIDATE_UNIT_PATTERNS, PAIR_TIMEOUT_MS, UNIT_SHOW_PROPERTIES } from '../src/provision/exec_contract';
+import { CANDIDATE_UNIT_PATTERNS, FAPOLICYD_PROBE_TIMEOUT_MS, PAIR_TIMEOUT_MS, UNIT_SHOW_PROPERTIES } from '../src/provision/exec_contract';
+import { PAIR_CHILD_PATH } from '../src/provision/init/pair';
 
 function recording(answer: (argv: readonly string[]) => ExecResult = () => ({ code: 0, stdout: '', stderr: '' })) {
   const calls: { argv: readonly string[]; options: SyncSpawnOptions }[] = [];
@@ -29,8 +30,11 @@ function probeOf(table: Record<string, Facts>, real: Record<string, string> = {}
   return { lstat: path => table[path] ?? null, realpath: path => real[path] ?? null };
 }
 
+const DIR: Facts = { type: 'dir', uid: 0, mode: 0o755 };
+/** A Bun that is root's alone: the file and every directory above it (the door runs nothing else, RCX-112). */
+const ROOT_BUN = { '/': DIR, '/home': DIR, '/home/example.org': DIR, '/home/example.org/.bun': DIR, '/home/example.org/.bun/bin': DIR, '/home/example.org/.bun/bin/bun': FILE };
 const DEBIAN = probeOf(
-  { '/etc/debian_version': FILE, '/usr/sbin/php-fpm8.4': FILE, '/opt/remi/php82/root/usr/sbin/php-fpm': FILE },
+  { ...ROOT_BUN, '/etc/debian_version': FILE, '/usr/sbin/php-fpm8.4': FILE, '/opt/remi/php82/root/usr/sbin/php-fpm': FILE },
   { '/usr/bin/php': '/usr/bin/php8.4', '/opt/remi/php82/root/usr/bin/php': '/opt/remi/php82/root/usr/bin/php' },
 );
 const EL = probeOf({ '/usr/sbin/php-fpm': FILE });
@@ -47,28 +51,142 @@ function invocation(overrides: Partial<PairInvocation> = {}): PairInvocation {
     dryRun: false,
     env: { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: '/home/dedalo', LC_ALL: 'C', DEDALO_PRIVATE_DIR: '/home/dedalo/private' },
     token: TOKEN,
+    publicUrl: null,
     ...overrides,
   };
 }
 
-test('the closed set: exactly these 22 named commands (spec §2.4)', () => {
+/**
+ * RCX-112: THE DOOR RUNS A DECLARED PROGRAM ONLY WHEN IT IS ROOT'S ALONE. `bunVersion` is the one
+ * command of the provisioner's sets whose argv[0] is a declared path; whatever the caller checked,
+ * the door spawns it only as a regular root-owned file, closed to group/other writes, under
+ * directories that are the same up to `/` — an account's `<home>/.dedalo_bun/bin/bun` was run by
+ * root to ask its version.
+ */
+describe('bunVersion spawns only a program that is root\'s alone (RCX-112)', () => {
+  const BUN = '/home/example.org/.dedalo_bun/bin/bun';
+  const chain = (over: Record<string, Facts | null>): ExecProbe => {
+    const table: Record<string, Facts> = { '/': DIR, '/home': DIR, '/home/example.org': DIR, '/home/example.org/.dedalo_bun': DIR, '/home/example.org/.dedalo_bun/bin': DIR, [BUN]: FILE };
+    for (const [path, facts] of Object.entries(over)) {
+      if (facts === null) delete table[path];
+      else table[path] = facts;
+    }
+    return probeOf(table);
+  };
+  const REFUSED: readonly (readonly [string, Record<string, Facts | null>, RegExp])[] = [
+    ['the file is an account\'s', { [BUN]: { type: 'file', uid: 1001, mode: 0o755 } }, /bun is not root's \(uid 1001\)/],
+    ['the file is group-writable', { [BUN]: { type: 'file', uid: 0, mode: 0o775 } }, /writable by group or others \(0775\)/],
+    ['the file is a symbolic link', { [BUN]: { type: 'symlink', uid: 0, mode: 0o777 } }, /is a symlink, not a regular file/],
+    ['the file is missing', { [BUN]: null }, /does not exist/],
+    ['its directory is an account\'s', { '/home/example.org/.dedalo_bun/bin': { type: 'dir', uid: 1001, mode: 0o755 } }, /\.dedalo_bun\/bin is not root's \(uid 1001\)/],
+    ['the relocated directory is an account\'s', { '/home/example.org/.dedalo_bun': { type: 'dir', uid: 1001, mode: 0o755 } }, /\.dedalo_bun is not root's/],
+    ['the home is an account\'s', { '/home/example.org': { type: 'dir', uid: 1001, mode: 0o755 } }, /\/home\/example\.org is not root's/],
+    ['a directory above is world-writable', { '/home': { type: 'dir', uid: 0, mode: 0o1777 } }, /\/home is writable by group or others/],
+    ['a directory above is a symbolic link', { '/home': { type: 'symlink', uid: 0, mode: 0o777 } }, /\/home is a symbolic link/],
+    ['a directory above cannot be read', { '/home/example.org/.dedalo_bun': null }, /could not be read/],
+  ];
+  for (const [name, over, why] of REFUSED) {
+    test(name, () => {
+      const { spawner, calls } = recording();
+      expect(() => initExec(spawner, chain(over)).bunVersion(BUN)).toThrow(why);
+      expect(() => initExec(spawner, chain(over)).bunVersion(BUN)).toThrow(/is not run as root/);
+      expect(() => initExec(spawner, chain(over)).bunVersionProbe(BUN)).toThrow(why);
+      expect(calls).toEqual([]);
+    });
+  }
+
+  test('root\'s own chain is spawned, exactly', () => {
+    const { spawner, calls } = recording();
+    initExec(spawner, chain({})).bunVersion(BUN);
+    expect(calls.map(c => c.argv)).toEqual([[BUN, '--version']]);
+  });
+
+  // beta9 review of 8baab869cf #1: the reload's outcome probe is the same argv, bounded by
+  // FAPOLICYD_PROBE_TIMEOUT_MS (install.sh's PROBE_S) — never the generic 60 s.
+  test('bunVersionProbe: the same argv, bounded like a fapolicyd probe', () => {
+    const { spawner, calls } = recording();
+    initExec(spawner, chain({})).bunVersionProbe(BUN);
+    expect(calls.map(c => c.argv)).toEqual([[BUN, '--version']]);
+    expect(calls[0]?.options).toEqual({ env: { PATH: PROVISION_PATH, LC_ALL: 'C' }, timeoutMs: FAPOLICYD_PROBE_TIMEOUT_MS });
+    expect(FAPOLICYD_PROBE_TIMEOUT_MS).toBe(5_000);
+  });
+
+  /**
+   * THE CLASS, MEASURED: every command of both sets is driven with a caller-chosen path in every
+   * string argument position while the probe knows NO path (nothing is root's alone, nothing
+   * exists). Whatever then reaches the spawner must start with a bare name resolved on
+   * PROVISION_PATH or a path under the distribution's own directories — never the caller's path.
+   */
+  test('no command of either set spawns a caller-named program the probe has not proved', () => {
+    const PLANT = '/home/example.org/.dedalo_bun/bin/bun';
+    const { spawner, calls } = recording();
+    const empty = probeOf({});
+    // Their scratch bases name nothing that exists: no command here touches the test host's files.
+    const sets: Record<string, unknown>[] = [
+      initExec(spawner, empty, '/nonexistent/dd_option_base') as never,
+      provisionExec(spawner, empty, '/nonexistent/dd_extract_base') as never,
+    ];
+    let driven = 0;
+    for (const set of sets) {
+      for (const command of Object.values(set)) {
+        if (typeof command !== 'function') continue;
+        for (let arity = 1; arity <= 3; arity++) {
+          try {
+            (command as (...args: unknown[]) => unknown)(...Array.from({ length: arity }, () => PLANT));
+          } catch {
+            // refused before any spawn: what the door is for
+          }
+          driven++;
+        }
+      }
+    }
+    expect(driven).toBeGreaterThan(150);
+    const first = calls.map(c => c.argv[0] as string);
+    expect(first.filter(program => program === PLANT || program.startsWith('/home/'))).toEqual([]);
+    expect(first.filter(program => program.includes('/') && !/^\/(usr|opt\/remi)\//.test(program))).toEqual([]);
+  });
+});
+
+test('a stated command count is the set\'s own: exec_contract.ts says each, exec.ts restates none (review 2c8d3d9bb9 F10)', () => {
+  const contract = readFileSync(new URL('../src/provision/exec_contract.ts', import.meta.url), 'utf8');
+  const said = (pattern: RegExp): number => Number(pattern.exec(contract)?.[1] ?? Number.NaN);
+  expect(said(/`provision init`'s closed set \((\d+) commands/)).toBe(Object.keys(initExec()).length);
+  expect(said(/The provisioner's closed set \((\d+) commands/)).toBe(Object.keys(provisionExec()).length);
+  // exec.ts's header said 30 beside a set of 31: a number written twice is a number that drifts.
+  expect(readFileSync(new URL('../src/exec.ts', import.meta.url), 'utf8')).not.toMatch(/\(\d+ commands\)/);
+});
+
+test('the closed set: exactly these named commands (spec §2.4)', () => {
   expect(Object.keys(initExec()).sort()).toEqual([
+    'accessAs',
     'apacheModules',
     'apacheVhosts',
     'bunVersion',
+    'bunVersionProbe',
     'disableApacheModules',
     'enableApacheModules',
+    'engineGroupCreate',
+    'engineGroupJoin',
     'fpmDump',
     'groupAdd',
     'groupDb',
     'groupLookup',
     'listCandidateUnits',
+    'mariadbAdminAccounts',
+    'mariadbAdminDatabases',
+    'mariadbAdminGrants',
+    'mariadbAdminProvision',
+    'mariadbShowDatabases',
+    'mariadbShowGrants',
     'pairAsEngine',
     'passwdDb',
     'passwdLookup',
     'phpVersion',
     'polkitVersion',
+    'publicProbe',
+    'restartWorkUnit',
     'setsebool',
+    'sweepMariadbOptionDirs',
     'unameMachine',
     'unitShow',
     'unzipBun',
@@ -87,7 +205,7 @@ test('a command lives in exactly one set: initExec and provisionExec are disjoin
     expect(Object.keys(initExec())).not.toContain(moved);
   }
   // The account creators and setsebool never in the apply/check set.
-  for (const creator of ['groupAdd', 'userAddOwnGroup', 'userAddInGroup', 'setsebool', 'pairAsEngine']) {
+  for (const creator of ['groupAdd', 'userAddOwnGroup', 'userAddInGroup', 'setsebool', 'pairAsEngine', 'engineGroupCreate', 'engineGroupJoin', 'restartWorkUnit']) {
     expect(provision.has(creator)).toBe(false);
   }
 });
@@ -166,6 +284,27 @@ describe('exact argv through the injected spawner', () => {
     }
   });
 
+  // EL drill 2026-12-07: the audit rotation's timer (becc9cc4c6) was suffixed `.service` too, and
+  // systemd refused `enable <…>.timer.service` on every real host — the plan/apply gates fake this door.
+  test('a planned unit: a bare name is its .service, a .timer name is that timer (never .timer.service)', () => {
+    const { spawner, calls } = recording();
+    const x = provisionExec(spawner, probeOf({}), '/nonexistent/dd_extract_base');
+    const TIMER = 'dedalo-publication-host-drill-audit-rotate.timer';
+    x.enableUnit(TIMER);
+    x.startUnit(TIMER);
+    x.unitState(TIMER);
+    x.enableUnit('dedalo-publication-host-drill');
+    expect(calls.map(c => c.argv)).toEqual([
+      ['systemctl', 'enable', TIMER],
+      ['systemctl', 'reset-failed', TIMER],
+      ['systemctl', 'start', TIMER],
+      ['systemctl', 'is-enabled', '--quiet', TIMER],
+      ['systemctl', 'is-active', '--quiet', TIMER],
+      ['systemctl', 'enable', 'dedalo-publication-host-drill.service'],
+    ]);
+    expect(() => x.enableUnit('dedalo-publication-host-drill.service')).toThrow(/not a bare unit name/);
+  });
+
   test('an EL FPM install is a real file too; EL has no a2enmod', () => {
     const { spawner, calls } = recording();
     const x = initExec(spawner, EL);
@@ -177,15 +316,95 @@ describe('exact argv through the injected spawner', () => {
   });
 });
 
+describe("the agent's socket group on one machine (owner decision 2026-11-29)", () => {
+  /** This install's own accounts: never added to a socket group (review 2026-11-29). */
+  const OURS = ['test_agent', 'test_v1', 'test_v2'];
+  test('groupadd and usermod by absolute path; the unit restart resets a failed unit first, on the job timeout', () => {
+    const { spawner, calls } = recording();
+    const x = initExec(spawner, DEBIAN);
+    x.engineGroupCreate('ded_museo_pubagent');
+    x.engineGroupJoin('ded_museo_pubagent', 'ded_museo', ['test_agent', 'test_v2']);
+    x.restartWorkUnit('dedalo-ts');
+    x.restartWorkUnit('dedalo-ts@museo');
+    expect(calls.map(c => c.argv)).toEqual([
+      ['/usr/sbin/groupadd', '--system', 'ded_museo_pubagent'],
+      ['/usr/sbin/usermod', '-aG', 'ded_museo_pubagent', 'ded_museo'],
+      ['systemctl', 'reset-failed', 'dedalo-ts.service'],
+      ['systemctl', 'restart', 'dedalo-ts.service'],
+      ['systemctl', 'reset-failed', 'dedalo-ts@museo.service'],
+      ['systemctl', 'restart', 'dedalo-ts@museo.service'],
+    ]);
+    expect(calls.map(c => c.options.timeoutMs)).toEqual([COMMAND_TIMEOUT_MS, COMMAND_TIMEOUT_MS, COMMAND_TIMEOUT_MS, UNIT_JOB_TIMEOUT_MS, COMMAND_TIMEOUT_MS, UNIT_JOB_TIMEOUT_MS]);
+    for (const c of calls) expect(c.options.env).toEqual({ PATH: PROVISION_PATH, LC_ALL: 'C' });
+  });
+
+  test('only a dedicated group is created; only an account into ITS OWN dedicated group; never root, never another group', () => {
+    const { spawner, calls } = recording();
+    const x = initExec(spawner, DEBIAN);
+    for (const group of ['ded_museo', 'www-data', 'sudo', '_pubagent', 'Bad_pubagent', 'a b_pubagent', '-x_pubagent']) {
+      expect(() => x.engineGroupCreate(group), group).toThrow(/exec:/);
+    }
+    // The measured host: www-data must never be touched, and the account's own group never grown.
+    expect(() => x.engineGroupJoin('ded_museo_pubagent', 'www-data', OURS)).toThrow(/joins only its own dedicated group/);
+    expect(() => x.engineGroupJoin('ded_museo', 'ded_museo', OURS)).toThrow(/not a dedicated socket group/);
+    expect(() => x.engineGroupJoin('sudo', 'ded_museo', OURS)).toThrow(/not a dedicated socket group/);
+    expect(() => x.engineGroupJoin('other_pubagent', 'ded_museo', OURS)).toThrow(/joins only its own dedicated group/);
+    expect(() => x.engineGroupJoin('root_pubagent', 'root', OURS)).toThrow(/root is never added/);
+    expect(() => x.engineGroupJoin('ded_museo_pubagent', 'ded_museo -G sudo', OURS)).toThrow(/not a unix account name/);
+    expect(calls).toEqual([]);
+  });
+
+  test("never one of this install's own accounts (agent, v1, v2), even into its own dedicated group; the list must be given (review 2026-11-29)", () => {
+    const { spawner, calls } = recording();
+    const x = initExec(spawner, DEBIAN);
+    for (const account of OURS) {
+      expect(() => x.engineGroupJoin(`${account}_pubagent`, account, OURS), account).toThrow(/one of this install's own accounts/);
+    }
+    expect(() => x.engineGroupJoin('ded_museo_pubagent', 'ded_museo', [])).toThrow(/install's own accounts are not named/);
+    expect(() => x.engineGroupJoin('ded_museo_pubagent', 'ded_museo', ['bad name'])).toThrow(/exec:/);
+    expect(calls).toEqual([]);
+  });
+
+  test('a long account name: the group is the shortened one (its start + a hash of the whole name), and only that one is admitted', () => {
+    const { spawner, calls } = recording();
+    const x = initExec(spawner, DEBIAN);
+    const user = 'a_very_long_dedalo_account_name'; // 31 characters
+    x.engineGroupJoin('a_very_long_deda_812d0f_pubagent', user, OURS);
+    expect(() => x.engineGroupJoin(`${user}_pubagent`, user, OURS)).toThrow(/exec:/);
+    // the plain cut, and the group of ANOTHER account with the same start: never this account's
+    expect(() => x.engineGroupJoin('a_very_long_dedalo_acco_pubagent', user, OURS)).toThrow(/joins only its own dedicated group/);
+    expect(() => x.engineGroupJoin('a_very_long_deda_dbb96b_pubagent', user, OURS)).toThrow(/joins only its own dedicated group/);
+    expect(calls.map(c => c.argv)).toEqual([['/usr/sbin/usermod', '-aG', 'a_very_long_deda_812d0f_pubagent', user]]);
+  });
+
+  test('only a Dédalo work-system unit is restarted', () => {
+    const { spawner, calls } = recording();
+    const x = initExec(spawner, DEBIAN);
+    for (const unit of ['apache2', 'nginx', 'ssh', 'dedalo-ts.service', 'dedalo-ts@', 'dedalo-ts@a b', 'dedalo-tsx', 'dedalo-publication-host-test', '../dedalo-ts']) {
+      expect(() => x.restartWorkUnit(unit), unit).toThrow(/exec:/);
+    }
+    expect(calls).toEqual([]);
+  });
+});
+
 describe('pairAsEngine (spec §6 B5)', () => {
+  test("setsid and runuser are absolute: the child's PATH has no sbin, so runuser by name is exit 127", () => {
+    const { spawner, calls } = recording();
+    initExec(spawner, DEBIAN).pairAsEngine(invocation({ dryRun: true }));
+    const [setsid, , runuser] = calls[0]?.argv ?? [];
+    for (const program of [setsid, runuser]) expect(program).toMatch(/^\//);
+    // The outcome the absolute path guards: by name, runuser is not on the child's PATH.
+    expect(PAIR_CHILD_PATH.split(':').some(dir => dir.endsWith('sbin'))).toBe(false);
+    expect(runuser).toBe('/usr/sbin/runuser');
+  });
   test('setsid first, the token on stdin and never in argv or env, the allowlisted env, cwd = checkout, 120 s', () => {
     const { spawner, calls } = recording();
     initExec(spawner, DEBIAN).pairAsEngine(invocation({ dryRun: true }));
     const call = calls[0];
     expect(call?.argv).toEqual([
-      'setsid',
+      '/usr/bin/setsid',
       '--wait',
-      'runuser',
+      '/usr/sbin/runuser',
       '-u',
       'dedalo',
       '--',

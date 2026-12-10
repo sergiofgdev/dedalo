@@ -38,7 +38,7 @@ The comparison is by **meaning, not bytes**: jsonb key order is normalized, `{}`
 | --- | --- | --- |
 | `get_ontologies` | read (census) | every ontology's UI metadata (tld, name, typology) — feeds the checkbox tree |
 | `inspect_ontologies` | **read (drift)** | `inspectOntology` per selected TLD — the status panel |
-| `repair_tlds` | **write, SOURCE** | `normalizeOntologyTld` — rewrites a misfiled `ontology7` back to its section's tld |
+| `repair_tlds` | **write, SOURCE** | `repairOntologyTldRecords` (`src/core/ontology/tld_repair.ts`) — rewrites a misfiled `ontology7` back to its section's tld, one record at a time through the save door |
 | `regenerate_ontologies` | **write, the one projection write** | `rebuildOntology` — **transactional** wipe-and-rebuild |
 | `export_ontologies` | write (files) | the ordered export pipeline (info → `ontology.json` → per-TLD COPY dumps → private lists → LLM map); the per-TLD dumps run **bounded-parallel** (≤ `EXPORT_CONCURRENCY`), the surrounding steps stay sequential |
 
@@ -69,11 +69,11 @@ Filtering **hides** rows, it never re-renders them: every checkbox keeps its sta
 
 | Action | Permission | Reads from `options` | Returns |
 | --- | --- | --- | --- |
-| `get_ontologies` | `developer` | — | `{ result: ontologies[], errors }` |
-| `inspect_ontologies` | `developer` | `selected_ontologies` | `{ result, states: [{tld, drift, inSync, mainNodeOk, matrixNodes, storedNodes, foreignNodes, tldlessNodes, tldlessRecords, modelRuleViolationNodes, modelRuleViolations, …}] }` |
-| `repair_tlds` | `developer` | `selected_ontologies` | `{ result, msg, errors, ar_msg }` |
-| `regenerate_ontologies` | `developer` | `selected_ontologies` | `{ result, msg, errors, ar_msg }` |
-| `export_ontologies` | `developer` | `selected_ontologies` | `{ result, msg, errors, ar_msg }` |
+| `get_ontologies` | `developer` | — | `data`: `ontologies[]`; extension key `errors` (census notes) |
+| `inspect_ontologies` | `developer` | `selected_ontologies` | `data`: `{ states: [{tld, drift, inSync, mainNodeOk, matrixNodes, storedNodes, foreignNodes, tldlessNodes, tldlessRecords, modelRuleViolationNodes, modelRuleViolations, …}] }` |
+| `repair_tlds` | `developer` | `selected_ontologies` | `data`: `{ summary, ar_msg }`; with errors: `tool.action_failed` carrying `errors` + `ar_msg` extension keys |
+| `regenerate_ontologies` | `developer` | `selected_ontologies` | `data`: `{ summary, ar_msg }`; with errors: `tool.action_failed` carrying `errors` + `ar_msg` extension keys |
+| `export_ontologies` | `developer` | `selected_ontologies` | `data`: `{ summary, ar_msg }`; with errors: `tool.action_failed` carrying `errors` + `ar_msg` extension keys |
 
 ### Why `repair_tlds` exists, and why it is separate
 
@@ -83,9 +83,18 @@ removed the only place an operator could correct a record whose tld is wrong —
 `inspect_ontologies` still reports exactly those records. `repair_tlds` is that door.
 
 It is deliberately NOT folded into the rebuild: the rebuild writes the **projection**, this
-writes the **source**, and an operator is entitled to choose the second explicitly. It also
-cannot ride inside the rebuild's transaction, because `normalizeOntologyTld` runs through `psql` on its own
-connection and would block on the rows that transaction holds.
+writes the **source**, and an operator is entitled to choose the second explicitly.
+
+Each record is a normal save. The repair takes the record's row lock and checks it again, then
+takes the tld's projection lock and saves `ontology7` through `saveComponentData`. So every
+repaired record gets a Time Machine row that names the developer, its modified stamp and the
+usual post-save effects, and a save or a rebuild running at the same time is ordered against
+it. A record that was emptied or corrected in the meantime is left alone.
+
+Because each record commits on its own, a run is not all-or-nothing. A record whose save
+fails is reported and the walk goes on: the line for that tld reads
+`<tld>: rewrote ontology7 on N record(s); FAILED on section_id X`, and the response says how
+many records were rewritten and committed. Run it again to finish the job.
 
 Its scope is narrow by construction: rows whose `string` is a JSON object carrying at least one
 component besides `ontology7` itself, and whose declared tld differs from the section's.

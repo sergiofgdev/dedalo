@@ -1385,19 +1385,131 @@ ts_object.prototype.refresh_element = async function(hilite=true, callback) {
 
 
 /**
+* APPLY_TERM_SAVE
+* Called by the inline term editor's save_<id_base> handler
+* (subscribe_term_save, wired by show_component_in_ts_object). Updates the visible label and the cached
+* ar_elements term at once (no round-trip), then re-reads the node through
+* refresh_element(false): a save on an ontology node record can set or clear
+* its machine-name configuration defects (node data config_defects), and the
+* tree marker (render_ts_line mark_config_invalid) is drawn from the node data
+* only. The edit-window path needs nothing extra: open_record's on_blur already
+* calls refresh_element.
+* @param {string} value - The saved term text (plain text).
+* @returns {Promise<boolean>} the refresh_element result (false when it failed).
+*/
+ts_object.prototype.apply_term_save = async function(value) {
+
+	const self = this
+
+	// change the value of the current DOM element (text, never HTML)
+		if (self.term_text) {
+			self.term_text.textContent = value
+		}
+
+	// Update ts_object instance
+		const ar_elements = (self.data?.ar_elements && Array.isArray(self.data.ar_elements))
+			? self.data.ar_elements
+			: [];
+		const term = ar_elements.find(el => el && el.type === 'term');
+		if (term && 'value' in term) {
+			// keep the WIRE form: the server sends the term escaped with
+			// render_class 'html' (WC-2026-11-12-tree-term-escaped), so a
+			// later re-render from ar_elements must not parse raw text
+			term.value = escape_html(value);
+			term.render_class = 'html';
+		}
+
+	// re-read the node: the config marker follows the saved record
+		try {
+			return await self.refresh_element(false)
+		} catch (error) {
+			console.error('[ts_object.apply_term_save] node refresh failed:', error)
+			return false
+		}
+}//end apply_term_save
+
+
+
+/**
+* SUBSCRIBE_TERM_SAVE
+* The inline term editor's save subscription (show_component_in_ts_object,
+* type 'term'): on 'save_<id_base>' of `current_component`, the joined saved
+* text goes through apply_term_save (label now + node re-read — the config
+* marker follows the saved record), then the editor's components are destroyed
+* on idle. The token joins self.events_tokens (released with the next swap).
+* @param {Object} current_component - The term component instance being edited.
+* @param {Array<Object>} components - Every component the swap built (mutated:
+*   emptied after the destroy).
+* @returns {string} the event token
+*/
+ts_object.prototype.subscribe_term_save = function(current_component, components) {
+
+	const self = this
+
+	const save_handler = function() {
+
+		const caller = current_component
+
+		const ar_values = []
+		switch (caller.model) {
+			case 'component_portal': {
+				const data = caller.datum.data.filter(el => el.tipo !== caller.tipo)
+				ar_values.push(...data.map(el => el.value))
+				break;
+			}
+			default: {
+				const components_length = components.length
+				for (let i = 0; i < components_length; i++) {
+					ar_values.push(...components[i].data.entries)
+				}
+				break;
+			}
+		}
+
+		const value = ar_values.map(el => el.value).join(' ')
+		// label now, then re-read the node (config marker)
+		self.apply_term_save(value)
+
+		dd_request_idle_callback(
+			() => {
+				components.forEach((component) => {
+					component.destroy(true, true, true)
+				});
+				// clean up array of components
+				while(components.length > 0) {
+					components.pop();
+				}
+			}
+		)
+	}
+	const token = event_manager.subscribe('save_' + current_component.id_base, save_handler)
+	self.events_tokens.push(token)
+
+	return token
+}//end subscribe_term_save
+
+
+
+/**
 * OPEN_RECORD
 * Opens the full record editor for the given term in a secondary browser
 * window. Reuses the existing window (by target name 'edit_window') when
 * it is still open; navigates to the new URL if the record differs.
 * Registers an on_blur callback on the window that triggers refresh_element
 * on the matching ts_object instance so the tree label updates after a save.
-* edit_window is stored on the prototype (shared across all instances) so
-* that only a single edit window is open at a time per page.
+* The window and the record it shows live in EDIT_WINDOW_STATE, one per PAGE
+* (module level): every node shares the one named window and its one save
+* watch (open_window keeps one watch per window name), so the target the
+* watch reads must be the page's, never the opening instance's (W12 final
+* review #11: open A from X, B from Y, A again from X refreshed B).
 * @param {number|string} section_id - Section ID of the record to open.
 * @param {string} section_tipo - Section tipo of the record to open.
 * @returns {boolean} Always true.
 */
-ts_object.prototype.edit_window = null; // Class-level reference to the currently open edit window
+const EDIT_WINDOW_STATE = {
+	window	: null, // the open edit window (one per page)
+	target	: null // {section_id, section_tipo} it shows NOW
+}
 ts_object.prototype.open_record = function(section_id, section_tipo) {
 
 	const self = this
@@ -1411,8 +1523,17 @@ ts_object.prototype.open_record = function(section_id, section_tipo) {
 		menu			: false
 	})
 
+	// refresh target: the record the window shows NOW. The on_blur watch below
+	// is registered once, when the window opens; the reuse branch only
+	// navigates it, so the callback must read the current target, never the
+	// ids captured on the first open (RCX-167).
+	EDIT_WINDOW_STATE.target = {
+		section_id		: section_id,
+		section_tipo	: section_tipo
+	}
+
 	// window managing
-	if(self.edit_window===null || self.edit_window.closed) {
+	if(EDIT_WINDOW_STATE.window===null || EDIT_WINDOW_STATE.window.closed) {
 
 		const width_default = 1286
 
@@ -1421,7 +1542,7 @@ ts_object.prototype.open_record = function(section_id, section_tipo) {
 			? window.screen.availWidth
 			: width_default
 
-		self.edit_window = open_window({
+		EDIT_WINDOW_STATE.window = open_window({
 			url		: url,
 			target	: 'edit_window',
 			width	: width_default,
@@ -1429,8 +1550,9 @@ ts_object.prototype.open_record = function(section_id, section_tipo) {
 			top		: 0,
 			left	: (width - width_default),
 			on_blur : () => {
-				// refresh the instance
-				const instance = get_all_instances().find(el => parseInt(el.section_id)===parseInt(section_id) && el.section_tipo===section_tipo && el.model==='ts_object') || self
+				// refresh the instance of the record the window shows now
+				const target = EDIT_WINDOW_STATE.target
+				const instance = get_all_instances().find(el => parseInt(el.section_id)===parseInt(target.section_id) && el.section_tipo===target.section_tipo && el.model==='ts_object') || self
 				if (instance) {
 					return instance.refresh_element()
 				}else{
@@ -1441,12 +1563,12 @@ ts_object.prototype.open_record = function(section_id, section_tipo) {
 
 	}else{
 
-		const current_query	= self.edit_window.location.href.split("?")[1]
+		const current_query	= EDIT_WINDOW_STATE.window.location.href.split("?")[1]
 		const new_query		= url.split("?")[1]
 		if (current_query!==new_query) {
-			self.edit_window.location.href = url
+			EDIT_WINDOW_STATE.window.location.href = url
 		}
-		self.edit_window.focus();
+		EDIT_WINDOW_STATE.window.focus();
 	}
 
 
@@ -2063,60 +2185,8 @@ ts_object.prototype.show_component_in_ts_object = async function(options) {
 			// term edit case
 				if(type==='term') {
 
-					// update value, subscription to the changes: if the DOM input value was changed, observers DOM elements will be changed own value with the observable value
-					const save_handler = function() {
-
-						const caller = current_component
-
-						const ar_values = []
-						switch (caller.model) {
-							case 'component_portal': {
-								const data = caller.datum.data.filter(el => el.tipo !== caller.tipo)
-								ar_values.push(...data.map(el => el.value))
-								break;
-							}
-							default: {
-								const components_length = components.length
-								for (let i = 0; i < components_length; i++) {
-									ar_values.push(...components[i].data.entries)
-								}
-								break;
-							}
-						}
-
-						const value = ar_values.map(el => el.value).join(' ')
-						// change the value of the current DOM element
-						self.term_text.textContent = value
-
-						// Update ts_object instance
-						const ar_elements = (self.data?.ar_elements && Array.isArray(self.data.ar_elements))
-							? self.data.ar_elements
-							: [];
-						const term = ar_elements.find(el => el && el.type === 'term');
-						if (term && 'value' in term) {
-							// keep the WIRE form: the server sends the term escaped with
-							// render_class 'html' (WC-2026-11-12-tree-term-escaped), so a
-							// later re-render from ar_elements must not parse raw text
-							term.value = escape_html(value);
-							term.render_class = 'html';
-						}
-
-						dd_request_idle_callback(
-							() => {
-								// destroy
-								// current_component.destroy(true, true, true)
-								components.forEach((component) => {
-									component.destroy(true, true, true)
-								});
-								// clean up array of components
-								while(components.length > 0) {
-									components.pop();
-								}
-							}
-						)
-					}
-					const token = event_manager.subscribe('save_' + current_component.id_base, save_handler)
-					self.events_tokens.push(token)
+					// inline term save → label + node re-read (subscribe_term_save)
+					self.subscribe_term_save(current_component, components)
 				}
 
 				// build and render component
@@ -2716,8 +2786,11 @@ const hilite_search_results = function(node_info, hilite_set, total_found, area)
 			}
 
 			// wait one paint frame: the 'element_hilite' styles are on screen
-			// before the caller removes its 'loading' state
-			await new Promise((r) => requestAnimationFrame(() => r(true)))
+			// before the caller removes its 'loading' state. A hidden page fires no
+			// rAF: skip the wait there or the search lock is held while hidden
+			if (!document.hidden) {
+				await new Promise((r) => requestAnimationFrame(() => r(true)))
+			}
 
 			// scroll page to first found element (scroll_to_node itself skips
 			// the scroll when the node is already fully visible)

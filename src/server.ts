@@ -32,14 +32,10 @@ import { chmodSync, existsSync, readFileSync, unlinkSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { Glob } from 'bun';
-import {
-	runBootSchema,
-	startOnlineMigrations,
-	stopOnlineMigrations,
-} from '../install/db/migrate.ts';
+import { startOnlineMigrations, stopOnlineMigrations } from '../install/db/migrate.ts';
 import { initRagHooks } from './ai/rag/bootstrap.ts';
 import { refuseBootWhenNotInstalled } from './boot_refusal.ts';
-import { isOntologyIoFileName, recordOntologyDataIoDefault } from './config/catalog/maintenance.ts';
+import { recordOntologyDataIoDefault } from './config/catalog/maintenance.ts';
 import { config } from './config/config.ts';
 import { projectRoot, readEnv } from './config/env.ts';
 import { refuseBootOutsideWritableRoots } from './config/writable_roots.ts';
@@ -48,12 +44,17 @@ import { handleCountersRequest } from './core/api/counters.ts';
 import { type ApiRequestContext, dispatchRqo } from './core/api/dispatch.ts';
 import { handleEnvironmentView } from './core/api/environment_view.ts';
 import { anonymousHealthView, buildHealthPayload } from './core/api/health_payload.ts';
+import {
+	bodyRefusalFor,
+	type JsonBodyCaps,
+	jsonBodyCapFor,
+	readJsonBodyWithin,
+} from './core/api/json_body.ts';
 import { handleLabelsRequest, LABELS_PATHS } from './core/api/labels_resource.ts';
 import { handleMapTile } from './core/api/map_tile.ts';
 import { getProcessPoison } from './core/api/process_health.ts';
 import { handleRawView } from './core/api/raw_view.ts';
 import { MIN_GZIP_BYTES, SECURITY_HEADERS, staticAssetResponse } from './core/api/static_asset.ts';
-import { readInstalledDataVersionStrict } from './core/area_maintenance/backup.ts';
 import { CLIENT_LIB_URL_PREFIX, serveClientLibRequest } from './core/client_libs/serving.ts';
 import { handleTagRequest } from './core/components/component_text_area/tag_endpoint.ts';
 import { mediaTypeOf } from './core/concepts/media.ts';
@@ -100,9 +101,11 @@ import { toErrorEnvelope } from './core/errors/convert.ts';
 import { DedaloError } from './core/errors/dedalo_error.ts';
 import { HIERARCHY_IMPORT_DIR } from './core/install/paths.ts';
 import { SEED_BUILD_URL_PREFIX, serveSeedBuildFile } from './core/install/seed_build_download.ts';
+import { isServableOntologyIoFile } from './core/ontology/data_io_import.ts';
 import { HIERARCHY_MANIFEST_FILE } from './core/ontology/hierarchy_manifest_format.ts';
 import { corsPreflightResponse, corsResponseHeaders } from './core/security/cors.ts';
 import {
+	bodyCallerClass,
 	dispatchSessionFromCookie,
 	globalAdminSessionFromCookie,
 	liveSessionFromCookie,
@@ -124,9 +127,6 @@ import {
 	currentLegacyPasswordAccounts,
 	dataVersionState,
 	legacyPasswordAccounts,
-	recordBootSchemaVerdict,
-	recordUpdateRunFacts,
-	refreshDataVersionState,
 	refreshLegacyPasswordNotice,
 	updateRunFacts,
 } from './core/update/boot_state.ts';
@@ -134,8 +134,12 @@ import { DEDALO_ENGINE_VERSION, RELEASE_IDENTITY } from './core/update/build_sta
 import { ensureCodeFilesDirAtBoot } from './core/update/code_files_dir.ts';
 import { CODE_RELEASE_URL_PREFIX, serveCodeReleaseRequest } from './core/update/code_serving.ts';
 import { INSTALLED_DIGEST } from './core/update/install_stamp.ts';
-import { bootRunDecision, readBootRun, resumeBootRun } from './core/update/run/boot.ts';
-import { runFactsOf } from './core/update/run/production.ts';
+import {
+	confirmBootWhenReachable,
+	runBootSchemaPreamble,
+	serverBootConfirmationPlan,
+} from './core/update/run/boot.ts';
+import { productionBootSchemaSeams } from './core/update/run/boot_schema_seams.ts';
 
 /**
  * CLIENT_ROOT canonicalised once. The symlink-escape check in serveClientAsset
@@ -411,6 +415,12 @@ const MAX_REQUEST_BODY_BYTES = Math.max(
 	1,
 	Number(readString('SERVER_MAX_BODY_BYTES')) || 256 * 1024 * 1024,
 );
+
+/** The API JSON body caps by caller class (RCX-001 / D2), checked before the parse. */
+const API_JSON_BODY_CAPS: JsonBodyCaps = {
+	anonymousBytes: config.ops.apiJsonBodyAnonBytes,
+	authenticatedBytes: config.ops.apiJsonBodyAuthBytes,
+};
 
 /**
  * The PRE-AUTH LANGUAGE cookie (login-panel change_lang). Anonymous callers have no
@@ -727,7 +737,7 @@ async function serveOntologyIoFile(pathname: string, requestId: string): Promise
 	);
 	if (match === null) return notFound();
 	const [, version, fileName] = match as unknown as [string, string, string];
-	if (!isOntologyIoFileName(fileName)) return notFound();
+	if (!isServableOntologyIoFile(fileName)) return notFound();
 	const baseDir = resolve(config.ops.ontologyDataIoDir, version);
 	const fullPath = resolve(baseDir, fileName);
 	if (!fullPath.startsWith(baseDir + sep)) return notFound();
@@ -1359,12 +1369,25 @@ export async function handleRequest(request: Request, context: RequestContext): 
 
 	// The API endpoint: parse → validate → dispatch (auth/CSRF/allowlists in dispatch.ts).
 	if (API_PATHS.has(url.pathname) && request.method === 'POST') {
+		// The caller CLASS (a read-only probe) picks the body cap (D2 — anonymous
+		// 64 KiB, authenticated 8 MiB), enforced BEFORE the body is buffered whole or
+		// parsed, within a wall-clock deadline (RCX-001, core/api/json_body.ts).
+		const cookieHeader = request.headers.get('cookie') ?? '';
+		const bodyCaller = bodyCallerClass(cookieHeader);
 		let rawBody: unknown;
 		try {
-			rawBody = await request.json();
-		} catch {
-			return jsonFailureResponse(new DedaloError('request.malformed_body'), context.requestId);
+			rawBody = await readJsonBodyWithin(
+				request,
+				jsonBodyCapFor(API_JSON_BODY_CAPS, bodyCaller),
+				config.ops.apiJsonBodyReadMs,
+			);
+		} catch (error) {
+			return jsonFailureResponse(bodyRefusalFor(error, bodyCaller), context.requestId);
 		}
+		// The session the dispatcher runs as is read HERE, after the body: one revoked
+		// or expired during the upload is not dispatched (712d168dc7 review #1/#2).
+		// The dispatcher applies Gate 2b (maintenance) itself — see dispatchSessionFromCookie.
+		const dispatchSession = dispatchSessionFromCookie(cookieHeader);
 		const parsedRqo = rqoSchema.safeParse(rawBody);
 		if (!parsedRqo.success) {
 			// The zod issues are summarized to their PATHS (a bounded scalar) —
@@ -1377,10 +1400,6 @@ export async function handleRequest(request: Request, context: RequestContext): 
 			);
 		}
 
-		// Resolve the session from the TS-native cookie.
-		const cookieHeader = request.headers.get('cookie') ?? '';
-		// The dispatcher applies Gate 2b (maintenance) itself — see dispatchSessionFromCookie.
-		const dispatchSession = dispatchSessionFromCookie(cookieHeader);
 		const apiContext: ApiRequestContext = {
 			requestId: context.requestId,
 			// Behind the reverse proxy the socket has no peer IP; the client IP comes
@@ -1608,6 +1627,43 @@ function echoRuntimeVersion(): void {
 	}
 }
 
+/** The dd1604 high-water mark (pending_task_store.ts pendingTaskHighWater); 0 on failure. */
+async function readObligationHighWater(): Promise<number> {
+	try {
+		const { pendingTaskHighWater } = await import('./core/section_record/pending_task_store.ts');
+		return await pendingTaskHighWater();
+	} catch (error) {
+		console.error(
+			'[boot] reading the pending observer obligations failed (replay deferred):',
+			error,
+		);
+		return 0;
+	}
+}
+
+/** Replay the orphaned observer obligations (obligation_ledger.ts); logged, never thrown. */
+async function replayOrphanedObligations(highWater: number): Promise<void> {
+	try {
+		const { replayPendingObligations } = await import('./core/section_record/obligation_ledger.ts');
+		// The mark this boot took BEFORE listen (its own rows are above it) — logged, so the
+		// boundary is observable (durable_observer_obligation_native H).
+		console.log(
+			`[boot] observer obligation replay: dd1604 rows up to id ${highWater} are a previous process's`,
+		);
+		// A shutdown stops the replay claiming rows (awaitObligationDrains waits for it).
+		const outcome = await replayPendingObligations(highWater, () => shuttingDown);
+		const total =
+			outcome.replayed + outcome.failed + outcome.unsettled + outcome.unreadable + outcome.stopped;
+		if (total > 0) {
+			console.warn(
+				`[boot] observer obligations a previous process left: ${outcome.replayed} replayed, ${outcome.failed} failed again, ${outcome.unsettled} unsettled, ${outcome.unreadable} unreadable, ${outcome.stopped} left for the next boot (dd1604)`,
+			);
+		}
+	} catch (error) {
+		console.error('[boot] replaying the pending observer obligations failed:', error);
+	}
+}
+
 /** Idempotency latch for the signal handlers (a repeated SIGTERM must not re-drain). */
 let shuttingDown = false;
 
@@ -1678,6 +1734,20 @@ async function shutdownGracefully(
 		}
 	} catch (error) {
 		console.error('[shutdown] draining reconcile scheduler failed:', error);
+	}
+	// Durable observer-obligation drains in flight (RCD-24) finish inside the
+	// same deadline, before the pool closes; an unfinished one keeps its dd1604
+	// row and the next boot replays it — nothing is lost, only deferred.
+	try {
+		const { awaitObligationDrains } = await import('./core/section_record/obligation_ledger.ts');
+		const left = await awaitObligationDrains(deadline);
+		if (left > 0) {
+			console.warn(
+				`[shutdown] ${left} observer-obligation drain(s) still running at deadline — their pending tasks are replayed by the next boot`,
+			);
+		}
+	} catch (error) {
+		console.error('[shutdown] waiting for observer-obligation drains failed:', error);
 	}
 	// Mark undrained media transcodes 'interrupted' in their pfiles so the poll
 	// wire never reports a dead job as running (S2-15/S2-17).
@@ -1883,63 +1953,26 @@ export async function startServer() {
 	// code phase started CLAIMS this boot — its own schema phase applies the
 	// migrations in release order (ontology first, D-1), and it confirms only on
 	// VERIFIED. Read before the runner it may replace; a smoke boot never reads it.
-	const bootRun = smokeBoot ? null : await readBootRun();
-	if (bootRun !== null) recordUpdateRunFacts(runFactsOf(bootRun.journal));
-	// One pure decision (run/boot.ts bootRunDecision, gated) for every branch below.
-	const bootDecision = bootRunDecision(smokeBoot, bootRun);
-	if (bootRun !== null && !bootDecision.bootMigrations) {
-		console.log(
-			`[boot] update run ${bootRun.journal.run_id} owns this boot: migrations are its schema phase (resumed after listen)`,
-		);
-		await refreshDataVersionState(readInstalledDataVersionStrict);
-	} else if (bootDecision.bootMigrations) {
-		// runBootSchema logs a failed run and continues, then heals the
-		// tm_role column outside any transaction (migrate.ts) — never throws.
-		// Its VERDICT is recorded (U-01): /health turns red on a failed run and
-		// the code-update confirmation below refuses a tree whose schema did
-		// not land. The data version is classified next to it (U-04).
-		const schemaVerdict = await runBootSchema();
-		recordBootSchemaVerdict(schemaVerdict);
-		// A FAILED run is written into a pending update's sentinel NOW, before
-		// the listener: the watchdog must never see a red /health beside a
-		// still-pending sentinel of a moved schema (it would roll back onto it).
-		// Dynamic like the post-listen confirm below: a cold path (a failed run).
-		if (schemaVerdict.state === 'failed') {
-			const { markFailedBootSchema } = await import('./core/update/boot_confirm.ts');
-			await markFailedBootSchema(schemaVerdict);
-		}
-		await refreshDataVersionState(readInstalledDataVersionStrict);
+	// RCX-069 (+ W8 review1 #4): ONE composition (run/boot.ts runBootSchemaPreamble,
+	// gated with spies): the data version is classified BEFORE any migration — a
+	// database of an older major (`unreachable`) gets none, nor the search-store
+	// backfill; then the pure decision (bootRunDecision) drives every branch.
+	// The production seams live in run/boot_schema_seams.ts (W8b review #1/#3): the
+	// migrations, the search-store backfill and the failed-schema mark run ONLY inside
+	// them — gated by test/unit/update_run_boot_native.test.ts, describe 'server.ts runs
+	// the preamble with the production seams…' (one call here, none outside it).
+	const { bootRun, decision: bootDecision } = await runBootSchemaPreamble(
+		smokeBoot,
+		productionBootSchemaSeams(),
+	);
 
-		// Derived search-store self-provisioning (2026-07-21): a database from a
-		// previous beta (no matrix_string_search / matrix_relation_index, or
-		// present-but-empty) heals here — targeted DDL + one-time backfill —
-		// BEFORE serving, since relation searches REQUIRE the index
-		// (requireRelationIndex; the flat-function engine is removed). Healthy
-		// installs pay a few catalog probes. The backfill can take minutes on a
-		// large database — a one-time, loudly-logged boot cost. Failures log and
-		// the server serves anyway (S1-15): searches then fail with the
-		// maintenance remediation, never silently.
-		try {
-			const { ensureSearchStores } = await import('./core/db/db_assets.ts');
-			const ensured = await ensureSearchStores();
-			if (!ensured.healthy) {
-				const { clearSearchStoreCache } = await import('./core/search/search_store.ts');
-				clearSearchStoreCache();
-				const backfilledNote = Object.entries(ensured.backfilled)
-					.map(([store, rows]) => `${store}: ${rows} rows`)
-					.join(', ');
-				console.warn(
-					`[boot] search stores provisioned (ddl: ${ensured.ddlApplied}${backfilledNote !== '' ? `; backfilled ${backfilledNote}` : ''})${ensured.errors.length > 0 ? ` with ${ensured.errors.length} error(s):` : ''}`,
-					...(ensured.errors.length > 0 ? [ensured.errors] : []),
-				);
-			}
-		} catch (error) {
-			console.error(
-				'[boot] search-store self-provisioning failed (relation searches will refuse with the maintenance remediation):',
-				error,
-			);
-		}
-	}
+	// PENDING OBLIGATIONS (RCD-24): the high-water mark of the dd1604 Pending
+	// tasks BEFORE the listener binds — every row at or below it is an orphan of
+	// a previous process (a restart between a COMMIT and its observer drain),
+	// replayed post-listen; every row above it belongs to this process. A smoke
+	// boot is read-only and replays nothing. Never fatal: a failure only defers
+	// the replay to the next boot.
+	const obligationHighWater = smokeBoot ? 0 : await readObligationHighWater();
 
 	// Timers this boot armed that the shutdown drain stops (handles stay local
 	// to this boot, never module state).
@@ -1950,6 +1983,21 @@ export async function startServer() {
 	// writers). A box whose database is not the install's yet never gets here:
 	// the fail-closed check at the top of startServer refused it.
 	if (!smokeBoot) {
+		// The page CSP's img-src carries the exact hosts of the ontology's map-source
+		// defaults declared `delivery: "direct"` (geo/direct_tile_hosts.ts): read ONCE
+		// here, before the first page is served, then re-read after every ontology
+		// write (the loader's hub clearer). Never fatal: a failed read logs and serves
+		// the static policy until the next ontology write.
+		{
+			const { loadConfiguredDirectTileHosts } = await import(
+				'./core/geo/direct_tile_hosts_loader.ts'
+			);
+			const hosts = await loadConfiguredDirectTileHosts();
+			if (hosts.length > 0) {
+				console.log(`[boot] direct map-source hosts admitted to img-src: ${hosts.join(' ')}`);
+			}
+		}
+
 		// Accounts still on a v6 password value cannot log in (T2 D08-a): counted and
 		// said NOW, not discovered through the first user who is refused. Never
 		// fatal — an unreadable count is logged and reported as not counted.
@@ -2137,10 +2185,12 @@ export async function startServer() {
 
 		// RETENTION (audit 2026-08-26 P2-9): apply the configured retention
 		// windows — matrix_activity, the dd1758 publication ledger, the error
-		// report store — once shortly after boot and daily thereafter. With every
-		// window at its default (0 = keep everything) this is a no-op; the point
-		// is that a window an operator SETS takes effect without anyone having to
-		// remember a command. Same gate shape as the reconcile scheduler.
+		// report store — once shortly after boot and daily thereafter. NOT a no-op
+		// at defaults (RCX-184): error reports, terminal diffusion jobs and expired
+		// session state have non-zero default windows (the catalog doc names them,
+		// store_retention_tripwire holds it). A window an operator SETS takes effect
+		// without anyone having to remember a command. Same gate shape as the
+		// reconcile scheduler.
 		try {
 			if (readString('DEDALO_RETENTION_SCHEDULER_ENABLED') !== 'false') {
 				const { startRetentionScheduler } = await import('./core/retention/scheduler.ts');
@@ -2506,6 +2556,10 @@ export async function startServer() {
 	// …unless a run owns the boot: its confirm starts the online lane (post-VERIFIED).
 	if (bootDecision.onlineMigrations) void startOnlineMigrations();
 
+	// The orphaned observer obligations (read pre-listen above) drain in the
+	// background: a recompute reads committed truth, so serving meanwhile is safe.
+	if (obligationHighWater > 0) void replayOrphanedObligations(obligationHighWater);
+
 	// MACHINE-NAME DERIVE (migration 0015, ontology_state.ts deriveUnderivedMachineNames):
 	// rows from before the dd_ontology machine_name / use_machine_name columns read NULL
 	// until their tld is re-derived. The boot that ran the schema re-derives them, detached
@@ -2528,48 +2582,29 @@ export async function startServer() {
 	}
 
 	// CODE-UPDATE BOOT CONFIRMATION (core/update/boot_confirm.ts): once the
-	// listener is up AND the first DB ping is green, flip a pending update
+	// listener is up AND the DB answers (retried, RCX-153), flip a pending update
 	// sentinel to 'confirmed' so the supervisor-side rollback stands down.
 	// Skipped in a smoke boot (the quarantine must never confirm an update it is merely rehearsing).
 	if (!smokeBoot) {
-		// PUBLICATION API LOCKSTEP (PUBLICATION_HOST_SPEC §3, phase 4): once THIS tree
-		// is confirmed, push its verified API releases to every paired publication
-		// host — detached, never throwing. Dynamic (CONVENTIONS §2 rationale 3: a
-		// cold path, once per confirmed boot). The module is loaded INSIDE the hook,
-		// AFTER the flip: a publication-host module that fails to load is logged and
-		// can never veto the confirmation (an unconfirmed sentinel makes the
-		// supervisor roll back a healthy update). The trigger re-checks the smoke
-		// flag itself: this block's guard is the first line of defence, not the only one.
-		const afterConfirmed = () => {
-			void import('./core/publication_host/api_reconcile.ts')
-				.then(({ triggerPublicationApiPush }) => {
-					triggerPublicationApiPush({ smokeBoot });
-				})
-				.catch((error) =>
-					console.error('[publication_apis] post-confirm trigger failed to load:', error),
-				);
-		};
-		void (async () => {
-			if (await checkDbHealth()) {
-				// A run in flight drives the rest itself (phases → verify → confirm),
-				// and its confirm runs the same hook (run/production.ts).
-				if (bootDecision.resumeRun) {
-					await resumeBootRun(afterConfirmed, () => shuttingDown);
-					return;
-				}
-				const { confirmBootedCodeUpdate } = await import('./core/update/boot_confirm.ts');
-				await confirmBootedCodeUpdate(
-					undefined,
-					undefined,
-					undefined,
-					afterConfirmed,
-					// The migration verdict: a failed run is never confirmed (U-01).
-					bootSchemaVerdict(),
-				);
-			} else {
-				console.warn('[code update] boot confirmation deferred: DB ping failed at boot');
-			}
-		})().catch((error) => console.error('[code update] boot confirmation errored:', error));
+		// The plan (run/boot.ts serverBootConfirmationPlan) carries the confirmed
+		// boot's hook — the PUBLICATION API LOCKSTEP push, loaded after the flip —
+		// and this process's shutdown flag; the gate drives the same builder.
+		// run/boot.ts confirmBootWhenReachable follows the decision: a run in
+		// flight drives the rest itself (phases → verify → confirm, same hook);
+		// no run → the direct sentinel confirm with the migration verdict (a
+		// failed run is never confirmed, U-01); an unclosed NEEDS_DB_RESTORE
+		// run → loudly, a pending sentinel only (a code restore's), never a
+		// needs_restore one until a human closes it (RCD-11). RETRIED until the
+		// database answers (RCX-153), never a single ping.
+		void confirmBootWhenReachable(
+			serverBootConfirmationPlan({
+				decision: bootDecision,
+				bootRun,
+				verdict: bootSchemaVerdict,
+				smokeBoot,
+				isShuttingDown: () => shuttingDown,
+			}),
+		);
 	}
 
 	// Optional TCP dev listener (browsers cannot reach a unix socket directly;

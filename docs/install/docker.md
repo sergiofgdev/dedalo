@@ -70,7 +70,7 @@ Check that Docker answers without `sudo`:
 docker info
 ```
 
-Membership of `docker` is root-equivalent — exactly what `sudo docker` already was.
+Membership of `docker` is root-equivalent — exactly what running docker through `sudo` already was.
 
 ### 3. Host tools
 
@@ -89,10 +89,11 @@ No `sudo` on Debian? See [Get Dédalo](index.md#get-dedalo): a Debian installed 
 
 ```shell
 VERSION=v3.1.4
-curl -sSLO "https://github.com/sigstore/cosign/releases/download/${VERSION}/cosign-linux-amd64"
-curl -sSLO "https://github.com/sigstore/cosign/releases/download/${VERSION}/cosign_checksums.txt"
-grep ' cosign-linux-amd64$' cosign_checksums.txt | sha256sum -c -
-sudo install -m 0755 cosign-linux-amd64 /usr/local/bin/cosign
+sudo install -d -o root -g root -m 0755 /usr/local/src/cosign
+sudo curl -sSLo /usr/local/src/cosign/cosign-linux-amd64 "https://github.com/sigstore/cosign/releases/download/${VERSION}/cosign-linux-amd64"
+sudo curl -sSLo /usr/local/src/cosign/cosign_checksums.txt "https://github.com/sigstore/cosign/releases/download/${VERSION}/cosign_checksums.txt"
+(cd /usr/local/src/cosign && grep ' cosign-linux-amd64$' cosign_checksums.txt | sha256sum -c -)
+sudo install -m 0755 /usr/local/src/cosign/cosign-linux-amd64 /usr/local/bin/cosign
 ```
 
 The other installation methods are listed in the [Sigstore installation guide](https://docs.sigstore.dev/cosign/system_config/installation/).
@@ -128,14 +129,14 @@ The install's last step checks the site with this host's `curl`, against the sys
 Debian and Ubuntu:
 
 ```shell
-sudo cp <ca>.crt /usr/local/share/ca-certificates/<name>.crt
+sudo cp /path/to/<ca>.crt /usr/local/share/ca-certificates/<name>.crt
 sudo update-ca-certificates
 ```
 
 RHEL family:
 
 ```shell
-sudo cp <ca>.crt /etc/pki/ca-trust/source/anchors/
+sudo cp /path/to/<ca>.crt /etc/pki/ca-trust/source/anchors/
 sudo update-ca-trust
 ```
 
@@ -406,6 +407,7 @@ The image half of `.dedalo.env` is the contract the image updater reads:
 | `DEDALO_VERSION` | the version this installation runs — the image tag | `7.0.1` or `7.0.0-beta.7` (a prerelease) |
 | `DEDALO_IMAGE_MODE` | `pull` (a registry) or `build` (a local build) | `pull` |
 | `DEDALO_IMAGE_VERIFY` | `cosign` (check Dédalo's signature on every pull) or `none` | `cosign` |
+| `DEDALO_PROXY_BODY_LIMITS` | optional: the request-body limits you gave the stack's nginx, when you raised them (`api=<bytes>,upload=<bytes>`) | `api=18874368,upload=301989888` |
 
 `DEDALO_VERSION` is a **pin**: the stack runs exactly that version until the [image updater](#upgrading) moves it. The one time you edit it by hand is [a rollback after a green update](#rolling-back-by-hand).
 
@@ -417,6 +419,8 @@ Process environment wins over `/private/.env`, so the compose file is the place 
     `restart: unless-stopped` is what brings the engine back after a planned exit, so the `dedalo` service's `environment:` declares it. Keep it if you write your own stack, and never put it in `/private/.env`: the engine reads this key from the process environment only. On an image install the [code update panel](../administration/updates/updating_code.md) does not swap the code in place — a new release arrives as a new image, as described in [upgrading](#upgrading).
 
 The `dedalo` service also declares where its image came from (`DEDALO_CONTAINER_IMAGE`, `DEDALO_CONTAINER_IMAGE_MODE`, mirrored from `.dedalo.env`) and where it publishes its client (`DEDALO_CLIENT_PUBLISH_DIR`). Keep all three: the panel reads the first two, and without the third nginx serves an empty `client` volume.
+
+The stack's nginx files limit request bodies to the engine's default caps plus headroom: 9 MiB on every request, 288 MiB on an API upload chunk. The `dedalo` service records those limits as `DEDALO_PROXY_BODY_LIMITS`, and the Maintenance **Check config** card compares them with the engine's live caps. If you raise `SERVER_MAX_JSON_BODY_AUTH_BYTES` or `SERVER_MAX_BODY_BYTES` in `/private/.env`, the card names the nginx limit the new cap needs. Set it in the nginx file you mount, then set `DEDALO_PROXY_BODY_LIMITS` in `.dedalo.env` to the same values, and recreate the stack.
 
 To read what the installer wrote:
 
@@ -510,7 +514,7 @@ ddc down -v                   # remove the volumes too — DESTROYS the instance
 
 A change in `docker-compose.yml` needs `ddc up -d` (recreate), not `restart` — `restart` reuses the existing container and its old environment.
 
-**The engine's healthcheck also acts.** It is `scripts/ops/container_watchdog.sh`: it probes `/health` over the socket, reports *unhealthy* to `ddc ps`, and after **three consecutive red probes 30 seconds apart** sends `SIGTERM` to the engine so it drains and `restart: unless-stopped` recycles the container. Docker Engine itself never restarts an unhealthy container. It escalates only after the container has answered green at least once.
+**The engine's healthcheck also acts.** It is `scripts/ops/container_watchdog.sh`: it probes `/health` over the socket, reports *unhealthy* to `ddc ps`, and after **three consecutive red probes 30 seconds apart** sends `SIGTERM` to the engine so it drains and `restart: unless-stopped` recycles the container. Docker Engine itself never restarts an unhealthy container. It escalates only after the engine running now has answered green at least once: a restart (`ddc restart`, a reboot, its own recycle) starts it unarmed again. It never escalates while the engine is still booting (its boot marker names a live process, for at most an hour), nor when `/health` says the boot needs a human (a failed migration, a data version ahead of the code): restarting would not change those, so the container stays *unhealthy* and the log says why.
 
 ## Backups from a container
 
@@ -535,6 +539,19 @@ docker run --rm -v dedalo_private:/private -v "$PWD:/out" alpine \
 
 !!! warning "A backup that has never been restored is a hypothesis"
     Restore-test into a scratch stack at least quarterly.
+
+### Restoring a database dump in a container
+
+Both stacks keep their database dumps in the `backups` volume, at `/backups/db`. That covers the nightly ones, the panel's, and the one the image updater takes before an update. The `dedalo` service mounts that volume and reads its dumps from there (`DEDALO_BACKUP_DIR: /backups/db`), so the engine's restore door can reach every one of them. Run it in a throw-away container of the same service, with the engine stopped:
+
+```shell
+ddc exec dedalo ls -l /backups/db/          # pick the dump (newest last)
+ddc stop dedalo
+ddc run --rm -T dedalo bun scripts/restore.ts /backups/db/<file>.custom.backup
+ddc start dedalo
+```
+
+The door restores into a new database and swaps it in only when the whole restore succeeded. The previous database stays beside it as `<db>_pre_restore_<stamp>`. [Restore a backup](../administration/backup.md#restore-a-backup-for-the-work-system) explains what the door does; its `systemctl` commands are for a native host.
 
 ## Upgrading
 
@@ -561,7 +578,7 @@ The version is a release the code server lists — the [code update panel](../ad
 
 1. **Reads `.dedalo.env`** to know where the image comes from. If the file does not say, it prints the exact lines to add and stops (see [an installation from before the image pin](#an-installation-from-before-the-image-pin)).
 2. **Checks the version**: it must move forward from the pinned `DEDALO_VERSION`, and the running engine must agree it is the next step on the upgrade path. Versions are ordered as releases are: a prerelease comes before its release, so `7.0.0-beta.6` < `7.0.0-beta.7` < `7.0.0-rc.1` < `7.0.0` < `7.0.1`. A step back to an older `X.Y.Z` is always refused. The running engine checks the step from the version it calls itself: a later prerelease or the release of the same `X.Y.Z` is accepted, an earlier one refused, and another `X.Y.Z` must be the next one. An engine older than 7.0.0-beta.7 does not know prerelease versions: it is asked about the data version instead (`7.0.0-dev` for `7.0.1-beta.2`), and accepts the same `X.Y.Z` or the next one and refuses a skipped one. A step back within the same `X.Y.Z` crosses no database migration, and `--skip-version-check` waives it (see [a stack installed from a beta before 7.0.0-beta.7](#a-stack-installed-from-a-beta-before-700-beta7)).
-3. **Reads the stack file's service pins** — every `postgres`, `nginx`, `certbot`, `mariadb` and `pgvector` image pinned `name:version@sha256:…` — and compares each running service with its pin. A service that is not running (an optional profile) is left alone. For `postgres`, `mariadb` and `pgvector` the **major** of the pin must be the major running: a different one is refused here (*service_major_mismatch*), before anything changes, because a new major is [a migration, not an image update](#the-stack). A running container whose tag spells no major at all is refused the same way.
+3. **Reads the stack file's service pins** — every `postgres`, `nginx`, `certbot`, `mariadb` and `pgvector` image pinned `name:version@sha256:…` — and compares each running service with its pin. A service that is not running (an optional profile) is left alone. For `postgres`, `mariadb` and `pgvector` the **major** of the pin must be the major running: a different one is refused here (*service_major_mismatch*), before anything changes, because a new major is [a migration, not an image update](#the-stack). A running container whose tag spells no major at all is refused the same way. In build mode the pins read are **the release's**: checking the release out replaces the stack file, so the script reads the release commit's stack file when the checkout already has it, and reads it again right after the checkout, before building — a refusal there puts the previous checkout (and its stack file) back.
 4. **Takes a database backup** through the stack's `backup` service and checks it is readable (`/backups/db/<time>.<database>.postgresql_pre-image-update.custom.backup`). There is no update without it; `--no-backup` waives it, and is never the default.
 5. **Keeps the running image** under a `rollback-<time>` tag.
 6. **Gets the new image**: `pull` mode pulls `<DEDALO_IMAGE>:<version>` and, with `DEDALO_IMAGE_VERIFY=cosign`, refuses it unless the signature checks out; `build` mode checks out the release tag `v<version>` in this checkout (`v7.0.0-beta.7` for a prerelease) and builds it from a clean snapshot of that commit — the same build as the installer's, so the image holds committed files only and reports the release version, never `.dev`. The commit must **be** that release: a tag that is not annotated, or that names another version than the code declares, is refused before anything is built. To reach a prerelease's commit under another name, `--ref <git ref>` names what to check out; without it the build takes the prerelease's own tag. Local changes to tracked files are refused first (the checkout itself moves to the release); untracked files may stay, they never reach the image. A tree without git cannot be rebuilt: the script refuses and says so.
@@ -586,7 +603,7 @@ The script rolls back on its own only while the update is running. If a problem 
 1. **Make sure the old image is on this host.** `docker image ls <DEDALO_IMAGE>` lists it. If its version tag is gone, the last update kept it as `rollback-<time>`: `docker tag <DEDALO_IMAGE>:rollback-<time> <DEDALO_IMAGE>:<previous version>`. In `pull` mode you can also pull the previous version again.
 2. **Re-pin it**: set `DEDALO_VERSION=<previous version>` in `.dedalo.env`.
 3. **In `build` mode, return the checkout** to your branch (the script left it detached at `v<new version>`).
-4. **Restore the database only if the newer release migrated it** in a way the older one cannot read (its release notes say so), before the older engine starts on it: `ddc stop dedalo`, then restore the dump the update took with the engine's restore door, as in [restore a backup](../administration/backup.md#restore-a-backup-for-the-work-system). Everything recorded since that update is lost with it.
+4. **Restore the database only if the newer release migrated it** in a way the older one cannot read (its release notes say so), before the older engine starts on it: `ddc stop dedalo`, then restore the dump the update took (it is in `/backups/db`) with the engine's restore door, as in [Restoring a database dump in a container](#restoring-a-database-dump-in-a-container). Everything recorded since that update is lost with it.
 5. **Recreate the engine** — and only it and the backup service: `ddc up -d --no-build dedalo backup`.
 
 ### An installation from before the image pin

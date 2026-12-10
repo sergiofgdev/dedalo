@@ -255,6 +255,13 @@ const CENSUS: Readonly<Record<string, Readonly<Record<string, CensusRow>>>> = {
 			reason:
 				'a code-update data transform run by the updater as userId -1: the target section is DERIVED from the release’s portalize transform definition (repo-owned update catalog), never from a request.',
 		},
+		'src/core/update/transform/move_identification.ts#createReference': {
+			verdict: 'system',
+			binding: 'derived',
+			sectionArgs: ['hook.sectionTipo'],
+			reason:
+				'a code-update data transform run by the updater (RCX-148: the move’s provenance reference, created once per run when the release definition’s q is not found): the section is DERIVED from the release’s move definition hook (repo-owned update catalog), never from a request.',
+		},
 		'src/core/tools/import_execute.ts#createBulkProcessRecord': {
 			verdict: 'system',
 			binding: 'module-constant',
@@ -425,20 +432,24 @@ const CENSUS: Readonly<Record<string, Readonly<Record<string, CensusRow>>>> = {
 		'tools/tool_bibliography_acquisition/server/index.ts#commitOnePublication': {
 			verdict: 'tool-gated',
 			binding: 'module-constant',
-			sectionArgs: ['PUBLICATION_TIPO'],
+			sectionArgs: ['T().publication'],
 			evidence: [
 				{
 					file: 'test/unit/authz_door_matrix_native.test.ts',
 					contains: '[`tool:${ACQ_BIBLIOGRAPHY}:commit_publications`]',
 				},
+				{
+					file: 'test/unit/tool_bibliography_acquisition_commit_native.test.ts',
+					contains: 'seam scope: a non-scratch, non-shipped target is refused before the work runs',
+				},
 			],
 			reason:
-				'commit_publications, `targets` kind: the publication section is the module constant PUBLICATION_TIPO, a declared target authorized at level 2 before the handler runs.',
+				'commit_publications, `targets` kind: the publication section is T().publication — the tool’s fixed bibliography target (lib/domain/targets.ts; the test seam may rebind it only to the shipped tipo or a zz scratch tipo); every declared target is authorized at level 2 before the handler runs.',
 		},
 		'tools/tool_bibliography_acquisition/server/index.ts#findOrCreatePerson': {
 			verdict: 'tool-gated',
 			binding: 'module-constant',
-			sectionArgs: ['PEOPLE_SECTION_TIPO'],
+			sectionArgs: ['T().peopleSection'],
 			evidence: [
 				{
 					file: 'test/unit/authz_door_matrix_native.test.ts',
@@ -446,12 +457,12 @@ const CENSUS: Readonly<Record<string, Readonly<Record<string, CensusRow>>>> = {
 				},
 			],
 			reason:
-				'commit_publications’ People authority: the module constant PEOPLE_SECTION_TIPO, a declared target of the `targets` kind (level 2).',
+				'commit_publications’ People authority: T().peopleSection, a fixed declared target of the `targets` kind (level 2), never named by the payload.',
 		},
 		'tools/tool_bibliography_acquisition/server/index.ts#findOrCreateSeries': {
 			verdict: 'tool-gated',
 			binding: 'module-constant',
-			sectionArgs: ['SERIES_SECTION_TIPO'],
+			sectionArgs: ['T().seriesSection'],
 			evidence: [
 				{
 					file: 'test/unit/authz_door_matrix_native.test.ts',
@@ -459,7 +470,7 @@ const CENSUS: Readonly<Record<string, Readonly<Record<string, CensusRow>>>> = {
 				},
 			],
 			reason:
-				'commit_publications’ Series authority: the module constant SERIES_SECTION_TIPO, a declared target of the `targets` kind (level 2).',
+				'commit_publications’ Series authority: T().seriesSection, a fixed declared target of the `targets` kind (level 2), never named by the payload.',
 		},
 
 		// --- PENDING ------------------------------------------------------------

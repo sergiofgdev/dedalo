@@ -60,14 +60,18 @@ Each problem `type` maps to a fixed status and title:
 
 | Status | `type` (suffix of `…/problems/`) | `title` | When |
 |--------|----------------------------------|---------|------|
-| `400` | `validation-error` | Validation Error | Invalid query/body parameters: bad operator, unknown sort field, out-of-range `limit`, malformed `resolve_relations` JSON, etc. |
+| `400` | `validation-error` | Validation Error | Invalid query/body parameters: bad operator, unknown column in `fields`/`filter`/`sort` (carries `unknown_columns` and `valid_columns`, see [querying.md](querying.md#unknown-columns)), out-of-range `limit`, malformed `resolve_relations` JSON, a resolve target table that does not exist, an unknown search/fragments `column` or an omitted one on a table with several FULLTEXT columns (both carry `fulltext_columns`), etc. |
 | `401` | `unauthorized` | Unauthorized | Missing or invalid `X-API-Key` — only when `API_KEYS` is configured. |
 | `404` | `not-found` | Not Found | Unknown database, table, record, or route. |
 | `405` | `method-not-allowed` | Method Not Allowed | Wrong HTTP method for an existing path. Includes an `Allow` header. |
 | `429` | `rate-limit-exceeded` | Too Many Requests | Per-IP rate limit exceeded. |
 | `429` | `request-budget-exceeded` | Request Budget Exceeded | One request asked for more database statements than its budget allows (page size × resolve keys × related rows × depth). See the DoS bounds in [security.md](security.md). |
+| `413` | `response-too-large` | Response Too Large | One request read more rows or data than one response may carry (20,000 rows / ~32 MB, a `/batch` envelope and an MCP `POST` sharing one allowance). Refused before the body is built; ask with `fields`, a smaller `limit` or fewer resolve keys. See [security.md](security.md). |
+| `422` | `fulltext-not-configured` | Fulltext Not Configured | Search or text fragments named no `column` and the table has none to default to (no single-column FULLTEXT index). Carries a `table` member. See [search_and_fragments.md](search_and_fragments.md#which-column). |
 | `500` | `internal-error` | Internal Server Error | Unexpected server-side failure. |
-| `504` | `timeout` | Gateway Timeout | Request exceeded `REQUEST_TIMEOUT_MS`. |
+| `501` | `av-not-configured` | AV Not Configured | An AV endpoint (`av-fragments`, `av-indexation-fragment`) on a database without the audiovisual table or its transcription column (`AV_MEDIA_TABLE`, `AV_TRANSCRIPTION_COLUMN`). Carries `media_table` and `transcription_column`. See [search_and_fragments.md](search_and_fragments.md#audiovisual-fragments). |
+| `500` | `relation-resolution-failed` | Relation Resolution Failed | A `resolve_relations` / `resolve_inverse_relations` read failed on an existing table. Carries a `relation` member `{path, target}`; `detail` is `Could not resolve "<path>" → "<target>"`, the database error is logged, never returned. The request fails rather than answering with the cell unresolved. See [querying.md](querying.md#when-resolution-fails). |
+| `504` | `timeout` | Gateway Timeout | Request exceeded `REQUEST_TIMEOUT_MS`, or a database statement exceeded its time limit (`DB_STATEMENT_TIMEOUT_MS`). |
 
 !!! note "401 only when keys are configured"
     Authentication is optional. When `API_KEYS` is empty the API is open and never returns `401`. When keys are set, a missing key yields `detail: "Missing API key. Provide X-API-Key header."` and a wrong key yields `detail: "Invalid API key"`.
@@ -127,7 +131,7 @@ If no route matches the path at all, the API raises `404 Not Found` (`Route not 
 
 ## Caching — `Cache-Control`, weak `ETag`, and `304`
 
-Every cacheable response — a `GET` returning `200` with a JSON, YAML, or HTML body — receives three headers: `Cache-Control`, a weak `ETag`, and `Vary: Accept-Encoding`. The `/health` and MCP endpoints are explicitly excluded and never cached.
+Every cacheable response — a `GET` returning `200` with a JSON, YAML, or HTML body — receives three headers: `Cache-Control`, a weak `ETag`, and `Vary: Accept-Encoding` (plus `X-API-Key` when keys are configured, see below). The `/health` and MCP endpoints are explicitly excluded and never cached.
 
 ```bash
 curl -s -i "http://localhost:3100/publication/server_api/v2/dedalo_web/tables" | grep -iE '^(cache-control|etag|vary):'
@@ -141,10 +145,12 @@ Vary: Accept-Encoding
 
 `Cache-Control` is driven by `CACHE_MAX_AGE` (default `60` seconds). Setting it to `0` switches the directive to `no-cache`:
 
-| `CACHE_MAX_AGE` | `Cache-Control` value |
-|-----------------|-----------------------|
-| `> 0` | `public, max-age=<CACHE_MAX_AGE>` |
-| `0` | `no-cache` |
+| `CACHE_MAX_AGE` | `Cache-Control` (open API) | `Cache-Control` (`API_KEYS` set) |
+|-----------------|----------------------------|----------------------------------|
+| `> 0` | `public, max-age=<CACHE_MAX_AGE>` | `private, max-age=<CACHE_MAX_AGE>` |
+| `0` | `no-cache` | `private, no-cache` |
+
+When `API_KEYS` is set, a response belongs to the client that presented the key, not to the public. A CDN or a reverse-proxy cache treats `X-API-Key` as an ordinary header, not as `Authorization`, so `public` would let it hand a keyed answer to a client without a key. A keyed deployment therefore answers `private`: only the client's own cache may store the response, and `ETag` revalidation keeps working. `Vary` also names the key, `Vary: Accept-Encoding, X-API-Key`, so a cache never reuses the answer to one key for a request with another key, or with none.
 
 The `ETag` is **weak** (`W/"…"`), a hash of the response body. It is weak by design because the outer compression layer changes the exact bytes per content-encoding while the resource stays semantically identical.
 
@@ -193,9 +199,9 @@ Link presence rules:
 !!! tip "Pair with `count=true` for exact navigation"
     Without `count=true` the `next` link is best-effort: a final page that happens to contain exactly `limit` rows still advertises a `next` link that resolves to an empty page. Request `count=true` when you need `pagination.total` and precise end-of-list detection.
 
-## Response timing — `meta.response_time_ms` and `X-Response-Time`
+## Response timing — `X-Response-Time`
 
-Every JSON success response (`200` with `application/json`) reports the total server processing time, in milliseconds, in two places: the `X-Response-Time` header and a `response_time_ms` key merged into the body's `meta` object.
+Every response reports the total server processing time, in milliseconds rounded to two decimals, in the `X-Response-Time` header.
 
 ```bash
 curl -s -i "http://localhost:3100/publication/server_api/v2/dedalo_web/tables/interview/records?limit=2" \
@@ -206,18 +212,7 @@ curl -s -i "http://localhost:3100/publication/server_api/v2/dedalo_web/tables/in
 X-Response-Time: 4.21ms
 ```
 
-```json
-{
-  "data": [ { "section_id": 1, "lang": "lg-eng", "code": "OH-001" } ],
-  "pagination": { "limit": 2, "offset": 0 },
-  "meta": { "response_time_ms": 4.21 }
-}
-```
-
-The value is rounded to two decimals. If the body already has a `meta` object its keys are preserved and `response_time_ms` is added alongside them; if there is no `meta` object one is created.
-
-!!! note "Timing is excluded from the ETag"
-    The timing middleware runs **outside** the caching layer, so the (necessarily varying) `response_time_ms` value is injected after the `ETag` is computed. The weak ETag therefore stays stable across identical requests and conditional revalidation (`If-None-Match` → `304`) keeps working even though the timing differs every time.
+The body is never rewritten to carry it. Until 2026-11-30 the same value was also merged into JSON success bodies as `meta.response_time_ms`; that meant reading, parsing and re-serialising every JSON body once more only to add one number, which for a large page was hundreds of megabytes of extra copies. The header carries the same number, and what the handler serialised is now exactly what the client receives. A client that read `meta.response_time_ms` reads the header instead.
 
 ## Compression — gzip for bodies ≥ 1 KB
 

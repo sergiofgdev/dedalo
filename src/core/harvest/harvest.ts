@@ -88,6 +88,7 @@ import {
 	INTERACTIVE_MAX_TIMEOUT_MS,
 	type InteractiveAddressFrom,
 } from './interactive_limits.ts';
+import { metaCharset } from './meta_charset.ts';
 import type { LimiterDeps } from './origin_limiter.ts';
 import {
 	acquireTurn,
@@ -98,6 +99,7 @@ import {
 } from './pacing.ts';
 import { harvestRefused, harvestTooLarge, siteOf, unexpectedType } from './refusals.ts';
 import { assertRobotsAllow, type RobotsPolicy } from './robots.ts';
+import { checkedDeps } from './transport_arming.ts';
 
 export type { HarvestHosts } from './follow.ts';
 export { HARVEST_USER_AGENT } from './identity.ts';
@@ -438,8 +440,10 @@ export async function harvestFetch(
 	request: HarvestRequest,
 	deps: HarvestDeps = {},
 ): Promise<HarvestResponse> {
+	// the RAW deps: `in` walks the prototype chain, which the snapshot does not carry
 	assertNoProfileSelector(request, deps);
-	return harvestWith(DEFAULT_PROFILE, request, deps);
+	const checked = checkedDeps(deps);
+	return harvestWith(DEFAULT_PROFILE, request, checked);
 }
 
 /** The one pipeline both profiles run: the plan, the options, the vetted loop, the answer. */
@@ -702,6 +706,7 @@ export async function interactiveFetch(
 	request: InteractiveRequest,
 	deps: InteractiveDeps = {},
 ): Promise<HarvestResponse> {
+	const checked = checkedDeps(deps);
 	assertStoppable();
 	const addressFrom = interactiveAddressFrom(request.addressFrom);
 	const holder = interactiveHolder(request.holder);
@@ -717,9 +722,9 @@ export async function interactiveFetch(
 		callerHeaders: INTERACTIVE_CALLER_HEADERS,
 		defaultPortsOnly: true,
 		userAgent: installationUserAgent,
-		gate: () => interactiveGate(minIntervalMs, addressFrom, holder, deps),
+		gate: () => interactiveGate(minIntervalMs, addressFrom, holder, checked),
 	});
-	return harvestWith(profile, interactiveAsHarvest(request), deps);
+	return harvestWith(profile, interactiveAsHarvest(request), checked);
 }
 
 /** A request someone waits for must be stoppable: no ambient job signal is a defect in the route. */
@@ -734,7 +739,6 @@ function assertStoppable(): void {
 /** A charset label as the three declaration forms spell it. */
 const CHARSET_LABEL = '([\\w.:-]+)';
 const HEADER_CHARSET = new RegExp(`charset=["']?${CHARSET_LABEL}`, 'i');
-const META_CHARSET = new RegExp(`<meta[^>]+charset=["']?${CHARSET_LABEL}`, 'i');
 const XML_ENCODING = new RegExp(`^\\s*<\\?xml[^>]+encoding=["']${CHARSET_LABEL}`, 'i');
 
 /**
@@ -754,5 +758,5 @@ export function decodeBody(bytes: Uint8Array, contentType: string): string {
 
 function sniffCharset(bytes: Uint8Array): string | undefined {
 	const head = new TextDecoder('latin1').decode(bytes.subarray(0, 1024));
-	return XML_ENCODING.exec(head)?.[1] ?? META_CHARSET.exec(head)?.[1];
+	return XML_ENCODING.exec(head)?.[1] ?? metaCharset(head);
 }

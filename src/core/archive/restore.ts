@@ -32,16 +32,40 @@
  * component chokepoint by design (it carries every column at once), so — like
  * the duplicate and create doors — it declares the post-write obligations for
  * itself through `afterRecordWrite`: the save event (tool/context caches), the
- * security reaction (a restored users/profiles row is judged like a save) and
- * the RAG index event (a restored record must reach the vector store like any
- * other). Pinned by write_obligations_tripwire.
+ * security reaction (a restored users/profiles row is judged like a save), the
+ * RAG index event (a restored record must reach the vector store like any
+ * other) and the observer cascade (restoredObservation: a birth or a replace,
+ * so the records observing a restored one are recomputed). Pinned by
+ * write_obligations_tripwire.
+ *
+ * A USERS ROW IS JUDGED LIKE A SAVE (RC-delta residual, round 4;
+ * WC-2026-11-28-username-unique-on-save addendum). The verbatim passthrough
+ * never reaches record_write's persist* entries, so the chokepoint's two
+ * users-row rules are asked HERE, by the row write itself, with the same
+ * exported verdicts: §3l (username_rule.ts assertUsernamesFree — the dd132
+ * names each archived row ADDS against its LIVE row, judged on the FINAL image:
+ * every row of the section is written first, then every added name's claim
+ * lock is taken, sorted, and each is probed against the now-final rows — so a
+ * consistent swap or move of names lands, while a restore can make no
+ * collision at rest, nor can two rows of one archive) and §3j
+ * (root_password_guard.ts refuseRootPasswordWrite — per row, before it lands:
+ * an archived row of root, dd128/-1, whose dd133 differs from the live one).
+ * Refused with the rule's own typed error (`resource.conflict` /
+ * `record.root_password_write_refused`) inside the rows' transaction: no row
+ * is written. Gate: test/unit/archive_restore_username_rule_native.test.ts.
  *
  * REFUSES BEFORE IT WRITES. Everything that can be checked is checked first —
- * digests, the ontology conflict set, the existing-record set, the media
- * target set, and every locator's resolution — and the refusal names what it
- * found. (One check runs at the head of the ontology transaction instead, under
+ * digests, the security sections the operator did not name, the media paths
+ * that are no record's file, the ontology conflict set, the existing-record set,
+ * the media target set, and every locator's resolution — and the refusal names
+ * what it found. (One check runs at the head of the ontology transaction instead, under
  * the projection lock and before its first write — the derived-tld refusal
- * above: it must see the destination as the lock orders it.) Then the
+ * above: it must see the destination as the lock orders it — one right after
+ * the ontology commit, before any row or file: every media path must be one the
+ * media grammar derives for its own archived record, which needs the restored
+ * nodes (RCX-185, refuseUnderivedMediaPaths) — and the users-row
+ * rules run inside the rows' transaction (§3j per dd128 row, §3l once the
+ * section's rows are written), so a refusal there rolls every row back.) Then the
  * ontology and the rows (+ the audit stamp) are written; the
  * media copies follow the commit, since the filesystem cannot join it and a
  * half-copied media tree is repairable by re-running the restore, whereas
@@ -81,23 +105,45 @@ import {
 	MATRIX_JSONB_COLUMNS,
 	type MatrixJsonbColumn,
 	readExistingSectionIds,
+	readMatrixRecord,
 } from '../db/matrix.ts';
 import {
 	insertMatrixRecordWithExplicitId,
+	lockMatrixRowsForUpdate,
 	type MatrixWriteValues,
 	updateMatrixRecord,
 } from '../db/matrix_write.ts';
-import { withTransaction } from '../db/postgres.ts';
+import { acquireValueClaimLock, withTransaction } from '../db/postgres.ts';
 import { openEpochIfReborn } from '../db/record_generation.ts';
 import { recordTimeMachine } from '../db/time_machine.ts';
 import { DedaloError } from '../errors/dedalo_error.ts';
 import { MEDIA_DIR_MODE } from '../install/media_tree.ts';
+import { deriveSectionMediaPaths } from '../media/file_ops.ts';
 import { absoluteFromRelative } from '../media/path.ts';
 import { clearOntologyDerivedCaches } from '../ontology/cache_invalidation.ts';
 import { tldHasSourceRecords } from '../ontology/ontology_state.ts';
 import { getMatrixTableFromTipo } from '../ontology/resolver.ts';
 import { getTldFromTipo } from '../ontology/tld.ts';
-import { afterRecordWrite } from '../section_record/record_write.ts';
+import type { KeyChange, ObservedDeclaration } from '../section_record/obligation_ledger.ts';
+import {
+	afterRecordWrite,
+	pinCoveredObserverSlots,
+	rederiveHiIndex,
+	wholeRowCoveredSlots,
+} from '../section_record/record_write.ts';
+import {
+	assertUsernamesFree,
+	USERNAME_COMPONENT,
+	USERS_SECTION_TIPO,
+	usernameItemsOfColumns,
+	usernamesOf,
+} from '../section_record/username_rule.ts';
+import { PROFILES_SECTION_TIPO } from '../security/revocation.ts';
+import {
+	isRootUserRecord,
+	ROOT_PASSWORD_COMPONENT,
+	refuseRootPasswordWrite,
+} from '../security/root_password_guard.ts';
 import {
 	type ArchiveAddress,
 	type ArchiveManifest,
@@ -127,6 +173,13 @@ export interface RestoreOptions {
 	onOntologyConflict?: 'refuse' | 'overwrite';
 	/** A media file that exists with different bytes: refuse (default) or overwrite. */
 	onExistingMedia?: 'refuse' | 'overwrite';
+	/**
+	 * The SECURITY sections (SECURITY_SECTIONS: users, profiles) this restore may
+	 * write, each named by the operator. An archive carrying one that is not named
+	 * is refused before anything is written (RCX-185): a users or profiles row is
+	 * an account or a grant, never a side effect of moving records.
+	 */
+	securitySections?: readonly string[];
 	/** Scratch-root seam (gates); production omits it. */
 	mediaRoot?: string;
 }
@@ -426,6 +479,128 @@ interface MediaCopy {
 	overwrite: boolean;
 }
 
+/**
+ * THE SECURITY SECTIONS (RCX-185): users (accounts, password hashes, profile
+ * links) and profiles (grants). A restore writes every section its manifest
+ * names, and the manifest is untrusted input — so these are written only when
+ * the operator names them (`securitySections`, CLI `--security-sections`).
+ */
+export const SECURITY_SECTIONS: readonly string[] = Object.freeze([
+	USERS_SECTION_TIPO,
+	PROFILES_SECTION_TIPO,
+]);
+
+/** Refuse an archived security section the operator did not name. Plan time. */
+function refuseUnnamedSecuritySections(manifest: ArchiveManifest, options: RestoreOptions): void {
+	const named = new Set(options.securitySections ?? []);
+	for (const section of manifest.sections) {
+		if (!SECURITY_SECTIONS.includes(section.section_tipo) || named.has(section.section_tipo)) {
+			continue;
+		}
+		refuse(
+			`the archive carries the security section '${section.section_tipo}' (users / profiles: accounts and grants) — restored only when named (pass securitySections:['${section.section_tipo}'], CLI --security-sections ${section.section_tipo})`,
+			{ section_tipo: section.section_tipo },
+		);
+	}
+}
+
+/**
+ * STRUCTURAL media-path refusal (RCX-185), at plan time, before anything is
+ * written. A record's media file always lives in a media-type folder, never at
+ * the media root, and never under a dot segment — so a manifest path at the root
+ * (the generated web-server rule files) or through a dot segment (the
+ * `.publication/` access-control marker store, `.htaccess`, the test-media
+ * marker) is no record's file; and a file must be owned by a record the archive
+ * carries. The full ownership check needs the restored ontology and runs right
+ * after it ({@link refuseUnderivedMediaPaths}).
+ */
+function refuseUnownedMediaClaims(
+	manifest: ArchiveManifest,
+	recordsBySection: RecordsBySection,
+): void {
+	const archived = archivedIdsOf(recordsBySection);
+	for (const file of manifest.media.files) {
+		const segments = file.path.split('/').filter((segment) => segment !== '');
+		if (segments.length < 2 || segments.some((segment) => segment.startsWith('.'))) {
+			refuse(
+				`media path ${JSON.stringify(file.path)} is no record's file: a media file lives in a media-type folder, never at the media root nor under a dot segment (the access-control marker store, web-server rule files)`,
+				{ path: file.path.slice(0, 200) },
+			);
+		}
+		if (!archived.get(file.section_tipo)?.has(file.section_id)) {
+			refuse(
+				`media path ${JSON.stringify(file.path)} names the owner ${file.section_tipo}/${String(file.section_id)}, which is not a record of this archive`,
+				{ path: file.path.slice(0, 200), section_tipo: String(file.section_tipo) },
+			);
+		}
+	}
+}
+
+/**
+ * THE OWNERSHIP CHECK (RCX-185): every manifest media path must be one the
+ * engine's media grammar DERIVES for its own archived record
+ * (deriveSectionMediaPaths over that record's media column — the walk the
+ * extraction listed it with), resolved against the DESTINATION's ontology. Runs
+ * after the ontology commit (the grammar needs the component and section nodes,
+ * which may arrive with the archive) and BEFORE any row or file is written.
+ */
+async function refuseUnderivedMediaPaths(
+	manifest: ArchiveManifest,
+	recordsBySection: RecordsBySection,
+	mediaRoot: string | undefined,
+): Promise<void> {
+	const derivedByOwner = new Map<string, Set<string>>();
+	// One index of the archived lines (never a scan per owner: an archive holds ~10^6 records).
+	const lineByOwner = new Map<string, ArchiveRecordLine>();
+	for (const [tipo, lines] of recordsBySection) {
+		for (const line of lines) lineByOwner.set(`${tipo}/${String(line.section_id)}`, line);
+	}
+	for (const file of manifest.media.files) {
+		const owner = `${file.section_tipo}/${String(file.section_id)}`;
+		let derived = derivedByOwner.get(owner);
+		if (derived === undefined) {
+			derived = await derivedPathsOf(file, lineByOwner.get(owner), mediaRoot);
+			derivedByOwner.set(owner, derived);
+		}
+		if (!derived.has(absoluteFromRelative(file.path, mediaRoot))) {
+			refuseAfterOntology(
+				`media path ${JSON.stringify(file.path)} is not a path the media grammar derives for its record ${owner}`,
+				{ path: file.path.slice(0, 200), owner },
+			);
+		}
+	}
+}
+
+/** The derived media paths of one archived record (its own columns as the snapshot). */
+async function derivedPathsOf(
+	file: { section_tipo: string; section_id: number },
+	line: ArchiveRecordLine | undefined,
+	mediaRoot: string | undefined,
+): Promise<Set<string>> {
+	const snapshot = line === undefined ? {} : snapshotOf(line.columns);
+	const outcome = await deriveSectionMediaPaths(
+		file.section_tipo,
+		file.section_id,
+		bagOf(snapshot.media) as Record<string, unknown[]>,
+		{ mediaRoot, snapshot },
+	);
+	if (outcome.errors.length > 0) {
+		refuseAfterOntology(
+			`the media of ${file.section_tipo}/${String(file.section_id)} cannot be derived: ${outcome.errors.join('; ')}`,
+			{ section_tipo: file.section_tipo, section_id: file.section_id },
+		);
+	}
+	return new Set(outcome.files);
+}
+
+/** A refusal after the ontology commit: no record and no media file was written. */
+function refuseAfterOntology(message: string, coordinates: Record<string, string | number>): never {
+	throw new DedaloError('archive.refused', {
+		message: `archive restore REFUSED: ${message}. No record and no media file was written (the ontology subtree, inert without records, was committed and is re-runnable).`,
+		coordinates,
+	});
+}
+
 function planMedia(
 	manifest: ArchiveManifest,
 	options: RestoreOptions,
@@ -509,6 +684,15 @@ interface RowWriteContext {
 	userId: number;
 	timestamp: string;
 	outcome: RestoreOutcome;
+	/** §3l — the section's username claims, judged once its rows are all written. */
+	claims: UsernameClaim[];
+}
+
+/** One restored dd128 row's dd132: what it writes and what its live row stored. */
+interface UsernameClaim {
+	target: { table: string; sectionTipo: string; sectionId: number };
+	written: unknown;
+	stored: unknown;
 }
 
 /**
@@ -517,8 +701,7 @@ interface RowWriteContext {
  * passthrough —, stamp the audit row, declare the write obligations.
  */
 async function writeRecordRow(line: ArchiveRecordLine, ctx: RowWriteContext): Promise<void> {
-	const values: MatrixWriteValues = {};
-	for (const column of MATRIX_JSONB_COLUMNS) values[column] = line.columns[column] ?? null;
+	const values = verbatimValues(line);
 	if (ctx.existing.has(line.section_id)) {
 		ctx.outcome.records.overwritten += 1;
 	} else {
@@ -532,10 +715,20 @@ async function writeRecordRow(line: ArchiveRecordLine, ctx: RowWriteContext): Pr
 		await openEpochIfReborn(ctx.sectionTipo, line.section_id);
 		ctx.outcome.records.inserted += 1;
 	}
+	// THE BEFORE-IMAGE OF AN OVERWRITE IS READ UNDER THE ROW'S WRITER LOCK — every
+	// section, not only users (W5 review G): read unlocked, a save committing
+	// between the read and the write was absent from the image, so the key it
+	// removed was never declared removed and its observers kept the phantom. A
+	// birth holds the insert's own lock and has no before-image (null).
+	const target = { table: ctx.table, sectionTipo: ctx.sectionTipo, sectionId: line.section_id };
+	const live = ctx.existing.has(line.section_id) ? await liveColumnsLocked(target) : null;
+	await judgeUsersRow(line, ctx, live ?? {});
+	const snapshot = snapshotOf(line.columns);
+	const covered = await restoredCoveredSlots(ctx.sectionTipo, snapshot, live);
+	await keepLiveCoveredUnits(values, snapshot, live, covered);
 	await updateMatrixRecord(ctx.table, ctx.sectionTipo, line.section_id, values, {
 		rawTextPassthrough: true,
 	});
-	const snapshot = snapshotOf(line.columns);
 	await recordTimeMachine(
 		{
 			sectionTipo: ctx.sectionTipo,
@@ -553,12 +746,197 @@ async function writeRecordRow(line: ArchiveRecordLine, ctx: RowWriteContext): Pr
 			door: 'restoreArchive',
 			touchedKeys: touchedKeysOf(snapshot),
 			rag: 'index',
-			observed: {
-				kind: 'none',
-				reason: 'PENDING: archive restore → persistRecordColumns/persistRecordBirth (owner step)',
-			},
+			observed: restoredObservation(snapshot, live, ctx.userId, covered),
 		},
 	);
+}
+
+/** The archived row's columns, bound verbatim (the lossless passthrough); absent = SQL NULL. */
+function verbatimValues(line: ArchiveRecordLine): MatrixWriteValues {
+	const values: MatrixWriteValues = {};
+	for (const column of MATRIX_JSONB_COLUMNS) values[column] = line.columns[column] ?? null;
+	return values;
+}
+
+/**
+ * AN OVERWRITE KEEPS THE LIVE COVERED UNITS (W5 review 3 #1) — the chokepoint
+ * replace's own law (record_write.ts pinCoveredObserverSlots): the archive's
+ * mirror is whoever referenced the record THEN. Bound verbatim, the post-COMMIT
+ * recompute read the ARCHIVE bag as `existing`, so its hop announced no removal
+ * (live {A,B} -> archive {A}: B stayed in every mirror-of-mirror) and a phantom
+ * referencer was served until the drain. Pinned, `existing` is the live unit
+ * (main AND frames) and the recompute's hop carries the true drop; the `_hi`
+ * index is re-derived with it. In place on `values` (relation + relation_search
+ * bound parsed, no longer verbatim) and `snapshot` (the TM row records the bytes
+ * stored). A birth has no live unit (null): untouched.
+ */
+async function keepLiveCoveredUnits(
+	values: MatrixWriteValues,
+	snapshot: Record<string, unknown>,
+	live: Record<string, unknown> | null,
+	covered: readonly string[],
+): Promise<void> {
+	if (live === null || covered.length === 0) return;
+	values.relation = snapshot.relation ?? null;
+	values.relation_search = snapshot.relation_search ?? null;
+	await pinCoveredObserverSlots(values, bagOf(live.relation));
+	// THE PAIR (W5 review 4 #1/#2): the `_hi` index is derived from the value in
+	// the SAME write — the chokepoint replace re-derives after its pin
+	// (persistRecordColumns). Pinned without it, the index stayed the archive's
+	// while the value was the live one, and the no-drift recompute never repaired it.
+	await rederiveHiIndex(values, live);
+	snapshot.relation = values.relation;
+	snapshot.relation_search = values.relation_search;
+}
+
+/**
+ * WHAT A RESTORED ROW CHANGED, for the observer cascade (RCX-052,
+ * WC-2026-11-30-archive-restore-observed): the records that observe the restored
+ * one — a mirror, an info widget, a copy law in a destination record that is
+ * not in the archive — are recomputed exactly as after the Time Machine's
+ * whole-record restore. A new row is a BIRTH of the archived columns (verbatim:
+ * the restore keeps the archive's own stamps); an overwritten row a REPLACE,
+ * each key's before (the live row) against its after (the archive). The row's
+ * own bytes stay the archive's: nothing here rewrites them.
+ */
+function restoredObservation(
+	snapshot: Record<string, unknown>,
+	live: Record<string, unknown> | null,
+	actor: number,
+	covered: readonly string[],
+): ObservedDeclaration {
+	const now = new Date();
+	const selfRecompute = [...covered];
+	if (live === null) {
+		return { kind: 'birth', columns: snapshot, selfRecompute, verbatim: true, actor, now };
+	}
+	const derived = new Set(covered);
+	return {
+		kind: 'replace',
+		changes: restoredKeyChanges(snapshot, live).filter((change) => !derived.has(change.tipo)),
+		selfRecompute,
+		actor,
+		now,
+	};
+}
+
+/**
+ * THE COVERED OBSERVER SLOTS of a restored row (W5 review H): a mirror is DERIVED
+ * state — the archive's copy is whoever referenced the record THEN, and an
+ * overwrite's live copy is not the restore's to declare either. Every covered
+ * slot either image carries, plus every one the section declares (the
+ * chokepoint birth's own set — record_write.ts wholeRowCoveredSlots), is
+ * recomputed from truth after COMMIT (selfRecompute) and never declared as an
+ * edge: propagated, a phantom referencer would reach the mirror's own observers
+ * as truth.
+ */
+async function restoredCoveredSlots(
+	sectionTipo: string,
+	snapshot: Record<string, unknown>,
+	live: Record<string, unknown> | null,
+): Promise<string[]> {
+	return wholeRowCoveredSlots(sectionTipo, {
+		...bagOf(live?.relation),
+		...bagOf(snapshot.relation),
+	});
+}
+
+/** Every key of every value column, before (live) and after (archive); derived columns skipped. */
+function restoredKeyChanges(
+	snapshot: Record<string, unknown>,
+	live: Record<string, unknown>,
+): KeyChange[] {
+	const changes: KeyChange[] = [];
+	for (const column of MATRIX_JSONB_COLUMNS) {
+		if (column === 'relation_search' || column === 'meta' || column === 'data') continue;
+		const before = bagOf(live[column]);
+		const after = bagOf(snapshot[column]);
+		for (const tipo of new Set([...Object.keys(before), ...Object.keys(after)])) {
+			changes.push({ column, tipo, before: itemsOf(before[tipo]), after: itemsOf(after[tipo]) });
+		}
+	}
+	return changes;
+}
+
+function bagOf(value: unknown): Record<string, unknown> {
+	return value !== null && typeof value === 'object' && !Array.isArray(value)
+		? (value as Record<string, unknown>)
+		: {};
+}
+
+function itemsOf(value: unknown): unknown[] {
+	return Array.isArray(value) ? value : [];
+}
+
+/**
+ * The save chokepoint's users-row rules, asked of a restored dd128 row (see A
+ * USERS ROW IS JUDGED LIKE A SAVE above). Runs after the row is minted (a birth
+ * holds the insert's lock) or locked (an overwrite), before its columns land;
+ * the live image is the stored row ({} for a birth). §3j is judged HERE, per
+ * row; §3l only RECORDS the claim — the names are judged against the FINAL
+ * image once every row of the section is written ({@link assertFinalUsernamesFree}).
+ * Every other section: nothing.
+ */
+async function judgeUsersRow(
+	line: ArchiveRecordLine,
+	ctx: RowWriteContext,
+	live: Record<string, unknown>,
+): Promise<void> {
+	if (ctx.sectionTipo !== USERS_SECTION_TIPO) return;
+	const target = { table: ctx.table, sectionTipo: ctx.sectionTipo, sectionId: line.section_id };
+	const image = { string: parseColumn(line.columns.string) };
+	// §3j — root's password is never written by a restore (the operator CLI owns it).
+	if (isRootUserRecord(target.sectionTipo, target.sectionId)) {
+		const changed = passwordOf(image) !== passwordOf(live) ? [ROOT_PASSWORD_COMPONENT] : [];
+		refuseRootPasswordWrite(target, changed, 'restoreArchive');
+	}
+	ctx.claims.push({
+		target,
+		written: usernameItemsOfColumns(image),
+		stored: usernameItemsOfColumns(live),
+	});
+}
+
+/**
+ * §3l on the FINAL image. A per-row verdict judged each row against a
+ * half-written section, so a consistent archive that swaps or moves names
+ * (5:X/6:Y → 5:Y/6:X) was always refused. Now every row is written first; then
+ * the claim lock of every name ANY row adds is taken, sorted, across the whole
+ * section (no two restores wait in a cycle — gate U6); then each row's added names are
+ * probed by the save rule itself (assertUsernamesFree — its own re-acquire of a
+ * held transaction-scoped advisory lock is immediate) against the now-final
+ * rows, the claimant excluded. Two rows claiming one name see each other. A
+ * refusal rolls the whole transaction back.
+ */
+async function assertFinalUsernamesFree(claims: readonly UsernameClaim[]): Promise<void> {
+	const added = new Set<string>();
+	for (const claim of claims) {
+		const kept = new Set(usernamesOf(claim.stored));
+		for (const name of usernamesOf(claim.written)) if (!kept.has(name)) added.add(name);
+	}
+	for (const name of [...added].sort()) {
+		await acquireValueClaimLock(USERS_SECTION_TIPO, USERNAME_COMPONENT, name);
+	}
+	for (const claim of claims) {
+		await assertUsernamesFree(claim.target, claim.written, claim.stored, 'restoreArchive');
+	}
+}
+
+/** The stored columns of an overwritten row, read under its writer lock. */
+async function liveColumnsLocked(target: {
+	table: string;
+	sectionTipo: string;
+	sectionId: number;
+}): Promise<Record<string, unknown>> {
+	await lockMatrixRowsForUpdate([target]);
+	const record = await readMatrixRecord(target.table, target.sectionTipo, target.sectionId);
+	return (record?.columns ?? {}) as Record<string, unknown>;
+}
+
+/** dd133 of a columns image as comparable text (absent → 'null'). */
+function passwordOf(columns: Record<string, unknown>): string {
+	const bag = columns.string as Record<string, unknown> | null | undefined;
+	return JSON.stringify(bag?.[ROOT_PASSWORD_COMPONENT] ?? null);
 }
 
 /**
@@ -569,7 +947,7 @@ async function writeRecordRow(line: ArchiveRecordLine, ctx: RowWriteContext): Pr
 async function writeSectionRows(
 	section: ArchiveSection,
 	lines: ArchiveRecordLine[],
-	ctx: Omit<RowWriteContext, 'table' | 'sectionTipo'>,
+	ctx: Omit<RowWriteContext, 'table' | 'sectionTipo' | 'claims'>,
 ): Promise<void> {
 	const table = await getMatrixTableFromTipo(section.section_tipo);
 	if (table === null) {
@@ -580,9 +958,11 @@ async function writeSectionRows(
 			},
 		);
 	}
+	const claims: UsernameClaim[] = [];
 	for (const line of lines) {
-		await writeRecordRow(line, { ...ctx, table, sectionTipo: section.section_tipo });
+		await writeRecordRow(line, { ...ctx, table, sectionTipo: section.section_tipo, claims });
 	}
+	await assertFinalUsernamesFree(claims);
 }
 
 function copyMedia(copies: MediaCopy[], outcome: RestoreOutcome): void {
@@ -603,6 +983,8 @@ export async function restoreArchive(options: RestoreOptions): Promise<RestoreOu
 	const recordsBySection = readAllRecords(archiveDir, manifest);
 
 	// ── plan (nothing written yet) ──
+	refuseUnnamedSecuritySections(manifest, options);
+	refuseUnownedMediaClaims(manifest, recordsBySection);
 	const ontologyPlan = await planOntology(ontology.subtree, options.onOntologyConflict);
 	const locators = await planLocators(recordsBySection);
 	refuseDangling(locators.dangling, options.allowExternal);
@@ -639,6 +1021,7 @@ export async function restoreArchive(options: RestoreOptions): Promise<RestoreOu
 	// without their definitions, cannot occur.
 	outcome.ontology = await writeOntology(ontologyPlan, options.onOntologyConflict);
 	await clearOntologyDerivedCaches();
+	await refuseUnderivedMediaPaths(manifest, recordsBySection, options.mediaRoot);
 	const timestamp = dbTimestamp();
 	await withTransaction(async () => {
 		for (const section of manifest.sections) {

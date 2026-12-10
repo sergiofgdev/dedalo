@@ -80,6 +80,7 @@ import {
 	isLangSlicedModel,
 	unnamedRemoveRefusal,
 } from './save_component.ts';
+import { saveRequestLang } from './save_request_lang.ts';
 
 /**
  * The record id the client stamps on a temporal instance (component_common.js
@@ -235,7 +236,7 @@ async function readTemporalScratchBase(
 ): Promise<Record<string, unknown>[] | null> {
 	try {
 		const { temporalScratchAddress, readTemporalScratch } = await import('./temporal_store.ts');
-		const address = temporalScratchAddress(source);
+		const address = await temporalScratchAddress(source);
 		if (address === null) return null;
 		const stored = await readTemporalScratch(principal.userId, address);
 		return stored === null ? null : (stored as Record<string, unknown>[]);
@@ -252,7 +253,7 @@ async function persistTemporalScratch(
 ): Promise<void> {
 	try {
 		const { temporalScratchAddress, writeTemporalScratch } = await import('./temporal_store.ts');
-		const address = temporalScratchAddress(source);
+		const address = await temporalScratchAddress(source);
 		if (address === null) return;
 		await writeTemporalScratch(principal.userId, address, entries);
 	} catch (error) {
@@ -414,7 +415,8 @@ export async function resolveTemporalSave(rqo: Rqo, principal: Principal): Promi
 	const changedData = payload.changed_data ?? [];
 	const componentTipo = source.tipo as string;
 	const sectionTipo = source.section_tipo as string;
-	const lang = source.lang ?? 'lg-nolan';
+	// B10 request-lang law (owner ruling 2026-11-27): the save door's one default.
+	const lang = await saveRequestLang(componentTipo, source.lang);
 
 	const model = await getModelByTipo(componentTipo);
 	if (model === null) {
@@ -506,7 +508,11 @@ export async function resolveTemporalSave(rqo: Rqo, principal: Principal): Promi
 					coordinates: { target_section_tipo: targetSectionTipo, tipo: componentTipo },
 				});
 			}
-			picked = outcome.items as Record<string, unknown>[];
+			// The temporal scratch has no record and so no item counter: the new
+			// link takes the next position-local id, as it did before
+			// applyAddNewElement stopped minting one (RCX-306). Unchanged behaviour:
+			// the scratch value is the caller's to send back, through the save door.
+			picked = withScratchItemIds(outcome.items as Record<string, unknown>[]);
 			createdSectionId = outcome.sectionId;
 		}
 		// TEMPORAL SCRATCH (WC-079). Persist the RAW picked locators, and do it
@@ -570,4 +576,12 @@ export async function resolveTemporalSave(rqo: Rqo, principal: Principal): Promi
 		status: 200,
 		body: ok({ context: [], data: [dataItem] }, { requestId: currentRequestId() }),
 	};
+}
+
+/** Id-less scratch locators get the next position-local id (see the add_new_element branch). */
+function withScratchItemIds(items: Record<string, unknown>[]): Record<string, unknown>[] {
+	let next = items.reduce((max, item) => Math.max(max, Number(item.id ?? 0) || 0), 0);
+	return items.map((item) =>
+		item.id === undefined || item.id === null ? { ...item, id: ++next } : item,
+	);
 }

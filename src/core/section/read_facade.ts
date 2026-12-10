@@ -31,7 +31,13 @@ import { type ApiNotice, DedaloError, isErrorInDomain, ok, specOf } from '../err
 import type { RelatedLocatorFilter } from '../search/search_related.ts';
 import { getPermissions, type Principal } from '../security/permissions.ts';
 import { currentRequestId } from '../security/request_context.ts';
-import { sourceComponentLevel } from '../security/write_door.ts';
+import { admitRecords, declareRecordless, noteScopeConsulted } from '../security/scope_ledger.ts';
+import {
+	confineDatalist,
+	confineLocators,
+	directReadSourceLevel,
+	familyAdmittedTargets,
+} from '../security/search_element_grant.ts';
 import { readSection, type SectionReadOptions } from './read.ts';
 
 /**
@@ -259,10 +265,7 @@ async function readableRelationListHost(
 			coordinates: { action: 'get_relation_list' },
 		});
 	}
-	const hostLevel = await getPermissions(principal, hostSectionTipo, hostSectionTipo);
-	if (hostLevel < 1) {
-		throw new DedaloError('perm.denied', { coordinates: { section_tipo: hostSectionTipo } });
-	}
+	await assertRelatedHostReadable(hostSectionTipo, hostSectionId, principal);
 	return { hostSectionTipo, hostSectionId };
 }
 
@@ -347,13 +350,38 @@ async function readableRelatedHosts(
 		});
 	}
 	for (const locator of locators) {
-		if ((await getPermissions(principal, locator.section_tipo, locator.section_tipo)) < 1) {
-			throw new DedaloError('perm.denied', {
-				coordinates: { section_tipo: locator.section_tipo },
-			});
-		}
+		await assertRelatedHostReadable(locator.section_tipo, locator.section_id, principal);
 	}
 	return locators;
+}
+
+/**
+ * "Who points at host H/N" is answered only for a host the caller can OPEN
+ * (WC-2026-10-28 host-record scope; RCX-123, WC-2026-12-06-related-host-route-gate):
+ * the host SECTION read grant, then — for a record id of ours — the host RECORD
+ * in scope (projects + record ACL, security/record_scope.ts). Judged HERE, at
+ * the route, from the host the route serves — not from the sqo's shape: the
+ * handler's sqo-keyed gate (dd_core_api.ts gateRelatedHosts) is skipped by an
+ * rqo with no sqo or no `mode:'related'`. A missing and an out-of-scope record
+ * answer the same `perm.denied`. A non-numeric id (an external service's
+ * remote id) addresses no record of ours: the section grant alone.
+ */
+async function assertRelatedHostReadable(
+	sectionTipo: string,
+	sectionId: unknown,
+	principal: Principal,
+): Promise<void> {
+	if ((await getPermissions(principal, sectionTipo, sectionTipo)) < 1) {
+		throw new DedaloError('perm.denied', { coordinates: { section_tipo: sectionTipo } });
+	}
+	const recordId = canonicalizeStoredSectionId(sectionId);
+	if (typeof recordId !== 'number') return;
+	const { principalCanAccessRecord } = await import('../security/record_scope.ts');
+	if (!(await principalCanAccessRecord(sectionTipo, recordId, principal))) {
+		throw new DedaloError('perm.denied', {
+			coordinates: { section_tipo: sectionTipo, section_id: recordId },
+		});
+	}
 }
 
 function isRelatedHost(locator: {
@@ -409,8 +437,16 @@ export async function gateTimeMachineRead(rqo: Rqo, principal: Principal): Promi
 // resolve_data: a component in SEARCH mode resolves INJECTED locators
 // (source.value) — the portal filter chips. Gate A in the handler covered
 // the (section_tipo, tipo) read permission.
-async function readResolveData(rqo: Rqo, principal: Principal): Promise<ApiResult> {
+async function readResolveData(requested: Rqo, principal: Principal): Promise<ApiResult> {
+	const rqo = await confineFamilyAdmittedChips(requested, principal);
 	const source = rqo.source ?? {};
+	// No injected chip (a fresh search field, or every chip withheld above):
+	// nothing addressed, the answer is recordless — say so, or the scope ledger
+	// refuses the success (record_scope_doors: dd_core_api:read is 'scoped').
+	const injected = (source as { value?: unknown }).value;
+	if (!Array.isArray(injected) || injected.length === 0) {
+		declareRecordless('read.resolve_data: no injected chip — the empty search field');
+	}
 	const requestId = currentRequestId();
 	const { resolveSearchDataEmission, buildGetDataContext } = await import('./read.ts');
 	// Pass the principal so injected target locators outside the caller's
@@ -429,6 +465,52 @@ async function readResolveData(rqo: Rqo, principal: Principal): Promise<ApiResul
 		status: 200,
 		body: ok({ context, data: resolved }, { requestId, notices: joinNotices(nodes.notices()) }),
 	};
+}
+
+/**
+ * resolve_data admitted on the search panel's FAMILY grant only
+ * (security/search_element_grant.ts familyAdmittedTargets): the build is
+ * granted, the named section's records — and the targets its config derives
+ * from it — are not, so every injected chip outside the targets the field
+ * resolves to on a granting member is dropped before the expansion
+ * (WC-2026-12-07-search-element-grant). A copy: the caller's rqo is never
+ * mutated.
+ */
+async function confineFamilyAdmittedChips(rqo: Rqo, principal: Principal): Promise<Rqo> {
+	const source = rqo.source;
+	if (typeof source?.section_tipo !== 'string' || typeof source.tipo !== 'string') return rqo;
+	const value = (source as { value?: unknown }).value;
+	if (!Array.isArray(value) || value.length === 0) return rqo;
+	const allowed = await familyAdmittedTargets(
+		principal,
+		source as typeof source & { section_tipo: string; tipo: string },
+		'read.resolve_data',
+	);
+	if (allowed === null) return rqo;
+	return { ...rqo, source: { ...source, value: confineLocators(value, allowed) } } as Rqo;
+}
+
+/**
+ * component get_data admitted on the search panel's FAMILY grant only
+ * (security/search_element_grant.ts familyAdmittedTargets) serves only the
+ * options the same build on a granting member serves: its datalist was built
+ * on the named section (`'self'` = its records, `section_model` = its twin,
+ * `field_value` = read from its records), so every option outside the
+ * granting members' targets is dropped from the emitted items, in place
+ * (WC-2026-12-07-search-element-grant).
+ */
+async function confineFamilyAdmittedDatalist(
+	source: NonNullable<Rqo['source']>,
+	principal: Principal,
+	items: readonly unknown[],
+): Promise<void> {
+	if (typeof source.section_tipo !== 'string' || typeof source.tipo !== 'string') return;
+	const allowed = await familyAdmittedTargets(
+		principal,
+		source as typeof source & { section_tipo: string; tipo: string },
+		'read.get_data',
+	);
+	if (allowed !== null) confineDatalist(items, source.tipo, allowed);
 }
 
 /**
@@ -509,7 +591,10 @@ async function getDataRecordGateAdmits(
 	source: NonNullable<Rqo['source']>,
 	principal: Principal,
 ): Promise<boolean> {
-	if (typeof source.section_tipo !== 'string' || isTemporalSource(source)) return true;
+	if (typeof source.section_tipo !== 'string' || isTemporalSource(source)) {
+		declareRecordless('read.get_data: a source that addresses no record (temporal / no section)');
+		return true;
+	}
 	// Classifier refusal → skip the gate like any non-record kind: the id
 	// addresses nothing, and the downstream read serves the no-record
 	// widget (read.ts catches the same refusal). Never a 500 on a read.
@@ -525,17 +610,37 @@ async function getDataRecordGateAdmits(
 	// included, or tool_user_admin, the one UI for the self-service writes of
 	// WC-2026-08-28-root-self-service-write, opens empty for root. The level gate
 	// below still applies (WC-2026-10-28-own-account-read).
-	if (wireSectionId.kind === 'record') {
-		const { isActorsOwnUserRecord } = await import('../security/permissions.ts');
-		const { principalCanAccessRecord } = await import('../security/record_scope.ts');
-		if (
-			!isActorsOwnUserRecord(principal, source.section_tipo, wireSectionId.id) &&
-			!(await principalCanAccessRecord(source.section_tipo, wireSectionId.id, principal))
-		) {
-			return false;
-		}
+	if (wireSectionId.kind !== 'record') {
+		declareRecordless(`read.get_data: a ${wireSectionId.kind} id addresses no matrix record`);
+		return true;
 	}
-	return true;
+	const { isActorsOwnUserRecord } = await import('../security/permissions.ts');
+	if (isActorsOwnUserRecord(principal, source.section_tipo, wireSectionId.id)) {
+		// The actor's own account: scoped by identity, not by the projects filter.
+		noteScopeConsulted();
+		admitRecords(source.section_tipo, [wireSectionId.id]);
+		return true;
+	}
+	const { principalCanAccessRecord } = await import('../security/record_scope.ts');
+	return principalCanAccessRecord(source.section_tipo, wireSectionId.id, principal);
+}
+
+/**
+ * PHP's stale-lock release (`case 'search'`, dd_core_api:2322): a read whose
+ * `source.action ?? 'search'` is `search` frees every edit lock its reader
+ * holds. Best-effort — a lock subsystem hiccup must never fail a read.
+ */
+async function releaseStaleLocksOnSearchRead(
+	source: NonNullable<Rqo['source']>,
+	principal: Principal,
+): Promise<void> {
+	if ((source.action ?? 'search') !== 'search') return;
+	try {
+		const { forceUnlockAllComponents } = await import('./locks.ts');
+		await forceUnlockAllComponents(principal.userId);
+	} catch {
+		// non-critical; TTL expiry + blur release still apply
+	}
 }
 
 /** Route a permission-gated dd_core_api read RQO to its read strategy. */
@@ -631,9 +736,11 @@ export async function routeSectionRead(
 		// The dd128 own-user-record rules apply first, as in Gate A: tool_user_admin
 		// reads the actor's own name/email/password/image with a zero dd128 grant.
 		// A FIXED dataframe slot source (dd560) is bound by its main, as Gate A
-		// binds it (write_door.ts sourceComponentLevel, T0-4).
+		// binds it (write_door.ts sourceComponentLevel, T0-4). A RECORDLESS search
+		// build is judged on the search panel's family grant, exactly as Gate A
+		// judges it (security/search_element_grant.ts directReadSourceLevel).
 		if (typeof source.section_tipo === 'string' && typeof source.tipo === 'string') {
-			const level = await sourceComponentLevel(
+			const level = await directReadSourceLevel(
 				principal,
 				source as typeof source & { section_tipo: string; tipo: string },
 				'read.get_data',
@@ -660,6 +767,7 @@ export async function routeSectionRead(
 		// section read serve the same key — PHP's single json builder.
 		const produced = await readComponentDataEmission(rqo);
 		const { items: componentData, nodes } = produced;
+		await confineFamilyAdmittedDatalist(source, principal, componentData);
 		const componentContext = await buildGetDataContext(rqo, produced, principal);
 		return {
 			status: 200,
@@ -679,19 +787,21 @@ export async function routeSectionRead(
 		(source.action === 'get_data' || (source.model ?? '').startsWith('component_')) &&
 		(source.section_id === undefined || source.section_id === null)
 	) {
+		// Nothing addressed, nothing served: the answer is recordless (the scope
+		// ledger refuses an undeclared success — it 500'd here before).
+		declareRecordless('read.get_data: no section_id — the empty component shell');
 		return emptyShell();
 	}
 
 	// Release the reader's own stale edit locks on a section list read
 	// (PHP force_unlock_all_components, dd_core_api:2321): navigating to a
-	// list means the user is no longer editing. Best-effort — a lock
-	// subsystem hiccup must never fail a read.
-	try {
-		const { forceUnlockAllComponents } = await import('./locks.ts');
-		await forceUnlockAllComponents(principal.userId);
-	} catch {
-		// non-critical; TTL expiry + blur release still apply
-	}
+	// list means the user is no longer editing. ONLY on PHP's door for it —
+	// `case 'search'`, i.e. `source.action ?? 'search'` (dd_core_api:2050) —
+	// never on an unrouted action that falls through to the generic read:
+	// RCD-42, a TM label probe with action 'get_value' released every lock
+	// the admin held in other tabs.
+	// Gate: tm_bulk_label_read_native.
+	await releaseStaleLocksOnSearchRead(source, principal);
 
 	// Pass the principal so the per-record projects filter applies
 	// (non-admins never over-see records on a gated section, §7.4).

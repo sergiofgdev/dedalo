@@ -88,10 +88,31 @@ export interface HealthPayload {
 	 * count is the boot log's. Absent when there is nothing to say.
 	 */
 	notices?: HealthNotice[];
+	/**
+	 * Present (always `true`) only when the probe is red on a fact NO RESTART CAN
+	 * CHANGE (RCX-069): the boot migration failed, or the data version is `ahead`
+	 * or `unreachable`. A restart re-reads the same database; the supervisor's
+	 * watchdog reads THIS key (deploy/dedalo-ts-watchdog.sh) and never loops a
+	 * restart on it — one decision, here, instead of a second list of states in
+	 * the script. An ordered code rollback is red but not this: the watchdog acts on it.
+	 */
+	needs_human?: true;
 }
 
 /** The closed vocabulary of {@link HealthPayload.notices}. */
 export type HealthNotice = 'legacy_password_accounts';
+
+/** Red on a fact a restart re-reads unchanged ({@link HealthPayload.needs_human}). */
+export function restartCannotHeal(
+	bootSchema: BootSchemaStateName | undefined,
+	dataVersion: DataVersionState | null | undefined,
+): boolean {
+	return (
+		bootSchema === 'failed' ||
+		dataVersion?.state === 'ahead' ||
+		dataVersion?.state === 'unreachable'
+	);
+}
 
 /** Whether the boot facts make the probe red (see the field comments above). */
 function bootFactsRed(
@@ -99,12 +120,7 @@ function bootFactsRed(
 	dataVersion: DataVersionState | null | undefined,
 	rollbackOrdered: boolean,
 ): boolean {
-	return (
-		bootSchema === 'failed' ||
-		dataVersion?.state === 'ahead' ||
-		dataVersion?.state === 'unreachable' ||
-		rollbackOrdered
-	);
+	return restartCannotHeal(bootSchema, dataVersion) || rollbackOrdered;
 }
 
 /** Green: the database answers and no boot fact is red. */
@@ -155,7 +171,16 @@ export function buildHealthPayload(options: {
 		...optional('data_version', options.dataVersion ?? undefined),
 		...optional('update_run', options.updateRun ?? undefined),
 		...optional('notices', notices),
+		...needsHumanFlag(options.bootSchema, options.dataVersion),
 	};
+}
+
+/** RCX-069: `needs_human: true` when a restart cannot heal the boot; else the key is omitted. */
+function needsHumanFlag(
+	bootSchema: BootSchemaStateName | undefined,
+	dataVersion: DataVersionState | null | undefined,
+): { needs_human?: true } {
+	return restartCannotHeal(bootSchema, dataVersion) ? { needs_human: true } : {};
 }
 
 /** The notices to serve, or undefined when there is nothing to say (the key is then omitted). */
@@ -171,14 +196,18 @@ function healthNotices(
  * THE WIRE VIEW of the payload: /health answers anyone (supervisors, load
  * balancers, the panel's post-restart poll — no session), so the update facts
  * are cut to what those readers act on (update audit 2026-10-29 review, #17):
- * `update_run` → its `state` (the panel's run_progress), `data_version` → its
- * `state` (the watchdog's `ahead`). The run id, its target release, owns_boot /
+ * `update_run` → its `state` (the panel's run_progress), whether it is
+ * `terminal` and the `phase` executing now (RCX-040: a poller keeps following a
+ * run the SERVER says is not over, however long a phase takes), `data_version`
+ * → its `state` (the watchdog's `ahead`). The run id, its target release, owns_boot /
  * on_target and the installed/code version pair are not an anonymous caller's
  * business; `bun run update status` shows them to the operator. The verdict
  * (`result`) is computed from the FULL facts before the cut.
  */
 export type HealthWireView = Omit<HealthPayload, 'update_run' | 'data_version'> & {
-	update_run?: Pick<UpdateRunFacts, 'state'>;
+	update_run?: Pick<UpdateRunFacts, 'state' | 'terminal'> & {
+		phase?: UpdateRunFacts['phase'] & {};
+	};
 	data_version?: Pick<DataVersionState, 'state'>;
 };
 
@@ -186,8 +215,17 @@ export function anonymousHealthView(payload: HealthPayload): HealthWireView {
 	const { update_run: run, data_version: data, ...rest } = payload;
 	return {
 		...rest,
-		...(run === undefined ? {} : { update_run: { state: run.state } }),
+		...(run === undefined ? {} : { update_run: runWireView(run) }),
 		...(data === undefined ? {} : { data_version: { state: data.state } }),
+	};
+}
+
+/** The anonymous slice of the run facts: state, terminal, the running phase (omitted between phases). */
+function runWireView(run: UpdateRunFacts): NonNullable<HealthWireView['update_run']> {
+	return {
+		state: run.state,
+		terminal: run.terminal,
+		...(run.phase === null ? {} : { phase: { kind: run.phase.kind, started: run.phase.started } }),
 	};
 }
 

@@ -64,11 +64,13 @@ import {
 	readFileSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { NOT_INSTALLED_EXIT_CODE } from '../../src/config/install_state.ts';
+import { unitsRefreshClause, unitsRefreshCommand } from '../../src/config/units_refresh_command.ts';
 import type {
 	HostCommand,
 	HostPlanCtx,
@@ -112,9 +114,10 @@ import {
 import { stackFileOf } from '../../src/core/install/host/stack/layout.ts';
 import {
 	dropinPath,
+	instanceDropins,
+	instanceManifests,
 	renderTemplate,
 	UNIT_TEMPLATES,
-	UNITS_REFRESH_SCRIPT,
 	WRITABLE_ROOTS_MANIFEST,
 	writableRootsManifestPath,
 } from '../../src/core/install/host/systemd/render.ts';
@@ -124,6 +127,7 @@ import {
 	type ShippedDigests,
 } from '../../src/core/install/host/systemd/shipped_digests.ts';
 import { chainTrustVerdict } from '../../src/core/install/host/tls_trust.ts';
+import { DEFAULT_BODY_CAPS } from '../../src/core/install/host/web/body_limits.ts';
 import {
 	ANSWERS_FILE_SCHEMA,
 	buildInstallPlan,
@@ -1222,9 +1226,10 @@ describe('the web steps never leave the host half-configured (review)', () => {
 		const apache = productionPlanCtx(DEBIAN_APACHE_LE);
 		const vhost = siteText(apache, certificatePaths(apache));
 		expect(vhost).not.toMatch(/AllowOverride\s+All/);
-		// Merged after every .htaccess: the instance's file can never switch CGI on.
+		// Merged after every .htaccess: the instance's file can never switch CGI on, nor
+		// follow a link to another account's file (RCX-085).
 		expect(vhost).toMatch(
-			/<Location "\/dedalo\/media\/">\s*Options -Indexes -ExecCGI\s*<\/Location>/,
+			/<Location "\/dedalo\/media\/">\s*Options -Indexes -ExecCGI -FollowSymLinks \+SymLinksIfOwnerMatch\s*<\/Location>/,
 		);
 	});
 });
@@ -1708,7 +1713,7 @@ describe('a unit that REFUSED to boot stops the first-boot wait at once (phase 5
 		// Past the engine steps (campaign 3e E3): the ✖ hint names the salt's read command, never the value.
 		const hint = outcome.hint.join('\n');
 		expect(hint).toContain('(DEDALO_SALT_STRING)');
-		expect(hint).toContain('read it with: sudo grep ^DEDALO_SALT_STRING=');
+		expect(hint).toContain(`read it with: sudo -u ded_${INSTANCE} grep ^DEDALO_SALT_STRING=`);
 		expect(hint).not.toContain('scratch-salt-value');
 		expect(outcome.message).toContain(`dedalo-ts@${INSTANCE}.service refused to boot (exit 78`);
 		expect(outcome.message).toContain(`journalctl -u dedalo-ts@${INSTANCE}.service`);
@@ -1867,6 +1872,10 @@ describe('an abort undoes only what it measured as created (review)', () => {
 				return plan === null ? null : { plan, state: readStateFile(dir) };
 			},
 			systemctl: (args: readonly string[]) => void systemctlCalls.push([...args]),
+			// the body caps did not move: the refresh runs no root command
+			runRoot: (argv: readonly string[]) => {
+				throw new Error(`unexpected root command: ${argv.join(' ')}`);
+			},
 			source: host.source,
 		};
 		// the host drifted: an earlier release's server template, a hand-trimmed server drop-in
@@ -1911,6 +1920,14 @@ describe('an abort undoes only what it measured as created (review)', () => {
 		// an unknown instance / a name that is not one: refused before any read
 		expect(() => refreshInstanceUnits('no_such', deps)).toThrow(/no production install record/);
 		expect(() => refreshInstanceUnits('Bad Name', deps)).toThrow(/is not an instance name/);
+		// the installer's own grammar (INSTANCE_PATTERN): a hand-deployed dotted name never had a record
+		expect(() => refreshInstanceUnits('master7.dedalo.dev', deps)).toThrow(
+			/must start with a lowercase letter and contain only a-z, 0-9 and _/,
+		);
+		// names the old private regex took and the shared grammar refuses (pins WHICH grammar)
+		for (const name of ['a-b', '7abc']) {
+			expect(() => refreshInstanceUnits(name, deps)).toThrow(/must start with a lowercase letter/);
+		}
 	});
 
 	/** A record reader over the scratch root for ANY instance (the refresh's seam, the sibling check's too). */
@@ -1928,6 +1945,10 @@ describe('an abort undoes only what it measured as created (review)', () => {
 			fs: hostFs(host.root, join(host.root, SCRATCH_DIR, 'owners.json')),
 			readRecord: readRecordOver(host),
 			systemctl: (args: readonly string[]) => void calls.push([...args]),
+			runRoot: (argv: readonly string[]) => {
+				calls.push(['<root>', ...argv]);
+				return { exitCode: 0, output: '' };
+			},
 			source: host.source,
 		};
 	}
@@ -2005,7 +2026,7 @@ describe('an abort undoes only what it measured as created (review)', () => {
 		expect(deferred.deferred).toEqual([SERVER_TEMPLATE]);
 		expect(deferred.kept.length).toBe(UNIT_TEMPLATES.length - 1);
 		expect(deferred.blockers.map((b) => b.instance)).toEqual(['other']);
-		expect(deferred.blockers[0]?.refresh).toContain('host_units_refresh.ts --instance other');
+		expect(deferred.blockers[0]?.refresh).toContain('--instance other --refresh-units');
 		expect(deferred.blockers[0]?.reason).toContain(
 			`dedalo-ts@other.service.d/10-dedalo-install.conf`,
 		);
@@ -2021,29 +2042,25 @@ describe('an abort undoes only what it measured as created (review)', () => {
 			expect(readFileSync(join(host.root, path), 'utf8')).not.toContain('ReadWritePaths=');
 		}
 		expect(existsSync(join(host.root, writableRootsManifestPath('other')))).toBe(false);
-		// THE REMEDY is judged on the sibling's TREE. `other` has no tree here (as
-		// every instance installed from a release before the re-render command
-		// existed: the named script is a MISSING FILE there, and an earlier release's
-		// own refresh renders ITS drop-ins, never this release's) — so the remedy
-		// says to update that instance first, THEN run its command. RED before: the
-		// sentence named the command alone.
+		// THE REMEDY is judged on the sibling's TREE. `other` has no tree here: no
+		// build stamp to compare (RCD-04: the verb refuses an archive of another
+		// release than the instance runs, so the remedy says to make sure it runs
+		// this release first, THEN run its command).
 		const otherTree = recordedPlanContext('other', {
 			fs: hostFs(host.root, join(host.root, SCRATCH_DIR, 'owners.json')),
 			readRecord: readRecordOver(host),
 			source: host.source,
 		}).paths.tree;
-		expect(deferred.blockers[0]?.remedy).toContain('update that instance to this release first');
-		expect(deferred.blockers[0]?.remedy).toContain(`no ${UNITS_REFRESH_SCRIPT} in it`);
-		expect(deferred.blockers[0]?.remedy).toContain(deferred.blockers[0]?.refresh ?? 'absent');
-		expect(deferred.next).toContain('update that instance to this release first');
-		// Its tree IS this release (the re-render command there, the same build
-		// stamp as this source tree): the remedy is its command alone.
+		expect(deferred.blockers[0]?.remedy).toContain('cannot be compared');
+		// the remedy names the verb with its recipe (the rule its last words), the field the rule-bearing line
+		expect(deferred.blockers[0]?.remedy).toContain(unitsRefreshClause('other'));
+		expect(deferred.blockers[0]?.refresh).toBe(unitsRefreshCommand('other'));
+		expect(deferred.next).toContain('cannot be compared');
+		// Its tree IS this release (the same build stamp as this source tree): the
+		// remedy is its command alone.
 		const stamp = (sha: string) => `${sha} 2026-11-14T00:00:00+00:00 v7.0.0-beta.9\n`;
 		const plantTree = (buildInfo: string) => {
-			for (const [relative, content] of [
-				[UNITS_REFRESH_SCRIPT, '// the re-render command\n'],
-				[BUILD_INFO_PATH, buildInfo],
-			]) {
+			for (const [relative, content] of [[BUILD_INFO_PATH, buildInfo]]) {
 				const real = join(host.root, otherTree, relative as string);
 				mkdirSync(dirname(real), { recursive: true });
 				writeFileSync(real, content as string);
@@ -2055,7 +2072,7 @@ describe('an abort undoes only what it measured as created (review)', () => {
 		expect(siblingTreeVerdict(deps.fs, otherTree, host.source)).toBe('same_release');
 		const sameRelease = refreshInstanceUnits(INSTANCE, deps);
 		expect(sameRelease.blockers[0]?.remedy).toBe(
-			`re-render it as root: ${sameRelease.blockers[0]?.refresh}`,
+			`re-render it as root: ${unitsRefreshClause('other')}`,
 		);
 		expect(sameRelease.next).not.toContain('update that instance');
 		// Another release's build: update first. A checkout's placeholder (or no
@@ -2070,8 +2087,25 @@ describe('an abort undoes only what it measured as created (review)', () => {
 		expect(refreshInstanceUnits(INSTANCE, deps).blockers[0]?.remedy).toContain(
 			'cannot be compared',
 		);
+		// RCX-244: the service user owns that stamp. A FIFO, a /dev/zero link or an
+		// oversize file is "no stamp" — answered at once, never a hang or an OOM.
+		const stampFile = join(host.root, otherTree, BUILD_INFO_PATH);
+		const plantOdd = (make: () => void) => {
+			rmSync(stampFile, { force: true });
+			make();
+			const started = performance.now();
+			expect(siblingTreeVerdict(deps.fs, otherTree, host.source)).toBe('unknown');
+			expect(performance.now() - started).toBeLessThan(2000);
+		};
+		plantOdd(() => Bun.spawnSync(['mkfifo', stampFile]));
+		plantOdd(() => symlinkSync('/dev/zero', stampFile));
+		plantOdd(() => writeFileSync(stampFile, `${stamp('a'.repeat(40))}${'#'.repeat(8192)}\n`));
+		// control: the same stamp as a small regular file is read
+		rmSync(stampFile, { force: true });
+		plantTree(stamp('a'.repeat(40)));
+		expect(siblingTreeVerdict(deps.fs, otherTree, host.source)).toBe('same_release');
 		rmSync(join(host.root, otherTree), { recursive: true, force: true });
-		expect(siblingTreeVerdict(deps.fs, otherTree, host.source)).toBe('no_command');
+		expect(siblingTreeVerdict(deps.fs, otherTree, host.source)).toBe('unknown');
 		// every refresh above reloaded once and wrote nothing of the sibling's
 		expect(calls.every((argv) => argv.join(' ') === 'daemon-reload')).toBe(true);
 		for (const path of legacyDropins) {
@@ -2148,7 +2182,7 @@ describe('an abort undoes only what it measured as created (review)', () => {
 		expect(readFileSync(join(host2.root, SERVER_TEMPLATE), 'utf8')).toBe(older2);
 		const transcript = run.transcript.lines.join('\n');
 		expect(transcript).toContain('KEPT (dedalo-ts@.service)');
-		expect(transcript).toContain('host_units_refresh.ts --instance other');
+		expect(transcript).toContain('--instance other --refresh-units');
 		expect(transcript).not.toContain('upgraded to this one');
 		expect(readStateFile(join(host2.root, RUN_DIR))?.created.host?.units).toEqual([]);
 		// the Review's command list is unchanged (the deferral is the run's, said in its line)
@@ -2159,6 +2193,148 @@ describe('an abort undoes only what it measured as created (review)', () => {
 		expect(readFileSync(join(host2.root, SERVER_TEMPLATE), 'utf8')).toBe(
 			renderTemplate('dedalo-ts@.service', row, host2.source),
 		);
+	});
+
+	/**
+	 * A sibling INSTALLED BY HAND (manual_install.md): what that page writes for
+	 * it, the way the page writes it — the installer's render over the page's
+	 * `@@NAME@@` placeholders (docs_manual_install_tripwire proves the page prints
+	 * exactly that), then the page's `render` substitution. Its registry entry
+	 * (templates: true) and NO install record — the page writes none.
+	 */
+	function plantManualSibling(host: ScratchHost, name: string, siteBuilder = false): string[] {
+		const values: Record<string, string> = {
+			'@@INSTANCE@@': name,
+			'@@USER@@': `ded_${name}`,
+			'@@GROUP@@': `ded_${name}`,
+			'@@DIR@@': `/home/ded_${name}`,
+			'@@BACKUP_DIR@@': `/home/ded_${name}/backups`,
+			'@@PIN@@': BUN_PIN,
+			'@@PG_BIN@@': osRowById(UBUNTU_NGINX_LE.os).pgBinDir,
+		};
+		const fill = (text: string) =>
+			Object.entries(values).reduce((out, [key, value]) => out.replaceAll(key, value), text);
+		const answers = {
+			instance: '@@INSTANCE@@',
+			install_dir: '@@DIR@@',
+			service_user: '@@USER@@',
+			service_group: '@@GROUP@@',
+			media_path: '/srv/dedalo/@@INSTANCE@@/dedalo/media',
+			unix_socket: '/run/dedalo-@@INSTANCE@@/dedalo_ts.sock',
+			backup_dir: '@@BACKUP_DIR@@',
+			backup_site_builder: siteBuilder,
+		} as InstallAnswers;
+		const paths = instancePaths(answers, '@@PIN@@', '@@GROUP@@');
+		const row = { ...osRowById(UBUNTU_NGINX_LE.os), pgBinDir: '@@PG_BIN@@' };
+		const stamp = '# dedalo-install @@INSTANCE@@ manual';
+		const planted: string[] = [];
+		for (const file of [
+			...instanceDropins(paths, row, answers, stamp, DEFAULT_BODY_CAPS),
+			...instanceManifests(paths, answers, stamp),
+		]) {
+			const path = fill(file.path);
+			mkdirSync(dirname(join(host.root, path)), { recursive: true });
+			writeFileSync(join(host.root, path), fill(file.content));
+			planted.push(path);
+		}
+		const registry = join(host.root, `/var/lib/dedalo-install/instances/${name}.json`);
+		mkdirSync(dirname(registry), { recursive: true });
+		const entry = {
+			instance: name,
+			bun_pin: BUN_PIN,
+			templates: true,
+			selinux_module: false,
+			nginx_map_owner: false,
+			catch_all: true,
+			media: `/srv/dedalo/${name}/dedalo/media`,
+			user: `ded_${name}`,
+			group: `ded_${name}`,
+			install_dir: `/home/ded_${name}`,
+			backup_dir: `/home/ded_${name}/backups`,
+		};
+		writeFileSync(registry, `${JSON.stringify(entry, null, '\t')}\n`);
+		return planted;
+	}
+
+	test("RCD-34: a sibling INSTALLED BY HAND (no install record) is judged by its bytes against this release's manual_install.md render — current: the template is upgraded; stale: blocked with a remedy that, carried out, makes it ready; no hand stamp: still fail-closed", async () => {
+		const SERVER_TEMPLATE = '/etc/systemd/system/dedalo-ts@.service';
+		const host = scratchHost(UBUNTU_NGINX_LE);
+		expect(
+			(await runHost(host, freshRequest(productionPlan(UBUNTU_NGINX_LE).planFile))).outcome.result,
+		).toBe('complete');
+		const planted = plantManualSibling(host, 'hand');
+		const deps = refreshDeps(host, []);
+		// ── current hand instance: nothing blocks, the shipped template is upgraded.
+		// RED before: blocked forever as "its install record cannot be read".
+		plantEarlierShipped(host, 'dedalo-ts@.service');
+		const current = refreshInstanceUnits(INSTANCE, deps);
+		expect(current.blockers).toEqual([]);
+		expect(current.deferred).toEqual([]);
+		expect(current.upgraded).toEqual([SERVER_TEMPLATE]);
+		// its files are never written by another instance's refresh
+		const pageBytes = new Map(planted.map((p) => [p, readFileSync(join(host.root, p), 'utf8')]));
+		// ── the site-builder variation the page allows (two lines after the stamp): still ready.
+		plantManualSibling(host, 'hand', true);
+		const backupDropin = dropinPath('dedalo-backup@.service', 'hand');
+		expect(readFileSync(join(host.root, backupDropin), 'utf8')).toContain(
+			'Wants=dedalo-backup-site-builder@hand.service',
+		);
+		plantEarlierShipped(host, 'dedalo-backup@.timer');
+		expect(refreshInstanceUnits(INSTANCE, deps).blockers).toEqual([]);
+		// ── stale hand instance (an earlier page: no ReadWritePaths=): blocked, named,
+		//    a remedy that names the page and the files, no re-render command (it reads a record).
+		plantManualSibling(host, 'hand');
+		const serverDropin = join(host.root, dropinPath('dedalo-ts@.service', 'hand'));
+		writeFileSync(
+			serverDropin,
+			(pageBytes.get(dropinPath('dedalo-ts@.service', 'hand')) ?? '').replace(
+				/^ReadWritePaths=.*\n/gm,
+				'',
+			),
+		);
+		const older = plantEarlierShipped(host, 'dedalo-ts@.service');
+		const stale = refreshInstanceUnits(INSTANCE, deps);
+		expect(stale.deferred).toEqual([SERVER_TEMPLATE]);
+		expect(stale.blockers.map((b) => b.instance)).toEqual(['hand']);
+		expect(stale.blockers[0]?.reason).not.toContain('cannot be read');
+		expect(stale.blockers[0]?.reason).toContain('dedalo-ts@hand.service.d/10-dedalo-install.conf');
+		expect(stale.blockers[0]?.reason).not.toContain('dedalo-backup@hand');
+		expect(stale.blockers[0]?.remedy).toContain('manual_install.md');
+		expect(stale.blockers[0]?.remedy).toContain('daemon-reload');
+		expect(stale.blockers[0]?.refresh).toBeUndefined();
+		expect(stale.next).toContain('manual_install.md');
+		expect(readFileSync(join(host.root, SERVER_TEMPLATE), 'utf8')).toBe(older);
+		// a drifted manifest alone is stale too
+		plantManualSibling(host, 'hand');
+		writeFileSync(join(host.root, writableRootsManifestPath('hand')), '{}\n');
+		expect(refreshInstanceUnits(INSTANCE, deps).blockers[0]?.reason).toContain(
+			WRITABLE_ROOTS_MANIFEST,
+		);
+		// ── the remedy carried out (the page's bytes rewritten): ready, the template upgraded.
+		plantManualSibling(host, 'hand');
+		const after = refreshInstanceUnits(INSTANCE, deps);
+		expect(after.blockers).toEqual([]);
+		expect(after.upgraded).toEqual([SERVER_TEMPLATE]);
+		// ── a registry entry without a bun pin: blocked with a sentence naming the entry.
+		const registry = join(host.root, '/var/lib/dedalo-install/instances/hand.json');
+		const entry = JSON.parse(readFileSync(registry, 'utf8'));
+		writeFileSync(registry, JSON.stringify({ ...entry, bun_pin: null }));
+		plantEarlierShipped(host, 'dedalo-ts@.service');
+		const noPin = refreshInstanceUnits(INSTANCE, deps);
+		expect(noPin.blockers[0]?.reason).toContain('names no bun pin');
+		writeFileSync(registry, JSON.stringify(entry));
+		// ── CONTROL: no hand stamp and no record — still fail closed, as before.
+		writeFileSync(
+			serverDropin,
+			(pageBytes.get(dropinPath('dedalo-ts@.service', 'hand')) ?? '').replace(
+				'# dedalo-install hand manual',
+				'# dedalo-install hand 0123456789abcdef',
+			),
+		);
+		const control = refreshInstanceUnits(INSTANCE, deps);
+		expect(control.blockers.map((b) => b.instance)).toEqual(['hand']);
+		expect(control.blockers[0]?.reason).toContain('cannot be read');
+		expect(control.blockers[0]?.reason).not.toContain('re-render');
 	});
 });
 
@@ -2493,7 +2669,7 @@ describe('the HOST owns the one-time salt display (C3-18)', () => {
 		expect(first.transcript.shown).toEqual([]);
 		expect(first.transcript.lines.join('\n')).not.toContain('scratch-salt-value');
 		expect(first.transcript.lines.join('\n')).toContain(
-			`read it with: sudo grep ^DEDALO_SALT_STRING= /home/ded_${INSTANCE}/private/.env`,
+			`read it with: sudo -u ded_${INSTANCE} grep ^DEDALO_SALT_STRING= /home/ded_${INSTANCE}/private/.env`,
 		);
 		expect(readStateFile(join(host.root, RUN_DIR))?.created.host?.salt_shown).toBe(false);
 		// A resume on a terminal (the install is complete: nothing runs) shows it, once.

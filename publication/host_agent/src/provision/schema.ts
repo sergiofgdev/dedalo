@@ -13,16 +13,18 @@ import type { AgentLayout, DeriveHost, HostDeclaration } from './layout';
 import {
   ABSOLUTE_PATH_PATTERN,
   API_PATH_PATTERN,
+  AUDIT_RETENTION_MONTHS_MAX,
+  AUDIT_RETENTION_MONTHS_MIN,
   DOMAIN_PATTERN,
+  derive,
   FPM_VERSION_PATTERN,
   INSTANCE_PATTERN,
-  listenHostProblem,
   LayoutError,
+  listenHostProblem,
   RELEASES_RETAINED_MAX,
   RELEASES_RETAINED_MIN,
   UNIT_NAME_PATTERN,
   UNIX_NAME_PATTERN,
-  derive,
 } from './layout';
 
 /**
@@ -30,7 +32,7 @@ import {
  * pure init modules use them without zod); re-exported here, where the spec names them.
  * tests/provision_schema.test.ts holds DECLARATION_KEY_ORDER equal to the shapes below.
  */
-export { DECLARATION_KEY_ORDER, canonicalDeclaration, inferLayout } from './layout';
+export { canonicalDeclaration, DECLARATION_KEY_ORDER, inferLayout } from './layout';
 
 const absolutePath = z.string().regex(ABSOLUTE_PATH_PATTERN, 'must be an absolute path of [A-Za-z0-9._/-]');
 const unixName = z.string().regex(UNIX_NAME_PATTERN, `must match ${UNIX_NAME_PATTERN.source}`);
@@ -70,6 +72,8 @@ export const declarationSchema = z.strictObject({
       domain: z.string().regex(DOMAIN_PATTERN, 'must be a lower-case DNS name'),
       home: absolutePath.optional(),
       os_family: z.enum(['debian', 'el']).optional(), // = OS_FAMILIES (tests/provision_schema.test.ts)
+      // Absent = the site's own log directory and its rotation are provisioned (layout.ts DeclaredSite.web_logs).
+      web_logs: z.literal('elsewhere').optional(),
       api_paths: z
         .strictObject({
           // v1 only with the v1 block (derive refuses it otherwise, by name).
@@ -109,6 +113,7 @@ export const declarationSchema = z.strictObject({
     health_url: z.string().min(1),
   }),
   releases_retained: z.number().int().min(RELEASES_RETAINED_MIN).max(RELEASES_RETAINED_MAX).optional(),
+  audit_retention_months: z.number().int().min(AUDIT_RETENTION_MONTHS_MIN).max(AUDIT_RETENTION_MONTHS_MAX).optional(),
   paths: z
     .strictObject({
       config_base: absolutePath.optional(),

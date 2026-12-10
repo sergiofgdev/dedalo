@@ -1,6 +1,6 @@
 {
   "name": "dedalo-publication-api-v2",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Dédalo Publication API v2 - Read-only REST API for published cultural heritage data",
   "license": "AGPL-3.0-only",
   "type": "module",
@@ -12,8 +12,8 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "@scalar/api-reference": "^1.82.1",
-    "swagger-ui-dist": "^5.35.1",
+    "@scalar/api-reference": "^1.85.0",
+    "swagger-ui-dist": "^5.36.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -31,6 +31,7 @@
     "hono": "^4.13.18",
     "ip-address": "^10.7.4",
     "proxy-addr": "^2.0.8",
-    "source-map-js": "^1.2.2"
+    "source-map-js": "^1.2.2",
+    "cross-spawn": "^8.0.0"
   }
 }

@@ -21,6 +21,7 @@ import { sql } from '../db/postgres.ts';
 import { getLabelsVersion, labelsServingLang } from '../labels/catalog.ts';
 import { resolveMediaAccessMode } from '../media/protection.ts';
 import { createDataCache } from '../ontology/cache_factory.ts';
+import { currentSectionDataGeneration, memoizeDataReadAt } from '../section_record/save_event.ts';
 import type { Principal } from '../security/permissions.ts';
 import { SESSION_IDLE_TTL_SECONDS, type Session } from '../security/session_store.ts';
 import { getAdditionalToolsUrlMap } from '../tools/paths.ts';
@@ -28,7 +29,7 @@ import { DEDALO_BUILD, DEDALO_ENGINE_VERSION, RELEASE_IDENTITY } from '../update
 import { DEDALO_DATA_VERSION, formatVersion } from '../update/version.ts';
 import { getAlpha2FromCode, getLangNameFromCode } from './lang_names.ts';
 import { currentApplicationLang, currentDataLang, isChoosableDataLang } from './request_lang.ts';
-import { getServerState } from './server_state.ts';
+import { currentNotification, getServerState, notificationMessage } from './server_state.ts';
 
 /**
  * Dev-mode signal (L5): the SERVER posture. It drives DEVELOPMENT_SERVER (and,
@@ -69,9 +70,9 @@ function userSurfaces(
 	return { showDebug: session.userId === -1, showDeveloper: principal?.isDeveloper === true };
 }
 
-/** A non-empty notification string, else null. */
+/** The notification message, else null — the ONE blank rule (server_state notificationMessage). */
 function notificationText(notification: unknown): string | null {
-	return typeof notification === 'string' && notification !== '' ? notification : null;
+	return notificationMessage(notification);
 }
 
 /**
@@ -285,10 +286,8 @@ export async function buildPageGlobals(
 		component_active: null,
 		stream_readers: [],
 		maintenance_mode: serverState.maintenance_mode,
-		dedalo_notification:
-			typeof serverState.notification === 'string' && serverState.notification !== ''
-				? serverState.notification
-				: false,
+		// RCX-139: ONE wire shape, shared with update_lock_components_state
+		dedalo_notification: currentNotification(),
 		data_version: DEDALO_DATA_VERSION,
 		...(await engineFacts(isLogged)),
 		dedalo_root_path: null,
@@ -503,8 +502,9 @@ async function getProjectsDefaultLangs(): Promise<ProjectLangEntry[]> {
 	const dataLang = currentDataLang();
 	const cached = projectsLangsCache.get(dataLang);
 	if (cached !== undefined) return cached;
+	const generation = currentSectionDataGeneration(); // before the first await (RCX-271 class)
 	const entries = await resolveProjectsDefaultLangs(dataLang);
-	projectsLangsCache.set(dataLang, entries);
+	memoizeDataReadAt(projectsLangsCache, dataLang, entries, generation);
 	return entries;
 }
 

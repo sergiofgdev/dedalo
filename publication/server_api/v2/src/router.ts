@@ -17,29 +17,30 @@
  */
 
 import { config } from './config';
-import { handleApiIndex, handleDatabases } from './routes/discovery';
-import { handleListTables, handleGetTable } from './routes/tables';
-import { handleListRecords, handleGetRecord } from './routes/records';
-import { handleTableSearch } from './routes/table-search';
-import { handleTextFragments, handleAvFragments } from './routes/fragments';
+import { MethodNotAllowedError, NotFoundError, ValidationError } from './errors';
+import { handleMcpRequest } from './mcp/server';
+import { handleError } from './middleware/error-handler';
 import { handleAvIndexationFragment } from './routes/av-indexation-fragment';
 import { handleBatch } from './routes/batch';
+import { handleApiIndex, handleDatabases } from './routes/discovery';
 import {
   handleDocs,
-  handleSwaggerUI,
+  handleOpenApiSpec,
+  handleScalarAssets,
   handleScalarUI,
   handleSwaggerAssets,
-  handleScalarAssets,
-  handleOpenApiSpec,
+  handleSwaggerUI,
 } from './routes/docs';
+import { handleAvFragments, handleTextFragments } from './routes/fragments';
 import { handleHealth } from './routes/health';
-import { handleMcpRequest } from './mcp/server';
-import { NotFoundError, MethodNotAllowedError } from './errors';
-import { handleError } from './middleware/error-handler';
+import { handleGetRecord, handleListRecords } from './routes/records';
+import { handleTableSearch } from './routes/table-search';
+import { handleGetTable, handleListTables } from './routes/tables';
 import { validateApiKey } from './security/auth';
 import { checkRateLimit } from './security/rate-limiter';
-import { noContent } from './utils/response';
 import { withRequestBudget } from './security/request-budget';
+import { stripBasePath } from './utils/base-path';
+import { noContent } from './utils/response';
 
 export type RouteHandler = (
   req: Request,
@@ -85,17 +86,36 @@ register('GET', '/:db/av-indexation-fragment', handleAvIndexationFragment);
 
 // Only captured params are percent-decoded; literal segments are compared raw. Decoding
 // the whole path before splitting would let an encoded %2F conjure an extra segment and
-// match a route the caller never spelled out.
+// match a route the caller never spelled out. The decode runs only AFTER the whole path
+// has matched, so a malformed escape on a path no route matches stays the 404 it is.
 function matchSegments(routeSegments: string[], pathSegments: string[]): Record<string, string> | null {
   if (routeSegments.length !== pathSegments.length) return null;
 
-  const params: Record<string, string> = {};
+  const raw: Record<string, string> = {};
   for (let i = 0; i < routeSegments.length; i++) {
     const routeSegment = routeSegments[i];
     if (routeSegment.startsWith(':')) {
-      params[routeSegment.slice(1)] = decodeURIComponent(pathSegments[i]);
+      raw[routeSegment.slice(1)] = pathSegments[i];
     } else if (routeSegment !== pathSegments[i]) {
       return null;
+    }
+  }
+  return decodeParams(raw);
+}
+
+/**
+ * decodeURIComponent throws URIError on a malformed escape (`%E0`, `%ZZ`). That is the
+ * CLIENT's malformed URL — a 400 — and un-caught it reached handleError as a non-ApiError:
+ * a logged 500 any anonymous caller could mint at will (RCX-268). Every captured param
+ * passes through here, so no route can be reached with the throw un-typed.
+ */
+function decodeParams(raw: Record<string, string>): Record<string, string> {
+  const params: Record<string, string> = {};
+  for (const [name, value] of Object.entries(raw)) {
+    try {
+      params[name] = decodeURIComponent(value);
+    } catch {
+      throw new ValidationError(`Path parameter "${name}" is not a valid percent-encoded string`);
     }
   }
   return params;
@@ -177,14 +197,12 @@ export async function routeRequest(req: Request): Promise<Response> {
     await validateApiKey(req);
 
     const url = new URL(req.url);
-    let pathname = url.pathname;
 
     // The routing table is written in deployment-independent terms (`/databases`, not
     // `/publication/server_api/v2/databases`). BASE_PATH — the subpath Apache or nginx mounts
-    // us under — is peeled off here, once, so relocating the API never touches a route.
-    if (config.BASE_PATH && pathname.startsWith(config.BASE_PATH)) {
-      pathname = pathname.slice(config.BASE_PATH.length) || '/';
-    }
+    // us under — is peeled off here, once, so relocating the API never touches a route. A
+    // path without it is routed as it is (direct access, a prefix-stripping proxy).
+    const pathname = stripBasePath(url.pathname);
 
     // MCP and the doc assets are handled ahead of findRoute because they are not exact-arity
     // segment matches: MCP_PATH is configurable (it need not be a single segment), and the

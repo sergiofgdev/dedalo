@@ -40,8 +40,10 @@ const ZERO_DEP = [
   'host_map_renderer.ts',
   // Retired artifacts (the provision record and its guards): plan.ts imports it.
   'retire.ts',
-  // The fapolicyd trust set (owner decision 2026-10-09): plan.ts renders the trust file with it.
-  'fapolicyd_trust.ts',
+  // The instance's fapolicyd rule set (C7 S4): plan.ts renders the rule file with it.
+  'fapolicyd_instance.ts',
+  // The fapolicyd rule file (C6 S4): init's host.fapolicyd_work prints it; install.sh holds its twin.
+  'fapolicyd_rules.ts',
   // The host-wide nginx map grammar and merge (spec §13.3): root's renderer copy loads them bare.
   '../rules/directives.ts',
   '../rules/host_map.ts',
@@ -62,6 +64,28 @@ const ZERO_DEP = [
   'init/report.ts',
   // How a decision is asked (P2): report.ts and tty.ts read it.
   'init/decision_class.ts',
+  'init/item_rules.ts',
+  // The words every question shares (clarity plan P2): compare.ts, draft.ts and pair.ts read it.
+  'init/item_text.ts',
+  // The typed questions of the API configuration and their words (P1/P2), and what init
+  // remembers of a draft between runs: pure — run.ts injects the prompter and the journal.
+  'init/api_questions.ts',
+  'init/api_ask.ts',
+  'init/draft_kept.ts',
+  'init/media_access.ts',
+  // Where the site logs and what rotates it (C7): compare.ts and draft.ts read the one judgement.
+  'init/web_logs.ts',
+  // The missing-MariaDB prerequisite's pure half (C7 S3 F5): compare.ts and run.ts read it.
+  'init/mariadb_prerequisite.ts',
+  // Init's last screen (clarity plan P4) and the `--questions` census (P5): the one list of public
+  // addresses (the work system's panel imports it), what a fetched address answered, the grants
+  // of the APIs' account, the screen itself, the census prompter — run.ts injects the doors.
+  'public_urls.ts',
+  'init/public_probe.ts',
+  'init/help.ts',
+  'init/grants.ts',
+  'init/final_screen.ts',
+  'init/questions.ts',
   ...readdirSync(join(PROVISION, 'render'))
     .filter(name => name.endsWith('.ts'))
     .map(name => `render/${name}`),

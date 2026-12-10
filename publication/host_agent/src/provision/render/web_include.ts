@@ -5,6 +5,23 @@
  * agent's media rules, the v1 API (its own FPM pool, decision A — only when the declaration has the
  * v1 block: a v2-only instance's include carries no Alias and no PHP handler) and the v2 API
  * (loopback proxy).
+ *
+ * THE v2 PROXY KEEPS THE MOUNT PATH. `site.api_paths.v2` reaches the v2 process unchanged
+ * (`ProxyPass http://127.0.0.1:<port><v2 path>/`; nginx `proxy_pass http://127.0.0.1:<port><v2 path>/;`)
+ * and the v2 units start the process with `BASE_PATH=<v2 path>` (render/unit_v2.ts), both read from
+ * ONE function, `v2MountPath` — so the include and the process cannot disagree. v2 builds every
+ * self-link (docs pages, their assets, the spec URL, openapi `servers`) from BASE_PATH; a proxy
+ * that stripped the prefix left BASE_PATH at v2's default, and the docs linked to paths the site
+ * does not serve (measured 2026-11-28: /docs loaded, Swagger blank, every link a 404). nginx gets the
+ * explicit URI rather than none: with a URI nginx passes the NORMALIZED path it matched the location
+ * against (dot segments resolved, slashes merged), so v2 routes exactly the path nginx judged; without
+ * one it would pass the client's raw request line.
+ * THE MOUNT PATH WITHOUT ITS SLASH (C10 S2): Apache's `<Location <v2 path>/>` matches only below the
+ * path, so `<v2 path>` itself fell through to the site and answered 404. The Apache include sends it
+ * to `<v2 path>/` with `RedirectMatch 301 ^<path>$ <path>/` (mod_alias: in APACHE_MODULES, which init
+ * enables/checks — test/unit/publication_host_apache_modules_census.test.ts counts it; the query is kept). nginx needs nothing: a prefix location ending in `/`
+ * served by proxy_pass answers the bare path with that 301 itself, the query kept, even against a
+ * site regex location (measured; test/unit/publication_host_v2_slash_redirect.test.ts pins both).
  * Effect `reload_web`, validator `web`: apply.ts renames it into place under the host web lock,
  * runs the server's configtest, restores the previous bytes on failure, and reloads only after a
  * passing configtest (with the post-reload active poll).
@@ -28,6 +45,17 @@
  * a pure function of the declaration and never depends on a discovered module list. The same text
  * serves Debian and EL; the families differ only in the socket path (layout.ts fpmLayout).
  *
+ * THE v1 RELEASE'S OWN RULES ARE HERE, NOT IN ITS `.htaccess`. The v1 tree ships two per-directory
+ * files (publication/server_api/v1): `json/.htaccess`, the router that turns the documented
+ * `<v1>/json/<call>` into `json/index.php?dedalo_get=<call>`, and `config_api/.htaccess`, which
+ * refuses the configuration directory to every visitor. The include keeps `AllowOverride None` (a
+ * release, pushed by the agent, never reconfigures the web server), so neither file is read: the
+ * documented call answered 404 (measured, C6 campaign 2026-11-30, Ubuntu 24.04 and RHEL 10.2) while
+ * `json/index.php?dedalo_get=…` answered 200. Both rules are rendered from V1_JSON_ROUTE and
+ * V1_DENIED_DIRS, for Apache AND nginx (which never reads an `.htaccess` at all), and
+ * test/unit/publication_host_v1_routing_census.test.ts holds the two to the release's files: a new
+ * `.htaccess` in the v1 tree, or a changed rule, is red until it is translated here.
+ *
  * nginx. The v1 location is `^~` (no regex location of the site's can take it) with a nested
  * handler location for the same pattern; nginx has no optional include, so the
  * media rules are included through a one-character class glob that matches zero files until the
@@ -38,7 +66,7 @@
 import { join } from 'node:path';
 import type { AgentLayout, WebServer } from '../layout';
 import { ABSOLUTE_PATH_PATTERN, API_PATH_PATTERN } from '../layout';
-import type { Artifact, RenderFacts, Renderer } from './types';
+import type { Artifact, Renderer, RenderFacts } from './types';
 import { artifact } from './types';
 
 /** src/rules/apply.ts RULES_FILE_PREFIX (that module reads the agent config; tests hold the two equal). */
@@ -57,11 +85,46 @@ export function zeroMatchGlob(path: string): string {
 /** The v1 handler's file pattern — matches every name Debian's, Ubuntu's and EL's PHP handlers claim (a stemless `.php` included). */
 export const PHP_HANDLER_PATTERN = '\\.ph(?:ar|p|tml)$';
 
+/**
+ * The v1 release's `json/.htaccess` router, as data. Its pattern `^/?(\w+)+/?$` is respelled
+ * without the nested quantifier (`(\w+)+` captures the same one word and backtracks
+ * exponentially on a long word that fails to match): the same names, the same `$1`. A
+ * per-directory pattern never sees the leading `/`.
+ */
+export const V1_JSON_ROUTE = Object.freeze({
+  /** The release directory the router serves. */
+  dir: 'json',
+  /** The release's own pattern, verbatim (the census reads the `.htaccess` and compares). */
+  releasePattern: '^/?(\\w+)+/?$',
+  /** The same language, per directory, without the nested quantifier. */
+  pattern: '^(\\w+)/?$',
+  /** The entry and its query; QSA keeps the visitor's own query (the access code, `lang`…). */
+  target: 'index.php?dedalo_get=$1',
+});
+
+/** The v1 release directories its `.htaccess` refuses to every visitor (`Require all denied`). */
+export const V1_DENIED_DIRS: readonly string[] = Object.freeze(['config_api']);
+
+/** A path as a literal inside a PCRE (nginx location / rewrite). */
+function regexLiteral(path: string): string {
+  return path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function checked(field: string, pattern: RegExp, value: string): string {
   if (!pattern.test(value) || value.split('/').includes('..')) {
     throw new Error(`render(web_include): ${field} '${value}' does not match ${pattern.source}. Nothing was rendered.`);
   }
   return value;
+}
+
+/**
+ * The v2 API's public mount path, `site.api_paths.v2`, grammar-checked: the include's proxy location
+ * and target AND the v2 units' `BASE_PATH=` (render/unit_v2.ts) — the one source both read.
+ * null without a site: no include is rendered, and v2's BASE_PATH is then the operator's (v2.env).
+ */
+export function v2MountPath(layout: AgentLayout): string | null {
+  if (layout.site === null) return null;
+  return checked('site.api_paths.v2', API_PATH_PATTERN, layout.site.v2ApiPath);
 }
 
 function values(layout: AgentLayout) {
@@ -87,7 +150,7 @@ function values(layout: AgentLayout) {
   return {
     rules: checked('the rules directory', ABSOLUTE_PATH_PATTERN, layout.state.rules),
     v1,
-    v2Path: checked('site.api_paths.v2', API_PATH_PATTERN, site.v2ApiPath),
+    v2Path: v2MountPath(layout) as string,
     v2Port,
   };
 }
@@ -114,6 +177,20 @@ function apacheV1(v1: { root: string; current: string; path: string; listen: str
     '        </If>',
     '    </FilesMatch>',
     '</Directory>',
+    "# The release's json/.htaccess, here (AllowOverride None: no .htaccess is read): <v1>/json/<call> → json/index.php?dedalo_get=<call>.",
+    `<Directory ${v1.current}/${V1_JSON_ROUTE.dir}>`,
+    '    RewriteEngine On',
+    `    RewriteBase ${v1.path}/${V1_JSON_ROUTE.dir}/`,
+    '    RewriteCond %{REQUEST_FILENAME} !-d',
+    '    RewriteCond %{REQUEST_FILENAME} !-f',
+    `    RewriteRule ${V1_JSON_ROUTE.pattern} ${V1_JSON_ROUTE.target} [QSA,L]`,
+    '</Directory>',
+    ...V1_DENIED_DIRS.flatMap(dir => [
+      `# The release's ${dir}/.htaccess, here: the configuration is never served.`,
+      `<Directory ${v1.current}/${dir}>`,
+      '    Require all denied',
+      '</Directory>',
+    ]),
     '',
   ];
 }
@@ -123,6 +200,14 @@ function nginxV1(v1: { current: string; path: string; listen: string }): string[
     "# Publication API v1, in its OWN PHP-FPM pool (never the site's). ^~: no regex location of the site takes it.",
     `location ^~ ${v1.path}/ {`,
     `    alias ${v1.current}/;`,
+    "    # The release's json/.htaccess (nginx reads none): <v1>/json/<call> → json/index.php?dedalo_get=<call>, the query kept.",
+    `    rewrite ^${regexLiteral(v1.path)}/${V1_JSON_ROUTE.dir}/${V1_JSON_ROUTE.pattern.slice(1)} ${v1.path}/${V1_JSON_ROUTE.dir}/${V1_JSON_ROUTE.target} last;`,
+    ...V1_DENIED_DIRS.flatMap(dir => [
+      `    # The release's ${dir}/.htaccess: the configuration is never served.`,
+      `    location ^~ ${v1.path}/${dir}/ {`,
+      '        deny all;',
+      '    }',
+    ]),
     `    location ~ ${PHP_HANDLER_PATTERN} {`,
     '        include fastcgi_params;',
     '        fastcgi_param SCRIPT_FILENAME $request_filename;',
@@ -147,10 +232,12 @@ export function apacheWebInclude(layout: AgentLayout): string {
     `IncludeOptional ${v.rules}/${MEDIA_RULES_FILE_PREFIX}.apache.conf`,
     '',
     ...(v.v1 === null ? [] : apacheV1(v.v1)),
-    `# Publication API v2, on 127.0.0.1:${v.v2Port}.`,
+    `# Publication API v2, on 127.0.0.1:${v.v2Port}. The path passes unchanged: v2 runs with BASE_PATH=${v.v2Path}.`,
+    `# ${v.v2Path} without its slash is sent to ${v.v2Path}/ (the Location below matches only below it; the query is kept).`,
+    `RedirectMatch 301 ^${regexLiteral(v.v2Path)}$ ${v.v2Path}/`,
     `<Location ${v.v2Path}/>`,
-    `    ProxyPass        http://127.0.0.1:${v.v2Port}/`,
-    `    ProxyPassReverse http://127.0.0.1:${v.v2Port}/`,
+    `    ProxyPass        http://127.0.0.1:${v.v2Port}${v.v2Path}/`,
+    `    ProxyPassReverse http://127.0.0.1:${v.v2Port}${v.v2Path}/`,
     '</Location>',
     '',
   ].join('\n');
@@ -165,9 +252,11 @@ export function nginxWebInclude(layout: AgentLayout): string {
     `include ${zeroMatchGlob(`${v.rules}/${MEDIA_RULES_FILE_PREFIX}.nginx.conf`)};`,
     '',
     ...(v.v1 === null ? [] : nginxV1(v.v1)),
-    `# Publication API v2, on 127.0.0.1:${v.v2Port}.`,
-    `location ${v.v2Path}/ {`,
-    `    proxy_pass http://127.0.0.1:${v.v2Port}/;`,
+    `# Publication API v2, on 127.0.0.1:${v.v2Port}. The path passes unchanged: v2 runs with BASE_PATH=${v.v2Path}.`,
+    `# ${v.v2Path} without its slash: nginx itself answers 301 ${v.v2Path}/ (a proxied prefix location ending in /).`,
+    "# ^~: no regex location of the site (a `~* \\.(css|js)$` static block) takes the docs pages' assets.",
+    `location ^~ ${v.v2Path}/ {`,
+    `    proxy_pass http://127.0.0.1:${v.v2Port}${v.v2Path}/;`,
     '    proxy_set_header Host $host;',
     '    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
     '    proxy_set_header X-Forwarded-Proto $scheme;',

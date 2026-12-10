@@ -22,8 +22,14 @@ import { dispatchRqo } from '../../src/core/api/dispatch.ts';
 import type { Rqo } from '../../src/core/concepts/rqo.ts';
 import { sql } from '../../src/core/db/postgres.ts';
 import { applyTemporalLiteralChanges } from '../../src/core/section/record/temporal.ts';
+import {
+	clearTemporalScratch,
+	readTemporalScratch,
+	temporalScratchAddress,
+} from '../../src/core/section/record/temporal_store.ts';
 import { resolvePrincipal } from '../../src/core/security/permissions.ts';
 import { createSession, getSession } from '../../src/core/security/session_store.ts';
+import { countRecordActivityRows, sweepRecordActivityRows } from '../helpers/activity_rows.ts';
 import { registerSessionCleanup } from '../helpers/session_cleanup.ts';
 
 registerSessionCleanup();
@@ -78,6 +84,12 @@ afterAll(async () => {
 			[target.sectionTipo, target.sectionId],
 		);
 	}
+	// the records it minted in the SHARED test3 logged NEW/SAVE rows (W5 review 3 #8)
+	const ids = createdTargets.map((target) => target.sectionId);
+	if (ids.length > 0) {
+		expect(await sweepRecordActivityRows(SECTION, ids)).toBeGreaterThanOrEqual(ids.length);
+	}
+	expect(await countRecordActivityRows(SECTION, ids)).toBe(0);
 });
 
 describe('WC-059 — the literal door NORMALIZES, it does not re-apply the delta', () => {
@@ -446,5 +458,98 @@ describe('WC-059 — add_new_element creates the TARGET, never the host', () => 
 			[SECTION, SENTINEL_ID],
 		)) as { row_text: string }[];
 		expect(hostAfter[0]?.row_text).toBe(hostBefore[0]?.row_text);
+	});
+});
+
+describe('W5 review #16 — the created link takes the next position-local id (withScratchItemIds)', () => {
+	const SCOPE = 'w5_scratch_item_ids';
+
+	afterAll(async () => {
+		await clearTemporalScratch(-1, SCOPE);
+	});
+
+	test('a persisted add_new_element stores the new locator at id = max(existing) + 1', async () => {
+		await clearTemporalScratch(-1, SCOPE);
+		const existing = createdTargets[0];
+		expect(existing, 'FLOOR: the add_new_element leg above created a target').toBeDefined();
+		const source = {
+			model: 'component_portal',
+			tipo: PORTAL,
+			section_tipo: SECTION,
+			section_id: SENTINEL_ID,
+			mode: 'edit',
+			lang: 'lg-nolan',
+			is_temporal: true,
+			temporal_scope: SCOPE,
+		};
+		const response = await dispatchRqo(
+			{
+				action: 'save',
+				dd_api: 'dd_core_api',
+				prevent_lock: true,
+				source,
+				data: {
+					entries: [
+						{
+							type: 'dd151',
+							section_tipo: existing?.sectionTipo,
+							section_id: String(existing?.sectionId),
+							from_component_tipo: PORTAL,
+						},
+					],
+					changed_data: [{ action: 'add_new_element', value: SECTION }],
+				},
+			} as unknown as Rqo,
+			tsContext as never,
+		);
+		expect(response.status).toBe(200);
+		const created = (response.body as { data: { created_section_id?: unknown } }).data
+			.created_section_id;
+		expect(Number.isInteger(created)).toBe(true);
+		createdTargets.push({ sectionTipo: SECTION, sectionId: created as number });
+		const address = await temporalScratchAddress(source as never);
+		expect(address, 'FLOOR: the source opted into the scratch store').not.toBeNull();
+		const stored = (await readTemporalScratch(-1, address as never)) as Record<string, unknown>[];
+		// the base carries id 1 (positional re-stamp); the created link is the next id
+		expect(stored.map((item) => [Number(item.section_id), item.id])).toEqual([
+			[existing?.sectionId, 1],
+			[created, 2],
+		]);
+	});
+});
+
+describe('B10 request-lang law — a lang-less temporal save speaks the request data lang', () => {
+	test('a translatable temporal save with no source.lang echoes currentDataLang, not lg-nolan', async () => {
+		const { getTranslatableByTipo } = await import('../../src/core/ontology/resolver.ts');
+		const { config } = await import('../../src/config/config.ts');
+		const L = 'lg-ell';
+		// FLOOR: a translatable literal, and a data lang that is no install default.
+		expect(await getTranslatableByTipo(LITERAL)).toBe(true);
+		expect([config.menu.dataLang, config.lang.dataLangDefault]).not.toContain(L);
+		const session = tsContext.session as Record<string, unknown>;
+		const response = await dispatchRqo(
+			{
+				action: 'save',
+				dd_api: 'dd_core_api',
+				prevent_lock: true,
+				source: {
+					model: 'component_input_text',
+					tipo: LITERAL,
+					section_tipo: SECTION,
+					section_id: SENTINEL_ID,
+					mode: 'edit',
+					is_temporal: true,
+				},
+				data: {
+					entries: [],
+					changed_data: [{ action: 'set_data', value: [{ id: 1, value: 'x' }] }],
+				},
+			} as unknown as Rqo,
+			{ ...tsContext, session: { ...session, dataLang: L } } as never,
+		);
+		expect(response.status).toBe(200);
+		const body = response.body as { data: { data: Record<string, unknown>[] } };
+		const item = body.data.data.find((entry) => entry.tipo === LITERAL);
+		expect(item?.lang).toBe(L);
 	});
 });

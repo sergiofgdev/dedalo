@@ -40,13 +40,15 @@ import {
 import { assertTestDatabase } from '../../src/core/test_data/test_database_marker.ts';
 import { getLoadedTool } from '../../src/core/tools/loader.ts';
 import type { ToolActionContext } from '../../src/core/tools/module.ts';
-import { parseRdfGraph } from '../../src/core/tools/rdf_graph.ts';
+import { parseRdfGraph, RDF_GRAPH_MAX_TRIPLES } from '../../src/core/tools/rdf_graph.ts';
+import { type RdfMapEntry, XML_MAX_NODES } from '../../src/core/tools/rdf_xml.ts';
 import {
-	importRdfBatch,
-	loadRdf,
-	loadRdfBatch,
+	importRdfBatch as importRdfBatchUnseamed,
+	loadRdfBatch as loadRdfBatchUnseamed,
+	loadRdf as loadRdfUnseamed,
 	RDF_IRI_DEADLINE_MS,
 	RDF_MAX_URIS,
+	type RdfImportCall,
 	type RdfOutcome,
 	rdfFileUrl,
 } from '../../tools/tool_import_rdf/server/index.ts';
@@ -55,6 +57,7 @@ import {
 	findTermRecord,
 	RDF_EQUIVALENT_WITHHELD,
 	RDF_EQUIVALENTS_PER_SEARCH,
+	RDF_MAX_TERM_IDENTIFIERS,
 } from '../../tools/tool_import_rdf/server/rdf_import_execute.ts';
 import {
 	engineRdfOntologyReader,
@@ -75,6 +78,7 @@ import {
 	runRdfImport,
 	subjectOf,
 } from '../../tools/tool_import_rdf/server/rdf_import_run.ts';
+import { withImportRdfSeamForTests } from '../../tools/tool_import_rdf/server/rdf_seam.ts';
 import { toolTimeMachineBulkRevert } from '../../tools/tool_time_machine/server/bulk_revert.ts';
 import { countActivityRows, sweepActivityRows } from '../helpers/activity_rows.ts';
 import { mustGet } from '../helpers/assert.ts';
@@ -88,6 +92,30 @@ import {
 import { DB_READY } from '../helpers/db_ready.ts';
 import { refusalOf } from '../helpers/refusal.ts';
 import { cleanScratchRecord, cleanScratchTipo } from '../helpers/test_data.ts';
+
+/**
+ * The tool's door transport is NOT a parameter (OUTBOUND_SPEC §3): a gate fakes a
+ * site only inside `withImportRdfSeamForTests`. These wrappers keep the call
+ * shapes below — `(…, deps, deadlineMs?)` — by opening the seam around each call.
+ */
+function loadRdf(uri: string, map: RdfMapEntry[], deps: HarvestDeps = {}, deadlineMs?: number) {
+	return withImportRdfSeamForTests({ harvest: deps }, () => loadRdfUnseamed(uri, map, deadlineMs));
+}
+function loadRdfBatch(
+	values: readonly string[],
+	map: RdfMapEntry[],
+	deps: HarvestDeps = {},
+	deadlineMs?: number,
+) {
+	return withImportRdfSeamForTests({ harvest: deps }, () =>
+		loadRdfBatchUnseamed(values, map, deadlineMs),
+	);
+}
+function importRdfBatch(call: RdfImportCall, deps: HarvestDeps = {}, deadlineMs?: number) {
+	return withImportRdfSeamForTests({ harvest: deps }, () =>
+		importRdfBatchUnseamed(call, deadlineMs),
+	);
+}
 
 /**
  * A wire body without its `debug` block — what a production install sends. The
@@ -1307,6 +1335,32 @@ describe.if(DB_READY)('tool_import_rdf: the import (graph → ontology → recor
 		return track(await runRdfImport({ ...base, ontology }));
 	}
 
+	test('RCX-081: a document past the reader’s or the graph’s bounds is refused with NOTHING in result.rdf (control: a readable one lists its subjects)', async () => {
+		const caller = await wRecord();
+		const RDF_OPEN =
+			'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:p="https://p.test/">';
+		// past the reader's node bound: refused while parsing, before any tree
+		const flat = `${RDF_OPEN}${'<a/>'.repeat(XML_MAX_NODES + 1)}</rdf:RDF>`;
+		// under the reader's bound, past the graph's statement bound: refused by the graph
+		const statement =
+			'<rdf:Description rdf:about="https://s.test/x"><p:v>v</p:v></rdf:Description>';
+		const wide = `${RDF_OPEN}${statement.repeat(RDF_GRAPH_MAX_TRIPLES + 1)}</rdf:RDF>`;
+		// each leg proves ITS bound (debug coordinates): with the reader bound off,
+		// the flat document would still be refused — by the graph's triple bound
+		for (const [doc, bound] of [
+			[flat, 'nodes'],
+			[wide, 'triples'],
+		] as const) {
+			const result = await withDebugErrors(() => run(runBase(caller, { [wIri('coinBig')]: doc })));
+			expect(result.errors.map((entry) => entry.error.code)).toEqual(['tool.rdf_graph_too_large']);
+			expect(result.errors[0]?.error.debug?.coordinates?.bound).toBe(bound);
+			expect(result.rdf).toHaveLength(0);
+		}
+		const readable = await run(runBase(caller, { [wIri('coinOk')]: coinDoc('coinOk', []) }));
+		expect(readable.rdf).toHaveLength(1);
+		expect(readable.rdf[0]?.subjects.length).toBeGreaterThan(0);
+	});
+
 	test('a term that does not fit the IRI’s budget is NOT linked — "not fetched — run again" — and the next run completes it', async () => {
 		const caller = await wRecord();
 		const docs = {
@@ -1704,12 +1758,15 @@ describe.if(DB_READY)('tool_import_rdf: the import (graph → ontology → recor
 		expect((await wItems(two, 'iri', IRI)).map((i) => i.iri)).toEqual([eqIri('eqF')]);
 	});
 
-	test('EVERY equivalent is searched, however many (RDF_EQUIVALENTS_PER_SEARCH per search) — its own and blanks not counted', async () => {
+	test('EVERY equivalent inside the per-term bound is searched (RDF_EQUIVALENTS_PER_SEARCH per search) — its own and blanks not counted', async () => {
 		const op = { section_tipo: SECTION, match_component_tipo: IRI, match_value: wIri('mintCap') };
 		const many = (tag: string, n: number) =>
 			Array.from({ length: n }, (_, i) => eqIri(`${tag}-${i}`));
-		// Past two searches' worth, its own IRI and blanks in front.
-		const full = many('capA', 2 * RDF_EQUIVALENTS_PER_SEARCH + 1);
+		// Past two searches' worth once the http twins are counted (2n + 1 values),
+		// inside RDF_MAX_TERM_IDENTIFIERS; its own IRI and blanks in front.
+		const full = many('capA', RDF_EQUIVALENTS_PER_SEARCH + 1);
+		expect(2 * full.length + 1).toBeGreaterThan(2 * RDF_EQUIVALENTS_PER_SEARCH);
+		expect(2 * full.length + 2).toBeLessThanOrEqual(RDF_MAX_TERM_IDENTIFIERS);
 		const padded = [` ${op.match_value} `, '', '  ', ...full];
 		// None held: no record is the term (the creation case — never a refusal).
 		expect(await findTermRecord({ ...op, match_equivalents: padded }, ROOT_PRINCIPAL)).toBeNull();
@@ -1720,6 +1777,27 @@ describe.if(DB_READY)('tool_import_rdf: the import (graph → ontology → recor
 		const second = await knownTerm(full[1] as string);
 		expect(await findTermRecord({ ...op, match_equivalents: full }, ROOT_PRINCIPAL)).toEqual(
 			expect.stringContaining(`held by 2 different records (${second}, ${last})`),
+		);
+	});
+
+	test('RCX-234: a term naming more than RDF_MAX_TERM_IDENTIFIERS identifiers is refused BEFORE any search — never a false none', async () => {
+		const op = { section_tipo: SECTION, match_component_tipo: IRI, match_value: wIri('mintOver') };
+		const over = Array.from({ length: RDF_MAX_TERM_IDENTIFIERS / 2 }, (_, i) =>
+			eqIri(`capOver-${i}`),
+		);
+		// control: one identifier fewer is searched, and the record holding the last one found
+		const inside = over.slice(0, -1);
+		const holder = await knownTerm(inside.at(-1) as string);
+		expect(await findTermRecord({ ...op, match_equivalents: inside }, ROOT_PRINCIPAL)).toBe(holder);
+		// over the bound: refused (a sentence), even though a record holds one of them
+		const refused = await findTermRecord({ ...op, match_equivalents: over }, ROOT_PRINCIPAL);
+		expect(refused).toEqual(
+			expect.stringContaining(`more than ${RDF_MAX_TERM_IDENTIFIERS} identifiers`),
+		);
+		// refused before any search: its own identifier, held, is not even looked up
+		await knownTerm(op.match_value);
+		expect(await findTermRecord({ ...op, match_equivalents: over }, ROOT_PRINCIPAL)).toEqual(
+			expect.stringContaining('names more than'),
 		);
 	});
 

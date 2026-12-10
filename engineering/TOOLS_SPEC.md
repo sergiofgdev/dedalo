@@ -46,7 +46,7 @@ interface ToolServerModule {
 }
 interface ToolActionSpec {
   // declarative gate — see "Choosing a permission kind" below for record/tipo/record_tipo
-  permission: 'section'|'section_list'|'targets'|'tipo'|'record'|'record_tipo'|'developer'|null;
+  permission: 'section'|'section_list'|'targets'|'tipo'|'record'|'record_tipo'|'developer'|'global_admin'|null;
   minLevel?: number;                            // dd774 level (1 read / 2 write / 3 admin), default 2
   sectionTipos?: (options) => unknown[];        // REQUIRED for 'section_list': the batch's targets
   targets?: (options) => WriteTarget[];         // REQUIRED for 'targets': the action's WRITE targets
@@ -107,7 +107,8 @@ property of `apiActions`, and the handler is a typed function, so PHP's
 `tools/tool_dev_template/server/index.ts` is the exemplar: EVERY permission kind
 the contract declares (`section`, `section_list` + its `sectionTipos` extractor,
 `targets` + its `targets` extractor — as `scoped_batch_demo` —
-`tipo`, `record`, `record_tipo` — as `component_write_demo` — and `developer`)
+`tipo`, `record`, `record_tipo` — as `component_write_demo` — `developer` and
+`global_admin`)
 plus a null-spec action, `backgroundRunnable`, the background-only
 `publishProgress` / `signal` seams, `isAvailable` and the lifecycle hooks. For
 which kind an action should declare, see *Choosing a permission kind* below —
@@ -271,10 +272,11 @@ section) — drops a tool whose `properties.mode` names another mode (PHP
 `build_structure_context` :1869), and attaches each remaining tool's config. The
 mode is a stamp rule, not a registry one: `getSectionTools` still lists an
 edit-only tool in list mode; the section's LIST context does not ship it.
-NOT covered: the indexation grid's embedded tool cells
-(`section/indexation_grid.ts` `elementToolContext`, mode `indexation_list`) read
-`getElementTools` directly and apply no mode filter — an open owner question
-(T2-B5), current behaviour kept.
+The rule is ONE exported predicate, `toolShowsInMode`, shared by every toolbar
+stamp AND the indexation grid's embedded tool cells (`section/indexation_grid.ts`
+`elementToolContext`, mode `indexation_list`): a grid tool of another mode ships
+`{}`, as PHP did (owner ruling TOOLS-B5,
+WC-2026-11-27-indexation-grid-tool-mode).
 
 ### Reaching a component tool from a section LIST
 
@@ -886,7 +888,7 @@ WITH a server module: `tool_bibliography_acquisition`, `tool_dev_template`,
 `tool_media_versions`, `tool_numisdata_acquisition`, `tool_ontology`, `tool_ontology_parser`,
 `tool_pdf_extractor`, `tool_posterframe`, `tool_propagate_component_data`,
 `tool_sitebuilder`, `tool_tc`, `tool_time_machine`, `tool_transcription`,
-`tool_update_cache`, `tool_upload`.
+`tool_uca_maps`, `tool_update_cache`, `tool_upload`.
 
 WITHOUT one: `tool_assistant`, `tool_cataloging`, `tool_dd_label`,
 `tool_diffusion`, `tool_indexation`, `tool_numisdata_epigraphy`,

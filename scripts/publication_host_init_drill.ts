@@ -45,7 +45,7 @@
  * red, but a REQUIRED leg was skipped — never 'OK' over a property nobody measured.
  *
  * THE PROMPT TABLE (`PROMPTS`) is the one place that knows how init's terminal asks: the
- * source-digest confirmation, `Apply these N changes? [y/N]`, a decision's typed option, the
+ * source-digest confirmation, `Apply these N changes? [y/N]`, a decision's numbered choice, the
  * hidden secrets asked twice. The secret steps run through a pty (`script -qec`), as the
  * spec requires; the pre-created-API-files variant runs without one (`--yes`).
  */
@@ -230,11 +230,8 @@ export interface DrillSecrets {
 
 /** The drill's answers to the visible prompts that have no default. */
 const DRILL_VISIBLE: Readonly<Record<string, string>> = Object.freeze({
-	'v1 database user': 'drill_v1',
-	'v2 database user': 'drill_v2',
-	'v2 database names (comma list)': 'drill_web',
-	'v1 database name': 'drill_web',
-	'v1 API entity': 'drill',
+	'MariaDB account for the public APIs (read-only)': 'drill_ro',
+	'Databases API v2 reads (names, separated by commas)': 'drill_web',
 });
 
 /**
@@ -264,20 +261,28 @@ const PROMPT_RULES: PromptRule[] = [
 		pattern: /API_WEB_USER_CODE[^\n]*:\s*$/,
 		answer: (_m, s) => s.apiWebUserCode,
 	},
-	// A decision with a default — init/tty.ts prints `choose a | b (default a — type it): ` for a
-	// typed one (init/decision_class.ts) and `(default a — Enter takes it)` for the rest. The drill
-	// TYPES the default in both cases (it answers by id, never by Enter). Decisions whose only answer
-	// is manual, or that have one option, are not asked at all (init/run.ts askDecisions).
+	// A decision with a recommended option — init/tty.ts prints its numbered options and then
+	// `Your choice [1-2, Enter = <n>]: `. The drill TYPES that number (never a bare Enter). An option
+	// that edits a file of the operator's then asks `<label>: type yes to confirm, …: `. Decisions
+	// whose only answer is by hand, or that have one option, are not asked at all (init/run.ts
+	// askDecisions); one that recommends no option has no rule here, so the drill goes red on it.
 	{
-		name: 'decision (default)',
-		pattern: /^choose [^\n]*\(default ([a-z0-9_-]+) — (?:type it|Enter takes it)\):\s*$/m,
+		name: 'decision (confirm an edit of an operator file)',
+		pattern: /: type yes to confirm[^\n]*:\s*$/,
+		answer: () => 'yes',
+	},
+	{
+		name: 'decision (recommended)',
+		pattern: /^Your choice \[[^\]\n]*Enter = (\d+)\]:\s*$/m,
 		answer: (m) => m[1] ?? null,
 	},
-	// The visible values with NO default (init/run.ts SECRET_PROMPTS): the drill's own (no database is reached).
+	// The visible values with NO default (init/api_questions.ts SECRET_PROMPTS): the drill's own (no
+	// database is reached). The read-only account, and the database names when the draft carries
+	// none. Every other database question has a default (v1 follows v2's account and database).
 	{
 		name: 'visible value (no default)',
 		pattern:
-			/(v[12] database user|v2 database names \(comma list\)|v1 database name|v1 API entity): $/,
+			/(MariaDB account for the public APIs \(read-only\)|Databases API v2 reads \(names, separated by commas\)): $/,
 		answer: (m) => DRILL_VISIBLE[m[1] as string] ?? null,
 	},
 	// A visible value with its default in brackets: type the default. An EMPTY default (`[]`, the v2
@@ -344,6 +349,114 @@ export async function drivePty(
 	for (const secret of [secrets.dbPassword, secrets.apiWebUserCode])
 		transcript = transcript.split(secret).join('[SECRET LEAKED]');
 	return { code, transcript, answered };
+}
+
+/* ── init's last screen (final_screen.ts) ──────────────────────────────────────────── */
+
+/** What the drill expects of API v2 on the last screen: its release pushed (First use), or not yet. */
+export type V2Expectation = 'installed' | 'not_installed';
+
+/** The terminal text without colour codes or carriage returns (the pty adds both). */
+function plainLines(transcript: string): string[] {
+	const ansi = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*[A-Za-z]`, 'g');
+	return transcript.replace(ansi, '').replace(/\r/g, '').split('\n');
+}
+
+/*
+ * THE LAST SCREEN, JUDGED (clarity plan P4): init's final lines, from `The public addresses of
+ * <domain>` to the pairing line. Before First use (no release pushed) API v2 must say it is not
+ * installed yet and list its addresses, unfetched; after it every fetched address must be `[ok]`
+ * and the count line must agree. Any `[NOT OK]` line, a missing screen, an API v1 neither fetched
+ * nor said to be not installed, are problems. [] = the screen is what it should be.
+ */
+
+/** The lines of the last screen of `domain` (after its first line, before the pairing line), or why there are none. */
+function lastScreenOf(transcript: string, domain: string): string[] | string {
+	const lines = plainLines(transcript);
+	const heading = `The public addresses of ${domain}, fetched`;
+	// The LAST screen (a transcript of several runs holds several): the last heading, searched backwards.
+	const start = lines.map((line) => line.startsWith(heading)).lastIndexOf(true);
+	if (start < 0) return `init printed no last screen for ${domain}`;
+	const end = lines.findIndex((line, index) => index > start && line.startsWith('Pairing: '));
+	if (end < 0) return `the last screen of ${domain} has no pairing line`;
+	return lines.slice(start + 1, end);
+}
+
+/** What the screen says, read once. */
+interface ScreenRead {
+	readonly screen: readonly string[];
+	readonly okRows: readonly string[];
+	readonly notOk: readonly string[];
+}
+
+const okRowsOf = (read: ScreenRead, api: string): number =>
+	read.okRows.filter((line) => line.includes(`(API ${api}, `)).length;
+
+const saysNotInstalled = (read: ScreenRead, api: string): boolean =>
+	read.screen.some((line) =>
+		line.trim().startsWith(`API ${api} is not installed on this host yet`),
+	);
+
+/** Before First use: v2 said to be not installed, its addresses listed, nothing fetched. */
+function beforeFirstUse(read: ScreenRead): string[] {
+	const listed = read.screen.some((line) => /^ {6}https?:\/\/\S+\/health {2}\(API v2, /.test(line));
+	return [
+		...(saysNotInstalled(read, 'v2')
+			? []
+			: ['before First use, API v2 is not said to be not installed yet']),
+		...(read.okRows.length === 0
+			? []
+			: [`before First use, ${read.okRows.length} addresses were fetched`]),
+		...(listed ? [] : ['before First use, the v2 addresses are not listed']),
+	];
+}
+
+/** After First use: v2 fetched, every fetched address [ok], and the count line says so. */
+function afterFirstUse(read: ScreenRead): string[] {
+	const problems = [
+		...(saysNotInstalled(read, 'v2')
+			? ['after First use, API v2 is said to be not installed']
+			: []),
+		...(okRowsOf(read, 'v2') === 0 ? ['after First use, no API v2 address was fetched [ok]'] : []),
+	];
+	const fetched = read.okRows.length + read.notOk.length;
+	const counted = read.screen.some(
+		(line) => line.trim() === `All ${fetched} fetched addresses answer as they should.`,
+	);
+	if (read.notOk.length === 0 && !counted)
+		problems.push(`the count line does not say all ${fetched} fetched addresses answer`);
+	return problems;
+}
+
+/** v1, when served: fetched [ok], or said to be not installed. */
+function v1Problems(read: ScreenRead): string[] {
+	const served = read.screen.some((line) => line.includes('/docu/ui/'));
+	return served && okRowsOf(read, 'v1') === 0 && !saysNotInstalled(read, 'v1')
+		? ['API v1 is neither fetched [ok] nor said to be not installed']
+		: [];
+}
+
+/**
+ * THE LAST SCREEN, JUDGED (see the block above): [] = the screen is what it should be.
+ */
+export function lastScreenProblems(
+	transcript: string,
+	domain: string,
+	v2: V2Expectation,
+): string[] {
+	const screen = lastScreenOf(transcript, domain);
+	if (typeof screen === 'string') return [screen];
+	const trimmed = screen.map((line) => line.trimStart());
+	const read: ScreenRead = {
+		screen,
+		okRows: screen.filter((_line, index) => trimmed[index]?.startsWith('[ok]')),
+		notOk: screen.filter((_line, index) => trimmed[index]?.startsWith('[NOT OK]')),
+	};
+	return [
+		...read.notOk.map((line) => `an address does not answer as it should: ${line.trim()}`),
+		...(v2 === 'not_installed' ? beforeFirstUse(read) : afterFirstUse(read)),
+		...v1Problems(read),
+	];
 }
 
 /* ── the source, the Bun mirror ────────────────────────────────────────────────────── */
@@ -1228,6 +1341,12 @@ async function guidedInstall(
 		run.answered.includes('apply changes'),
 		`${instance}: init never asked to apply its changes; answered ${run.answered.join(', ')}\n${run.transcript.slice(-4000)}`,
 	);
+	// A first install: no release was pushed yet, so the last screen says so (and fetches nothing).
+	const screen = lastScreenProblems(run.transcript, domain, 'not_installed');
+	check(
+		screen.length === 0,
+		`${instance}: the last screen is wrong: ${screen.join('; ')}\n${run.transcript.slice(-4000)}`,
+	);
 	return run.transcript;
 }
 
@@ -1321,6 +1440,50 @@ export const LEGS: readonly Leg[] = Object.freeze([
 				.slice(before)
 				.filter((p) => p.phase === 'done');
 			check(changed.length === 0, `the re-run changed ${changed.map((p) => p.item).join(', ')}`);
+		},
+	},
+	{
+		name: 'last-screen-after-first-use',
+		family: 'both',
+		required: true,
+		what: "after a v2 release is pushed through the agent (what the panel's First use does), a re-run of init fetches every public API v2 address through the web server and every one answers [ok]; v1, never pushed, is said to be not installed yet",
+		async run(ctx) {
+			const socket = `/run/dedalo_publication_host/${INSTANCE}/agent.sock`;
+			const built = await miniV2Release(ctx, 'fu1');
+			// The bundle is written here; on Debian the host is a container: the agent call runs there.
+			const release = { ...built, file: `/root/mini_v2_fu1.tar.gz` };
+			await copyIn(ctx, built.file, release.file);
+			const posted = await agentPost(
+				ctx,
+				socket,
+				INSTANCE,
+				'/publication/host_agent/v1/releases/v2',
+				release,
+			);
+			check(
+				posted.status === 200,
+				`release.install ${release.id} answered ${posted.status}: ${posted.body}`,
+			);
+			try {
+				await must(
+					ctx,
+					`for i in $(seq 1 60); do curl -sk --max-time 5 --resolve ${DOMAIN}:443:127.0.0.1 https://${DOMAIN}/dedalo/publication/server_api/v2/health 2>/dev/null | grep -q '"release":"fu1"' && exit 0; sleep 0.5; done; exit 1`,
+					'v2 answers its /health through the web server',
+				);
+				const done = await ctx.runner.sh(
+					`${rerunSh(INSTANCE, `/home/${DOMAIN}`, '-- --yes --no-pair')} </dev/null`,
+				);
+				check(done.code === 0, `the re-run exited ${done.code}\n${done.out}${done.err}`);
+				const problems = lastScreenProblems(done.out, DOMAIN, 'installed');
+				check(
+					problems.length === 0,
+					`the last screen after First use: ${problems.join('; ')}\n${done.out.slice(-4000)}`,
+				);
+			} finally {
+				// The next legs expect no v2 of this instance answering.
+				const unit = await instanceUnits(ctx, INSTANCE);
+				await ctx.runner.sh(`systemctl stop ${unit.v2Unit}`, { timeoutMs: 60_000 });
+			}
 		},
 	},
 	{
@@ -1450,7 +1613,7 @@ export const LEGS: readonly Leg[] = Object.freeze([
 			const digest = await sourceDigest(ctx);
 			const vhostId = `web.vhost.${vhostSha8(ctx.args.family === 'el' ? `/etc/httpd/conf.d/${SECOND_DOMAIN}-ssl.conf` : `/etc/apache2/sites-available/${SECOND_DOMAIN}-ssl.conf`, 443, SECOND_DOMAIN)}`;
 			const first = await ctx.runner.sh(
-				`${installSh(ctx, SECOND_INSTANCE, `--source ${q(ctx.source)} --draft /root/${SECOND_INSTANCE}.draft.json --mirror ${ctx.mirror} --source-digest ${digest} -- --yes --no-pair --decide ${vhostId}=act`)} </dev/null`,
+				`${installSh(ctx, SECOND_INSTANCE, `--source ${q(ctx.source)} --draft /root/${SECOND_INSTANCE}.draft.json --mirror ${ctx.mirror} --source-digest ${digest} -- --yes --no-pair --decide ${vhostId}=act --decide home.root=act`)} </dev/null`,
 			);
 			check(
 				first.code === 3,
@@ -1472,7 +1635,7 @@ export const LEGS: readonly Leg[] = Object.freeze([
 			// Source mode again: rerun.env (re-run mode's input) is written only by a run that ENDED
 			// right (init.keep_ref is always last), and the first run ended REFUSED on the secrets.
 			const second = await ctx.runner.sh(
-				`${installSh(ctx, SECOND_INSTANCE, `--source ${q(ctx.source)} --draft /root/${SECOND_INSTANCE}.draft.json --mirror ${ctx.mirror} --source-digest ${digest} -- --yes --no-pair --decide ${vhostId}=act`)} </dev/null`,
+				`${installSh(ctx, SECOND_INSTANCE, `--source ${q(ctx.source)} --draft /root/${SECOND_INSTANCE}.draft.json --mirror ${ctx.mirror} --source-digest ${digest} -- --yes --no-pair --decide ${vhostId}=act --decide home.root=act`)} </dev/null`,
 			);
 			check(
 				second.code === 0,
@@ -2387,7 +2550,7 @@ export const LEGS: readonly Leg[] = Object.freeze([
 		name: 'fapolicyd',
 		family: 'el',
 		required: true,
-		what: "fapolicyd started (integrity = sha256, allow_filesystem_mark = 1) on the converged host (`dnf install fapolicyd` beforehand; the leg starts it, and stops it after): the provisioner already trusted the instance while fapolicyd was installed but stopped (its stamped trust.d file names bun_bin and the agent's tree; its trust oneshot and polkit grant are rendered); a copy of that Bun at an untrusted path is DENIED to the agent (the control) while bun_bin runs for the agent and v2 accounts; with the trust file moved aside the restarted agent stays down and install.sh's pre-hand-over gate refuses the Bun; init's re-run reports host.fapolicyd, host.fapolicyd_integrity and host.fapolicyd_mounts right and converges; then two minimal v2 releases (their entry a %languages type, text/x-java) are PUSHED through the agent (its trust oneshot trusts each before the scratch boot), v2 answers its /health on each, a rollback answers too; an untrusted copy of the entry is denied to the v2 account, and the trusted entry with one byte changed in place is denied to it (in a namespaced unit and directly) until the byte is put back, when v2 answers again",
+		what: "fapolicyd started (allow_filesystem_mark = 1) on the converged host (`dnf install fapolicyd` beforehand; the leg starts it, and stops it after): the provisioner already wrote the instance's ONE rule file while fapolicyd was installed but stopped (40-dedalo-pubhost-<instance>.rules, our marker, the Bun directory may run and open agent_dir and the v2 releases — by directory); nothing of the retired design is there (no trust.d file, no trust oneshot, no polkit start grant) and nothing of the instance is in fapolicyd's trust database; a copy of that Bun at another path is DENIED to the agent (the control) while bun_bin runs for the agent and v2 accounts; with the rule file moved aside and the rules reloaded the restarted agent stays down and install.sh's pre-hand-over gate refuses the Bun; init's re-run reports host.fapolicyd right and converges; then two minimal v2 releases (their entry a %languages type, text/x-java) are PUSHED through the agent with NO root step and NO change to the rule file, v2 answers its /health on each, a rollback answers too; a copy of the entry outside the releases directory is denied to the v2 account",
 		async run(ctx) {
 			check(
 				(await ctx.runner.sh('rpm -q fapolicyd')).code === 0,
@@ -2395,10 +2558,12 @@ export const LEGS: readonly Leg[] = Object.freeze([
 			);
 			const unit = await instanceUnits(ctx, INSTANCE);
 			const home = `/home/${DOMAIN}`;
-			const trustFile = `/etc/fapolicyd/trust.d/dedalo_${INSTANCE}`;
-			const trustUnit = `dedalo-pubhost-trust-${INSTANCE}.service`;
+			const rulesFile = `/etc/fapolicyd/rules.d/40-dedalo-pubhost-${INSTANCE}.rules`;
+			const retiredTrust = `/etc/fapolicyd/trust.d/dedalo_${INSTANCE}`;
+			const retiredUnit = `dedalo-pubhost-trust-${INSTANCE}.service`;
 			const socket = `/run/dedalo_publication_host/${INSTANCE}/agent.sock`;
 			const conf = '/etc/fapolicyd/fapolicyd.conf';
+			const releases = `${unit.stateRoot}/publication_api/v2/releases`;
 			const runsAs = async (user: string, bin: string): Promise<boolean> =>
 				(await ctx.runner.sh(`runuser -u ${user} -- ${q(bin)} --version`)).code === 0;
 			const untilRuns = (user: string, bin: string, ok: boolean, what: string) =>
@@ -2408,42 +2573,58 @@ export const LEGS: readonly Leg[] = Object.freeze([
 					what,
 					90_000,
 				);
-			// 1. Converged while fapolicyd was installed but stopped: the trust is already provisioned.
-			const trusted = await must(
-				ctx,
-				`cat ${trustFile}`,
-				`the provisioned trust file ${trustFile}`,
+			// 1. Converged while fapolicyd was installed but stopped: the rule file is already provisioned —
+			//    and nothing of the retired design (a trust entry per file) is.
+			const rules = await must(ctx, `cat ${rulesFile}`, `the provisioned rule file ${rulesFile}`);
+			check(
+				rules.startsWith(`# dedalo-fapolicyd-rules: pubhost-${INSTANCE}\n`),
+				`${rulesFile} does not start with our marker:\n${rules.slice(0, 300)}`,
+			);
+			// What the file must LET bun_bin do — run, and open agent_dir and the v2 releases — read by
+			// the engine's own reader, never a spelling: since a039471f07 the file is a census whose
+			// tree lines name the directories that CONTAIN these (e.g. dir=<home>/dedalo/). The
+			// enforcement steps below stay the outcome proof.
+			const uncovered = fapolicydStaticProblems(
+				rules,
+				unit.bunBin,
+				[unit.agentDir, releases],
+				await engineRulesCover(rules, unit.bunBin, [unit.agentDir, releases]),
+			);
+			check(uncovered.length === 0, `${rulesFile}: ${uncovered.join('; ')}:\n${rules}`);
+			check(
+				(
+					await ctx.runner.sh(
+						`test -e ${retiredTrust} || systemctl cat ${retiredUnit} >/dev/null 2>&1`,
+					)
+				).code !== 0,
+				`the retired trust file ${retiredTrust} or its oneshot ${retiredUnit} is on this host`,
 			);
 			check(
-				trusted.startsWith(`# dedalo-provision: ${INSTANCE} fapolicyd_trust `),
-				`${trustFile} does not carry our stamp:\n${trusted.slice(0, 300)}`,
+				(
+					await ctx.runner.sh(
+						`grep -q 'dedalo-pubhost-trust' /etc/polkit-1/rules.d/60-dedalo-publication-host-${INSTANCE}.rules`,
+					)
+				).code !== 0,
+				'the polkit rule still grants the start of the retired trust oneshot',
 			);
-			const lines = trusted.split('\n').filter((line) => line.startsWith('/'));
-			check(
-				lines.some((line) => line.startsWith(`${unit.bunBin} `)) &&
-					lines.some((line) => line.startsWith(`${unit.agentDir}/src/index.ts `)),
-				`${trustFile} does not trust bun_bin and the agent's tree (${lines.length} lines)`,
-			);
-			await must(ctx, `systemctl cat ${trustUnit} >/dev/null`, `the rendered ${trustUnit}`);
-			await must(
-				ctx,
-				`grep -q '"${trustUnit}" && verb === "start"' /etc/polkit-1/rules.d/60-dedalo-publication-host-${INSTANCE}.rules`,
-				'the polkit start grant of the trust unit',
-			);
+			const rulesDigest = (await must(ctx, `sha256sum ${rulesFile}`, 'hash the rule file')).split(
+				' ',
+			)[0];
 			const original = await must(ctx, `cat ${conf}`, 'read fapolicyd.conf');
-			// Written BEFORE fapolicyd starts: the drill's own Bun is not trusted, so a child of it could not read its TypeScript after.
+			// Written BEFORE fapolicyd starts: the drill's own Bun is under no rule, so a child of it could not read its TypeScript after.
 			const r1 = await miniV2Release(ctx, 'r1');
 			const r2 = await miniV2Release(ctx, 'r2');
 			const probe = '/usr/local/libexec/dd_fapolicyd_probe';
 			const copy = '/usr/local/libexec/dd_untrusted_bun';
+			const aside = '/root/dd_rules.aside';
 			try {
-				// 2. integrity = sha256 and allow_filesystem_mark = 1 (init's two recommendations: without the
-				//    mark fapolicyd never sees what a sandboxed unit opens — measured), then start fapolicyd and
-				//    wait until it enforces (`active` comes before the daemon has loaded its trust database).
+				// 2. allow_filesystem_mark = 1 (without the mark fapolicyd never sees what a sandboxed unit
+				//    opens — measured — and the leg would prove nothing), then start fapolicyd and wait until
+				//    it enforces (`active` comes before the daemon has loaded its rules).
 				await must(
 					ctx,
-					`sed -i -E 's/^[[:space:]]*integrity[[:space:]]*=.*/integrity = sha256/; s/^[[:space:]]*allow_filesystem_mark[[:space:]]*=.*/allow_filesystem_mark = 1/' ${conf} && grep -q '^integrity = sha256' ${conf} && grep -q '^allow_filesystem_mark = 1' ${conf}`,
-					'set integrity = sha256 and allow_filesystem_mark = 1',
+					`sed -i -E 's/^[[:space:]]*allow_filesystem_mark[[:space:]]*=.*/allow_filesystem_mark = 1/' ${conf} && grep -q '^allow_filesystem_mark = 1' ${conf}`,
+					'set allow_filesystem_mark = 1',
 				);
 				await must(
 					ctx,
@@ -2451,40 +2632,50 @@ export const LEGS: readonly Leg[] = Object.freeze([
 					'start fapolicyd (enforcing)',
 					180_000,
 				);
-				// 3. The control: the same Bun at a path nobody trusted is denied to the agent; bun_bin is not.
+				// 3. The control: the same Bun at a path no rule names is denied to the agent; bun_bin is not.
 				await must(
 					ctx,
 					`install -m 0755 ${q(unit.bunBin)} ${copy}`,
-					'an untrusted copy of the Bun',
+					'a copy of the Bun outside the rule',
 				);
 				check(
 					!(await runsAs(`${INSTANCE}_agent`, copy)),
-					`an untrusted copy of ${unit.bunBin} runs as ${INSTANCE}_agent: fapolicyd does not enforce, the leg proves nothing`,
+					`a copy of ${unit.bunBin} outside the rule runs as ${INSTANCE}_agent: fapolicyd does not enforce, the leg proves nothing`,
 				);
 				await untilRuns(
 					`${INSTANCE}_agent`,
 					unit.bunBin,
 					true,
-					`the provisioned trust makes ${unit.bunBin} runnable by ${INSTANCE}_agent`,
+					`the rule file makes ${unit.bunBin} runnable by ${INSTANCE}_agent`,
 				);
 				check(
 					await runsAs(`${INSTANCE}_v2`, unit.bunBin),
-					`the provisioned trust does not make ${unit.bunBin} runnable by ${INSTANCE}_v2`,
+					`the rule file does not make ${unit.bunBin} runnable by ${INSTANCE}_v2`,
 				);
-				// 4. Without its trust file the instance's units do not run: the agent restarted then stays down
-				//    (the trust file, not luck, is what lets the sandboxed agent run) — and install.sh's
-				//    pre-hand-over gate (before any unit exists root must read the code) refuses the installed
-				//    Bun with the line that trusts it.
+				// Nothing of the instance is in the trust database: the rule file alone lets it run.
+				const trusted = await must(
+					ctx,
+					`fapolicyd-cli --dump-db | grep -c -F -e ${q(`${unit.agentDir}/`)} -e ${q(`${unit.stateRoot}/`)} -e ${q(unit.bunBin)} || true`,
+					"count the instance's paths in the trust database",
+					120_000,
+				);
+				check(
+					trusted.trim() === '0',
+					`${trusted.trim()} path(s) of the instance are in fapolicyd's trust database`,
+				);
+				// 4. Without its rule file the instance's units do not run: the agent restarted then stays down
+				//    (the rule file, not luck, is what lets the sandboxed agent run) — and install.sh's
+				//    pre-hand-over gate (before any unit exists root must read the code) refuses the installed Bun.
 				await must(
 					ctx,
-					`mv ${trustFile} /root/dd_trust.aside && fapolicyd-cli --update`,
-					'move the trust aside',
+					`mv ${rulesFile} ${aside} && fagenrules --load`,
+					'move the rule file aside',
 				);
 				await untilRuns(
 					`${INSTANCE}_agent`,
 					unit.bunBin,
 					false,
-					`${unit.bunBin} is denied without its trust`,
+					`${unit.bunBin} is denied without the rule file`,
 				);
 				await ctx.runner.sh(`systemctl restart ${unit.agent}`, { timeoutMs: 60_000 });
 				const down = await ctx.runner.sh(
@@ -2493,7 +2684,7 @@ export const LEGS: readonly Leg[] = Object.freeze([
 				);
 				check(
 					down.code === 0,
-					`the agent answers /health without its trust file: fapolicyd does not check the sandboxed unit (allow_filesystem_mark?)`,
+					`the agent answers /health without its rule file: fapolicyd does not check the sandboxed unit (allow_filesystem_mark?)`,
 				);
 				const gated = await ctx.runner.sh(
 					`${rerunSh(INSTANCE, home, '-- --dry-run --no-pair')} </dev/null`,
@@ -2501,20 +2692,16 @@ export const LEGS: readonly Leg[] = Object.freeze([
 				check(
 					gated.code === 3 &&
 						gated.err.includes(`fapolicyd denies ${unit.bunBin} the code it runs`),
-					`install.sh did not refuse the untrusted Bun: exit ${gated.code}\n${gated.out.slice(-1500)}${gated.err.slice(-1500)}`,
+					`install.sh did not refuse the Bun no rule lets run: exit ${gated.code}\n${gated.out.slice(-1500)}${gated.err.slice(-1500)}`,
 				);
-				await must(
-					ctx,
-					`mv /root/dd_trust.aside ${trustFile} && fapolicyd-cli --update`,
-					'restore the trust',
-				);
+				await must(ctx, `mv ${aside} ${rulesFile} && fagenrules --load`, 'restore the rule file');
 				await untilRuns(
 					`${INSTANCE}_agent`,
 					unit.bunBin,
 					true,
-					`${unit.bunBin} runs again with its trust`,
+					`${unit.bunBin} runs again with its rule file`,
 				);
-				// 5. The agent under fapolicyd, and init's re-run: both items right, nothing to run by hand.
+				// 5. The agent under fapolicyd, and init's re-run: host.fapolicyd right, nothing to run by hand.
 				await must(
 					ctx,
 					`systemctl reset-failed ${unit.agent}; systemctl restart ${unit.agent}`,
@@ -2537,22 +2724,10 @@ export const LEGS: readonly Leg[] = Object.freeze([
 				);
 				const report = rerun.out;
 				check(
-					report.includes('trust is automatic: provision apply writes'),
-					`init's host.fapolicyd does not say the trust is automatic:\n${report.slice(-3000)}`,
+					report.includes(`nothing to run by hand: provision apply writes ${rulesFile}`),
+					`init's host.fapolicyd does not say the rule file is automatic:\n${report.slice(-3000)}`,
 				);
-				check(
-					report.includes(
-						'integrity = sha256: a trusted file changed after it was trusted is denied',
-					),
-					`host.fapolicyd_integrity is not right under integrity = sha256:\n${report.slice(-3000)}`,
-				);
-				check(
-					report.includes(
-						'allow_filesystem_mark = 1: fapolicyd checks what the sandboxed services open too',
-					),
-					`host.fapolicyd_mounts is not right under allow_filesystem_mark = 1:\n${report.slice(-3000)}`,
-				);
-				// 6. Two v2 releases PUSHED through the agent, then a rollback: each trusted before it ran.
+				// 6. Two v2 releases PUSHED through the agent, then a rollback: no root step, the rule file untouched.
 				const healthUrl = (
 					await must(
 						ctx,
@@ -2580,24 +2755,6 @@ export const LEGS: readonly Leg[] = Object.freeze([
 					`release.install ${r1.id} answered ${posted1.status}: ${posted1.body}`,
 				);
 				await v2Answers('r1');
-				const record = JSON.parse(
-					await must(
-						ctx,
-						`cat /etc/dedalo_publication_host/${INSTANCE}/fapolicyd_trust.json`,
-						'the trust record',
-					),
-				) as { outcome: string; releases: string[] };
-				check(
-					['applied', 'unchanged'].includes(record.outcome) &&
-						record.releases.includes(`v2:${r1.id}`),
-					`the trust record after ${r1.id}: ${JSON.stringify(record)}`,
-				);
-				check(
-					(await must(ctx, `cat ${trustFile}`, 'the trust file')).includes(
-						`/publication_api/v2/releases/${r1.id}/src/index.ts `,
-					),
-					`${trustFile} does not trust ${r1.id}`,
-				);
 				const posted2 = await agentPost(
 					ctx,
 					socket,
@@ -2622,9 +2779,18 @@ export const LEGS: readonly Leg[] = Object.freeze([
 					`release.rollback answered ${rolled.status}: ${rolled.body}`,
 				);
 				await v2Answers('r1');
-				// 7. What fapolicyd gates: the release entry is a %languages type, and the same type outside the
-				//    trust set is DENIED to the v2 account — so v2 ran above only because the oneshot trusted it.
-				const entry = `${unit.stateRoot}/publication_api/v2/releases/${r1.id}/src/index.ts`;
+				check(
+					(await must(ctx, `sha256sum ${rulesFile}`, 'hash the rule file again')).split(' ')[0] ===
+						rulesDigest,
+					`${rulesFile} changed across two installs and a rollback: a push must not touch it`,
+				);
+				check(
+					(await ctx.runner.sh(`test -e ${retiredTrust}`)).code !== 0,
+					`a push wrote ${retiredTrust}: trust entries are retired`,
+				);
+				// 7. What fapolicyd gates: the release entry is a %languages type, and the same bytes OUTSIDE the
+				//    releases directory are DENIED to the v2 account — so v2 ran above only because the rule names that directory.
+				const entry = `${releases}/${r1.id}/src/index.ts`;
 				const ftype = (
 					await must(ctx, `fapolicyd-cli --ftype ${q(entry)}`, "the release entry's file type")
 				).trim();
@@ -2634,55 +2800,13 @@ export const LEGS: readonly Leg[] = Object.freeze([
 				);
 				const control = '/var/tmp/dd_fapolicyd_control';
 				const ran = await ctx.runner.sh(
-					`rm -rf ${control} && install -d -m 0755 ${control} && install -m 0644 ${q(entry)} ${control}/index.ts && cd /var/tmp && timeout 5 runuser -u ${INSTANCE}_v2 -- env PORT=0 ${q(unit.bunBin)} ${control}/index.ts; r=$?; rm -rf ${control}; exit $r`,
+					`rm -rf ${control} && install -d -m 0755 ${control} && install -m 0644 ${q(entry)} ${control}/index.ts && cd /var/tmp && timeout 5 runuser -u ${INSTANCE}_v2 -- env PORT=0 ${q(unit.bunBin)} ${control}/index.ts; r=$?; rm -rf ${control} /tmp/bun-node-*; exit $r`,
 					{ timeoutMs: 30_000 },
 				);
 				check(
 					ran.code !== 0 && ran.code !== 124,
-					`an untrusted copy of the release entry ran as ${INSTANCE}_v2 (exit ${ran.code}): fapolicyd does not gate the v2 account`,
+					`a copy of the release entry outside the releases directory ran as ${INSTANCE}_v2 (exit ${ran.code}): fapolicyd does not gate the v2 account`,
 				);
-				// 8. integrity = sha256: one byte of the trusted entry changed IN PLACE (same size, same inode,
-				//    still valid TypeScript) is denied to the v2 account — in a namespaced transient unit, as
-				//    v2's own units run, and directly — until the byte is put back. v2 itself is stopped
-				//    first: a start fapolicyd denies makes Bun fall back to `bun run`, whose node shim links in
-				//    the unit's PrivateTmp systemd may not unlink (an AVC per denied start, measured).
-				const flip = (from: string, to: string) =>
-					`off=$(grep -bo "pad = '${from}" ${q(entry)} | head -n1 | cut -d: -f1) && [ -n "$off" ] && printf '${to}' | dd of=${q(entry)} bs=1 seek=$((off + 7)) conv=notrunc 2>/dev/null && grep -q "pad = '${to}${from.slice(1)}'" ${q(entry)}`;
-				await must(ctx, `systemctl stop ${unit.v2Unit}`, 'stop v2 before the change');
-				await must(
-					ctx,
-					flip('aaaaaaaa', 'b'),
-					'change one byte of the trusted release entry in place',
-				);
-				const asV2 = (how: string) =>
-					how === 'unit'
-						? `rm -rf /tmp/bun-node-*; systemd-run --wait -q -p User=${INSTANCE}_v2 -p ProtectHome=read-only -p ProtectSystem=strict -p WorkingDirectory=/var/tmp -p RuntimeMaxSec=5 /usr/bin/env PORT=0 ${q(unit.bunBin)} ${q(entry)}; r=$?; rm -rf /tmp/bun-node-*; exit $r`
-						: `cd /var/tmp && timeout 5 runuser -u ${INSTANCE}_v2 -- env PORT=0 ${q(unit.bunBin)} ${q(entry)}; r=$?; rm -rf /tmp/bun-node-*; exit $r`;
-				const inUnit = await ctx.runner.sh(asV2('unit'), { timeoutMs: 60_000 });
-				const direct = await ctx.runner.sh(asV2('direct'), { timeoutMs: 30_000 });
-				ctx.facts.fapolicyd_changed_entry = { unit: inUnit.code, direct: direct.code };
-				// A server that is ALLOWED keeps running: the transient unit then ends at RuntimeMaxSec (non-zero too),
-				// so the unit's verdict is its journal's EPERM; runuser's is a fast non-zero exit (124 = it ran).
-				check(
-					direct.code !== 0 && direct.code !== 124,
-					`the changed entry ran as ${INSTANCE}_v2 (exit ${direct.code}): integrity = sha256 did not deny it`,
-				);
-				check(
-					(
-						await ctx.runner.sh(
-							`journalctl --since '-30 s' --no-pager | grep -F 'EPERM reading "${entry}"' | grep -q .`,
-						)
-					).code === 0,
-					`no EPERM for the changed entry in the namespaced unit's journal (exit ${inUnit.code}): fapolicyd did not deny it there`,
-				);
-				await must(ctx, flip('baaaaaaa', 'a'), 'put the byte back in place');
-				await must(
-					ctx,
-					`systemctl reset-failed ${unit.v2Unit}; systemctl start ${unit.v2Unit}`,
-					'start v2 on the restored entry',
-					60_000,
-				);
-				await v2Answers('r1');
 				ctx.facts.fapolicyd = true;
 			} finally {
 				// The legs after this one judge SELinux, not fapolicyd: leave the host as it was found —
@@ -2690,7 +2814,7 @@ export const LEGS: readonly Leg[] = Object.freeze([
 				// backend connection and hides booleans-measured's proxy denial).
 				await ctx.runner.sh(`systemctl stop ${unit.v2Unit}`, { timeoutMs: 60_000 });
 				await ctx.runner.sh(
-					`[ -e /root/dd_trust.aside ] && mv /root/dd_trust.aside ${trustFile}; rm -f ${probe} ${copy}; cat > ${conf} <<'DD_CONF_EOF'\n${original.replace(/\n$/, '')}\nDD_CONF_EOF\nsystemctl disable --now fapolicyd; systemctl reset-failed ${unit.agent} ${unit.v2Unit}; systemctl restart ${unit.agent}`,
+					`[ -e ${aside} ] && mv ${aside} ${rulesFile}; rm -f ${probe} ${copy}; cat > ${conf} <<'DD_CONF_EOF'\n${original.replace(/\n$/, '')}\nDD_CONF_EOF\nsystemctl disable --now fapolicyd; systemctl reset-failed ${unit.agent} ${unit.v2Unit}; systemctl restart ${unit.agent}`,
 					{ timeoutMs: 120_000 },
 				);
 			}
@@ -3176,6 +3300,82 @@ export const LEGS: readonly Leg[] = Object.freeze([
 		},
 	},
 	{
+		name: 'audit-rotate',
+		family: 'el',
+		required: true,
+		what: "root's audit rotation on this kernel and filesystem: the trail filled past 64 MiB, the rotate service STARTED by systemd (its sandbox, the pinned Bun under fapolicyd and SELinux) succeeds; the sealed segment is root 0400 with a REAL chattr +i (lsattr; root's own append refused), the new live trail is the agent's 0600 with +a (a truncation refused), its first line the START, chain.head names the segment, and the root entry's verify says intact",
+		inputs: [
+			'publication/host_agent/src/audit_append.ts',
+			'publication/host_agent/src/audit_chain.ts',
+			'publication/host_agent/src/audit_rotate_main.ts',
+			'publication/host_agent/src/exec.ts',
+			'publication/host_agent/src/provision/render/audit_rotate.ts',
+		],
+		async run(ctx) {
+			const unit = await instanceUnits(ctx, INSTANCE);
+			const service = `${unit.agent}-audit-rotate.service`;
+			const live = unit.auditFile;
+			const attrs = async (path: string): Promise<string> =>
+				(await must(ctx, `lsattr ${q(path)}`, `lsattr ${path}`)).trim().split(/\s+/)[0] ?? '';
+			check((await attrs(live)).includes('a'), `${live} is not append-only before the rotation`);
+			const before = (
+				await must(ctx, `stat -c '%u:%g %a %i' ${q(live)}`, 'the trail before')
+			).trim();
+			// past 64 MiB (audit_chain.ts ROTATE_BYTES): root appends automatic-kind entries, O_APPEND
+			const line = JSON.stringify({
+				ts: new Date().toISOString(),
+				actor: 'el-drill',
+				action: 'media.repair',
+				outcome: 'ok',
+			});
+			const lines = Math.ceil((64 * 1024 * 1024) / (line.length + 1)) + 1;
+			await must(
+				ctx,
+				`yes ${q(line)} | head -n ${lines} >> ${q(live)}`,
+				'filling the trail past 64 MiB',
+				120_000,
+			);
+			await must(ctx, `systemctl start ${service}`, `systemctl start ${service}`, 600_000);
+			const result = (
+				await must(ctx, `systemctl show -p Result --value ${service}`, 'its result')
+			).trim();
+			check(result === 'success', `${service} ended '${result}'`);
+			const head = JSON.parse(
+				await must(ctx, `cat ${q(`${unit.audit}/chain.head`)}`, 'chain.head'),
+			) as { seq: number; name: string };
+			check(head.seq >= 1, `chain.head names no segment: ${JSON.stringify(head)}`);
+			const segment = `${unit.audit}/segments/${head.name}`;
+			check((await attrs(segment)).includes('i'), `${segment} is not immutable (lsattr)`);
+			const sealed = (await must(ctx, `stat -c '%U:%G %a' ${q(segment)}`, 'the segment')).trim();
+			check(sealed === 'root:root 400', `${segment} is ${sealed}, not root:root 400`);
+			const append = await ctx.runner.sh(`echo x >> ${q(segment)}`);
+			check(append.code !== 0, `root appended to the sealed ${segment}: +i is not enforced here`);
+			const after = (await must(ctx, `stat -c '%u:%g %a %i' ${q(live)}`, 'the trail after'))
+				.trim()
+				.split(' ');
+			const [owner, , inode] = before.split(' ');
+			check(
+				after[0] === owner && after[1] === '600',
+				`the new trail is ${after.join(' ')}, the agent's was ${before}`,
+			);
+			check(after[2] !== inode, `${live} is still the sealed inode ${inode}`);
+			check((await attrs(live)).includes('a'), `the new ${live} is not append-only`);
+			const truncate = await ctx.runner.sh(`: > ${q(live)}`);
+			check(truncate.code !== 0, `root truncated ${live}: +a is not enforced here`);
+			const first = (await must(ctx, `head -n1 ${q(live)}`, 'the START line')).trim();
+			check(
+				first.startsWith('{"audit_chain":"start"'),
+				`the new trail does not start with its START line: ${first}`,
+			);
+			const verify = await must(
+				ctx,
+				`${q(unit.bunBin)} --no-env-file --no-install ${q(`${unit.agentDir}/src/audit_rotate_main.ts`)} verify --audit-dir ${q(unit.audit)}`,
+				'the chain verify',
+			);
+			check(verify.includes('— intact'), `the chain verify: ${verify}`);
+		},
+	},
+	{
 		name: 'no-avc',
 		family: 'el',
 		required: true,
@@ -3248,6 +3448,41 @@ export const LEGS: readonly Leg[] = Object.freeze([
 	},
 ]);
 
+/**
+ * The fapolicyd leg's static verdict on an instance's rule file: every `opens` directory must be one
+ * the file lets `bun` run and open, as `covers` judges it (the engine's fapolicydRulesCover, through
+ * engineRulesCover; a test passes it directly). The problems, one per directory it does not cover.
+ */
+export function fapolicydStaticProblems(
+	rules: string,
+	bun: string,
+	opens: readonly string[],
+	covers: (texts: readonly string[], bun: string, path: string) => boolean,
+): string[] {
+	return opens
+		.filter((path) => !covers([rules], bun, path))
+		.map((path) => `no rule lets ${bun} run and open ${path}/`);
+}
+
+/** The engine's fapolicydRulesCover, from the agent package in a CHILD: its answers for `paths`, as a judge. */
+export async function engineRulesCover(
+	rules: string,
+	bun: string,
+	paths: readonly string[],
+): Promise<(texts: readonly string[], bun: string, path: string) => boolean> {
+	const probe = [
+		`const { fapolicydRulesCover } = await import(${JSON.stringify(join(AGENT_DIR, 'src/provision/fapolicyd_rules.ts'))});`,
+		'const text = await Bun.stdin.text();',
+		`console.log(JSON.stringify(${JSON.stringify(paths)}.filter((path) => fapolicydRulesCover([text], ${JSON.stringify(bun)}, path))));`,
+	].join('\n');
+	const done = await spawnText([process.execPath, '-e', probe], { cwd: AGENT_DIR, stdin: rules });
+	if (done.code !== 0)
+		throw new LegFailure(`judging the rule file through fapolicydRulesCover: ${done.err}`);
+	const covered = new Set(JSON.parse(done.out) as string[]);
+	return (texts, judged, path) =>
+		texts.length === 1 && texts[0] === rules && judged === bun && covered.has(path);
+}
+
 /** The S9 rules of an instance's final declaration, from the agent package in a CHILD. */
 async function s9Rules(
 	instance: string,
@@ -3272,13 +3507,21 @@ async function s9Rules(
 async function instanceUnits(
 	ctx: Ctx,
 	instance: string,
-): Promise<{ agent: string; bunBin: string; agentDir: string; v2Unit: string; stateRoot: string }> {
+): Promise<{
+	agent: string;
+	bunBin: string;
+	agentDir: string;
+	v2Unit: string;
+	stateRoot: string;
+	audit: string;
+	auditFile: string;
+}> {
 	const path = `/etc/dedalo_publication_host/${instance}.json`;
 	const declaration = await must(ctx, `cat ${path}`, `${instance}'s declaration`);
 	const probe = [
 		`const { parseDeclaration } = await import(${JSON.stringify(join(AGENT_DIR, 'src/provision/schema.ts'))});`,
 		`const { layout } = parseDeclaration(JSON.parse(await Bun.stdin.text()), ${JSON.stringify(path)});`,
-		'console.log(JSON.stringify({ agent: layout.agentUnitName, bunBin: layout.bunBin, agentDir: layout.agentDir, v2Unit: layout.v2.unit, stateRoot: layout.state.root }));',
+		'console.log(JSON.stringify({ agent: layout.agentUnitName, bunBin: layout.bunBin, agentDir: layout.agentDir, v2Unit: layout.v2.unit, stateRoot: layout.state.root, audit: layout.state.audit, auditFile: layout.state.auditFile }));',
 	].join('\n');
 	const done = await spawnText([process.execPath, '-e', probe], {
 		cwd: AGENT_DIR,
@@ -3291,6 +3534,8 @@ async function instanceUnits(
 		agentDir: string;
 		v2Unit: string;
 		stateRoot: string;
+		audit: string;
+		auditFile: string;
 	};
 }
 
@@ -3324,7 +3569,19 @@ async function miniV2Release(ctx: Ctx, marker: string): Promise<MiniRelease> {
 		'serve({',
 		"\thostname: process.env.HOST ?? '127.0.0.1',",
 		'\tport: Number(process.env.PORT),',
-		"\tfetch: (req) => (new URL(req.url).pathname.endsWith('/health') ? Response.json({ status: 'ok', release: Release.marker, pad: Release.pad }) : new Response('not found', { status: 404 })),",
+		// Every address init's last screen fetches answers with the type it is judged by (the
+		// documentation pages, their files, the OpenAPI description), so a re-run of init after the
+		// push can prove its screen [ok] through the web server.
+		'\tfetch: (req) => {',
+		'\t\tconst path = new URL(req.url).pathname;',
+		"\t\tif (path.endsWith('/health')) return Response.json({ status: 'ok', release: Release.marker, pad: Release.pad });",
+		"\t\tconst typed = (type) => new Response(Release.marker, { headers: { 'content-type': type } });",
+		"\t\tif (path.endsWith('.css')) return typed('text/css; charset=utf-8');",
+		"\t\tif (path.endsWith('.js')) return typed('application/javascript; charset=utf-8');",
+		"\t\tif (path.endsWith('/openapi.yaml')) return typed('application/yaml');",
+		"\t\tif (/\\/docs(\\/swagger|\\/scalar)?$/.test(path)) return typed('text/html; charset=utf-8');",
+		"\t\treturn new Response('not found', { status: 404 });",
+		'\t},',
 		'});',
 		'',
 	].join('\n');
@@ -3669,7 +3926,7 @@ export function drillDockerfile(): string {
 		`FROM ${ciBaseImage()}`,
 		'ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8',
 		'RUN set -eux; apt-get update; apt-get install -y --no-install-recommends \\',
-		'      systemd systemd-sysv dbus polkitd sudo apache2 nginx php-fpm php-cli \\',
+		'      systemd systemd-sysv dbus polkitd sudo apache2 nginx php-fpm php-cli mariadb-server \\',
 		'      curl unzip e2fsprogs logrotate ca-certificates openssl procps util-linux passwd coreutils findutils; \\',
 		'    systemctl disable nginx; systemctl mask getty@tty1.service; \\',
 		'    rm -rf /var/lib/apt/lists/*',
@@ -3731,6 +3988,12 @@ async function debianWorld(
 	// reaches the service, so the agent finds no SERVICE_TOKEN (measured: an empty
 	// /run/credentials/<unit>; systemd 259, Ubuntu 26.04, mounts it differently and is unaffected).
 	// The host the drill models has / shared.
+	try {
+		await containerHostCheck(runner);
+	} catch (refused) {
+		await stop(); // a refused container is not left behind (unless --keep)
+		throw refused;
+	}
 	const shared = await runner.sh('mount --make-rshared /');
 	if (shared.code !== 0) throw new Error(`mount --make-rshared /: ${shared.err}`);
 	// The source, as a non-root work user owns it (the warning's case: init must still run it as root only after consent).
@@ -3755,8 +4018,9 @@ async function debianWorld(
 
 /**
  * THE WORK ENGINE OF THE ONE-MACHINE HOST. A unix listener pairs with a Dédalo work engine on the
- * same machine, and init takes `engine_group` from its unit (the socket is 0660 with that group);
- * it never invents one. A host without a `dedalo-ts` unit and a draft without `engine_group` is
+ * same machine, and init takes `engine_group` from its unit (the socket is 0660 with that group):
+ * the unit's own group when its account is alone in it — the drill's case — else the account's
+ * dedicated `<account>_pubagent`, which init creates. A host without a `dedalo-ts` unit and a draft without `engine_group` is
  * therefore BLOCKED by design (`declaration.fields` + `declaration.work_unit`) — the drill models
  * the one-machine host, so it runs a stand-in engine unit as the work user `dedalo` that owns the
  * source checkout: init discovers it exactly as it discovers a real one (systemctl list-units/show).
@@ -3839,7 +4103,8 @@ async function startMirror(runner: Runner, scratch: string): Promise<string> {
 	return 'https://mirror.drill:8443';
 }
 
-class CannotRun extends Error {}
+/** The drill cannot run here (exit 2): RED, never a skip. */
+export class CannotRun extends Error {}
 
 /**
  * THE IN-PLACE WORLD — the drill runs AS ROOT ON a disposable VM (EL: always; Debian: `--in-place`,
@@ -3881,21 +4146,115 @@ async function inPlaceWorld(
 	return { runner, source: '/opt/dedalo/master_dedalo', mirror, stop };
 }
 
+/**
+ * What each drill world must run BEFORE the drill, said first by --plan and refused otherwise (exit
+ * 2): a MariaDB on this server is init's prerequisite since d9b050e858 (init stops at "needs your
+ * action" without it — it installs no server), and the web server the world's legs start from must
+ * be running (a fresh RHEL has httpd installed and stopped; the drill starts none). A VM's are the
+ * operator's (like the Debian VM's package list); the container's are its IMAGE's (drillDockerfile),
+ * and a container without them is refused the same way. Never provisioned silently by the drill.
+ */
+export type DrillWorld = 'el' | 'debian-vm' | 'debian-container';
+
+export interface Prerequisites {
+	/** Where they belong, as the refusal and --plan say it. */
+	readonly where: string;
+	/** The exact commands that provide them. */
+	readonly command: string;
+	/** A shell probe printing one line per missing prerequisite (prerequisiteRefusal reads them). */
+	readonly probe: string;
+}
+
+/** The probe: per package `<package> is not installed`, per service `<service> is not running`. */
+function prerequisiteProbe(installed: string, web: string): string {
+	return [
+		// MariaDB is judged as init judges it — a server RUNNING here — never by a package name: the
+		// distribution's mariadb-server and MariaDB.org's MariaDB-server both run one of these units
+		`systemctl is-active --quiet mariadb || systemctl is-active --quiet mysqld || systemctl is-active --quiet mysql || echo '${MARIADB_NOT_RUNNING}'`,
+		// the web server's package name is fixed on its family
+		`${installed} ${web} >/dev/null 2>&1 || echo '${web} is not installed'`,
+		`systemctl is-active --quiet ${web} || echo '${web} is not running'`,
+	].join('; ');
+}
+
+/** The probe's line for a MariaDB that does not run here. */
+export const MARIADB_NOT_RUNNING =
+	'no MariaDB server is running here (unit mariadb, mysqld or mysql)';
+
+const DEBIAN_PREREQUISITES_COMMAND =
+	'apt-get install -y mariadb-server apache2 && systemctl enable --now mariadb apache2';
+const DEBIAN_PREREQUISITES_PROBE = prerequisiteProbe('dpkg -s', 'apache2');
+
+export const PREREQUISITES: Readonly<Record<DrillWorld, Prerequisites>> = Object.freeze({
+	el: {
+		where: 'the EL drill VM',
+		command: 'dnf install -y mariadb-server httpd && systemctl enable --now mariadb httpd',
+		probe: prerequisiteProbe('rpm -q', 'httpd'),
+	},
+	// apache2 is the web server the Debian legs start from (the image disables nginx; a leg switches)
+	'debian-vm': {
+		where: 'the Debian drill VM',
+		command: DEBIAN_PREREQUISITES_COMMAND,
+		probe: DEBIAN_PREREQUISITES_PROBE,
+	},
+	'debian-container': {
+		where: 'the Debian drill container (its image, drillDockerfile, provides them)',
+		command: DEBIAN_PREREQUISITES_COMMAND,
+		probe: DEBIAN_PREREQUISITES_PROBE,
+	},
+});
+
+/** The world a run drives. */
+export function drillWorldOf(args: Pick<DrillArgs, 'family' | 'inPlace'>): DrillWorld {
+	if (args.family === 'el') return 'el';
+	return args.inPlace ? 'debian-vm' : 'debian-container';
+}
+
+/** --plan's first line: what the world must run before the drill. */
+export function prerequisitesPlanLine(world: DrillWorld): string {
+	return `before the drill, in ${PREREQUISITES[world].where} (refused otherwise): ${PREREQUISITES[world].command}`;
+}
+
+/** The refusal from the world's probe output, or null when nothing is missing. */
+export function prerequisiteRefusal(world: DrillWorld, probeOut: string): string | null {
+	const missing = probeOut
+		.split('\n')
+		.map((line) => line.trim())
+		.filter(Boolean);
+	if (missing.length === 0) return null;
+	return `${PREREQUISITES[world].where} is not ready: ${missing.join(', ')} (init stops at "needs your action" without them). As root, first: ${PREREQUISITES[world].command}`;
+}
+
+/** Probe the world's prerequisites through its runner; refuse (CannotRun, exit 2) when one is missing. */
+export async function refuseWithoutPrerequisites(runner: Runner, world: DrillWorld): Promise<void> {
+	const refusal = prerequisiteRefusal(world, (await runner.sh(PREREQUISITES[world].probe)).out);
+	if (refusal !== null) throw new CannotRun(refusal);
+}
+
+/** The Debian container's host check, once its systemd runs: the prerequisites its image provides. */
+export async function containerHostCheck(runner: Runner): Promise<void> {
+	await refuseWithoutPrerequisites(runner, 'debian-container');
+}
+
+/** The EL VM's host check (inPlaceWorld's hostCheck): enforcing, a supported release, its prerequisites. */
+export async function elHostCheck(runner: Runner, release: string): Promise<void> {
+	const mode = (await runner.sh('getenforce')).out.trim();
+	if (mode !== 'Enforcing')
+		throw new CannotRun(`getenforce says '${mode}': the EL drill needs SELinux enforcing`);
+	if (
+		!/^ID="?(rhel|rocky|almalinux)"?$/m.test(release) ||
+		!/^VERSION_ID="?(9|10)(\.\d+)?"?$/m.test(release)
+	) {
+		throw new CannotRun('the EL drill needs RHEL, Rocky or Alma 9 or 10');
+	}
+	await refuseWithoutPrerequisites(runner, 'el');
+}
+
 function elWorld(
 	args: DrillArgs,
 	scratch: string,
 ): Promise<{ runner: Runner; source: string; mirror: string; stop: () => Promise<void> }> {
-	return inPlaceWorld(args, scratch, async (runner, release) => {
-		const mode = (await runner.sh('getenforce')).out.trim();
-		if (mode !== 'Enforcing')
-			throw new CannotRun(`getenforce says '${mode}': the EL drill needs SELinux enforcing`);
-		if (
-			!/^ID="?(rhel|rocky|almalinux)"?$/m.test(release) ||
-			!/^VERSION_ID="?(9|10)(\.\d+)?"?$/m.test(release)
-		) {
-			throw new CannotRun('the EL drill needs RHEL, Rocky or Alma 9 or 10');
-		}
-	});
+	return inPlaceWorld(args, scratch, elHostCheck);
 }
 
 /** A Debian-family VM: Debian or Ubuntu by its os-release, the packages the container image carries. */
@@ -3905,23 +4264,27 @@ export function debianInPlaceRefusal(release: string): string | null {
 	return null;
 }
 
+/** The Debian VM's host check (inPlaceWorld's hostCheck): Debian/Ubuntu, its packages, its prerequisites. */
+export async function debianHostCheck(runner: Runner, release: string): Promise<void> {
+	const refusal = debianInPlaceRefusal(release);
+	if (refusal !== null) throw new CannotRun(refusal);
+	const missing = await runner.sh(
+		'for b in apache2ctl nginx pkaction sudo script logrotate rsync curl unzip openssl chattr; do command -v $b >/dev/null || echo $b; done; ' +
+			'ls /usr/sbin/php-fpm* >/dev/null 2>&1 || echo php-fpm',
+	);
+	const absent = missing.out.trim();
+	if (absent !== '')
+		throw new CannotRun(
+			`the drill VM lacks ${absent.split('\n').join(', ')} (apt-get install apache2 nginx php-fpm php-cli polkitd sudo logrotate e2fsprogs rsync curl unzip openssl)`,
+		);
+	await refuseWithoutPrerequisites(runner, 'debian-vm');
+}
+
 function debianInPlaceWorld(
 	args: DrillArgs,
 	scratch: string,
 ): Promise<{ runner: Runner; source: string; mirror: string; stop: () => Promise<void> }> {
-	return inPlaceWorld(args, scratch, async (runner, release) => {
-		const refusal = debianInPlaceRefusal(release);
-		if (refusal !== null) throw new CannotRun(refusal);
-		const missing = await runner.sh(
-			'for b in apache2ctl nginx pkaction sudo script logrotate rsync curl unzip openssl chattr; do command -v $b >/dev/null || echo $b; done; ' +
-				'ls /usr/sbin/php-fpm* >/dev/null 2>&1 || echo php-fpm',
-		);
-		const absent = missing.out.trim();
-		if (absent !== '')
-			throw new CannotRun(
-				`the drill VM lacks ${absent.split('\n').join(', ')} (apt-get install apache2 nginx php-fpm php-cli polkitd sudo logrotate e2fsprogs rsync curl unzip openssl)`,
-			);
-	});
+	return inPlaceWorld(args, scratch, debianHostCheck);
 }
 
 /* ── main ──────────────────────────────────────────────────────────────────────────── */
@@ -4009,6 +4372,7 @@ export async function main(argv: readonly string[]): Promise<number> {
 		return 2;
 	}
 	if (args.plan) {
+		console.log(prerequisitesPlanLine(drillWorldOf(args)));
 		for (const leg of legs)
 			console.log(`${leg.name}${leg.required ? '' : ' (optional)'} [${leg.family}] — ${leg.what}`);
 		return 0;

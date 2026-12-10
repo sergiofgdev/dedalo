@@ -31,12 +31,21 @@
  */
 
 import { dirname } from 'node:path';
+import { unitsRefreshCommand as refreshUnitsVerb } from '../../../../config/units_refresh_command.ts';
+import type { PlannedKey } from '../../../../config/writable_roots.ts';
+import { trimEndChars } from '../../../concepts/linear_text.ts';
 import type { InstallAnswers } from '../../install_plan.ts';
-import { LOCAL_PG_SOCKET_DIR } from '../../install_plan.ts';
+import { backupDbDir, LOCAL_PG_SOCKET_DIR } from '../../install_plan.ts';
 import type { InstancePaths } from '../layout.ts';
 import type { OsRow } from '../os_support.ts';
 import { systemdEnvironment, systemdQuoted } from '../quote.ts';
 import { sourceText } from '../source.ts';
+import {
+	type EngineBodyCaps,
+	formatProxyBodyLimits,
+	PROXY_LIMITS_KEY,
+	proxyBodyLimits,
+} from '../web/body_limits.ts';
 
 /** The template files, as deploy/systemd/ ships them and /etc/systemd/system/ receives them. */
 export const UNIT_TEMPLATES = [
@@ -49,6 +58,7 @@ export const UNIT_TEMPLATES = [
 	'dedalo-backup@.timer',
 	'dedalo-backup-alert@.service',
 	'dedalo-backup-site-builder@.service',
+	'dedalo-backup-site-builder-alert@.service',
 	'dedalo-tls-renew@.service',
 	'dedalo-tls-renew@.timer',
 ] as const;
@@ -139,7 +149,8 @@ export function writableRoots(paths: InstancePaths, answers: InstallAnswers): st
 		pgSocketDir,
 		'/tmp',
 		'/var/tmp',
-	].map((root) => (root.length > 1 ? root.replace(/\/+$/, '') : root));
+		// Trailing `/` run trimmed linearly (W3 ReDoS lint: `\/+$` was quadratic).
+	].map((root) => (root.length > 1 ? trimEndChars(root, '/') : root));
 	const roots: string[] = [];
 	for (const root of candidates) {
 		if (root === '' || roots.some((kept) => pathUnderRoot(root, kept))) continue;
@@ -160,25 +171,18 @@ export function writableRootsManifestPath(instance: string): string {
 }
 
 /**
- * The ROOT command that re-renders this instance's units from its frozen plan
- * (scripts/ops/host_units_refresh.ts → host/production/units_refresh.ts): the
- * pinned root-owned runtime, the instance's own tree. Named by the manifest,
- * by the engine's boot refusal and by the update run's post-verify offer.
+ * The ROOT command that re-renders this instance's units from its frozen plan:
+ * THE INSTALLER'S VERB (`--refresh-units`, RCD-04) run from a sha-verified,
+ * root-owned staged release — never a file of the instance's tree, which its
+ * service user can write. One spelling: src/config/units_refresh_command.ts.
+ * Named by the manifest, by the engine's boot refusal, by the update run's
+ * post-verify offer and by the sibling law's remedies.
  */
-export function unitsRefreshCommand(
-	paths: Pick<InstancePaths, 'bun' | 'tree' | 'instance'>,
-): string {
-	return `sudo ${paths.bun} run ${paths.tree}/${UNITS_REFRESH_SCRIPT} --instance ${paths.instance}`;
+export function unitsRefreshCommand(paths: Pick<InstancePaths, 'instance'>): string {
+	return refreshUnitsVerb(paths.instance);
 }
 
-/**
- * The re-render command's script, relative to a tree root. A tree of a release
- * before 2026-11-13 has no such file — the sibling law judges another
- * instance's tree by it (production/units.ts siblingTreeVerdict).
- */
-export const UNITS_REFRESH_SCRIPT = 'scripts/ops/host_units_refresh.ts';
-
-/** The manifest's JSON (format 1): the instance, the stamp, the roots, the re-render command. */
+/** The manifest's JSON (format 1): the instance, the stamp, the roots, the re-render command, the planned places. */
 export function writableRootsManifest(
 	paths: InstancePaths,
 	answers: InstallAnswers,
@@ -191,6 +195,16 @@ export function writableRootsManifest(
 			stamp: stamp.replace(/^# dedalo-install \S+ /, ''),
 			read_write_paths: writableRoots(paths, answers),
 			refresh: unitsRefreshCommand(paths),
+			// The plan's places by .env key (RCD-33): a re-render renders these, never .env.
+			planned: {
+				MEDIA_PATH: paths.media,
+				// the .env line's own derivation (RCX-216): the units' backup dir + /db
+				DEDALO_BACKUP_DIR: backupDbDir(answers),
+				SERVER_UNIX_SOCKET: paths.socket,
+			} satisfies Record<PlannedKey, string>,
+			// The root the rollback and watchdog units are pinned to (RCX-070): the
+			// code update refuses a swap that would put its backup anywhere else.
+			code_backup_root: paths.codeBackupRoot,
 		},
 		null,
 		'\t',
@@ -200,9 +214,17 @@ export function writableRootsManifest(
 /**
  * The server's drop-in: the service account, the install folder, the pinned
  * runtime, the client publish dir, the WRITABLE ROOTS (one quoted
- * ReadWritePaths= line each — L8) and the manifest the engine checks them from.
+ * ReadWritePaths= line each — L8) and the manifest the engine checks them from,
+ * and the web server's body limits rendered from `bodyCaps` — the SAME caps the
+ * site is rendered from (body_limits.ts PROXY_LIMITS_KEY), so check_config can
+ * tell when the engine's live caps outgrew them.
  */
-export function serverDropin(paths: InstancePaths, answers: InstallAnswers, stamp: string): string {
+export function serverDropin(
+	paths: InstancePaths,
+	answers: InstallAnswers,
+	stamp: string,
+	bodyCaps: EngineBodyCaps,
+): string {
 	return [
 		stamp,
 		'[Service]',
@@ -216,6 +238,10 @@ export function serverDropin(paths: InstancePaths, answers: InstallAnswers, stam
 		systemdEnvironment({
 			key: 'DEDALO_WRITABLE_ROOTS_MANIFEST',
 			value: writableRootsManifestPath(paths.instance),
+		}),
+		systemdEnvironment({
+			key: PROXY_LIMITS_KEY,
+			value: formatProxyBodyLimits(proxyBodyLimits(bodyCaps)),
 		}),
 		'',
 	].join('\n');
@@ -239,6 +265,8 @@ export function backupStores(paths: InstancePaths, row: OsRow): StoreLine[] {
 			args: [
 				`${bin}/dedalo-db-backup.sh`,
 				...['--label', 'timer', '--dir-key', 'DEDALO_BACKUP_DIR', '--dir', `${paths.backupDir}/db`],
+				// RCX-086: the series is pruned — 14 nightly dumps + one per month for a year.
+				...['--keep', '14', '--keep-monthly', '12'],
 				...['--db-key', 'DB_NAME', '--host-key', 'DB_HOST', '--port-key', 'DB_PORT'],
 				...['--user-key', 'DB_USER', '--password-key', 'DB_PASSWORD', '--socket-key', 'DB_SOCKET'],
 				...['--pg-dump', `${row.pgBinDir}/pg_dump`, '--pg-restore', `${row.pgBinDir}/pg_restore`],
@@ -412,11 +440,12 @@ export function instanceDropins(
 	row: OsRow,
 	answers: InstallAnswers,
 	stamp: string,
+	bodyCaps: EngineBodyCaps,
 ): { path: string; content: string }[] {
 	return [
 		{
 			path: dropinPath('dedalo-ts@.service', paths.instance),
-			content: serverDropin(paths, answers, stamp),
+			content: serverDropin(paths, answers, stamp, bodyCaps),
 		},
 		{
 			path: dropinPath('dedalo-backup@.service', paths.instance),

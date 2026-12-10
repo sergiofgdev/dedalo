@@ -174,7 +174,7 @@ the install-time activation, the `tool_hierarchy` button, a repair script — go
 | function | module | purpose |
 | --- | --- | --- |
 | `inspectHierarchy(sectionId)` | `ontology/hierarchy_state.ts` | **Pure read.** Returns `{tld, typology, usable, checks:[{id, label, ok, detail}]}` — every condition with a pass/fail and *what is actually there* (`DANGLING → al1/1 does not exist`). Safe to call on every render; `tool_hierarchy` paints its status panel from it. |
-| `ensureHierarchy(sectionId, userId, options?)` | `ontology/hierarchy_state.ts` | **Idempotent converge.** Creates only what is missing and returns the post-write state plus `applied[]` (empty on a healthy record → *"Already consistent — nothing to do"*). Never deletes. `options.activate` (default `true`) flags the hierarchy; `options.activeInThesaurus` sets `hierarchy125`. |
+| `ensureHierarchy(sectionId, userId, options?)` | `ontology/hierarchy_state.ts` | **Idempotent converge.** Creates only what is missing and returns the post-write state plus `applied[]` (empty on a healthy record → *"Already consistent — nothing to do"*). Never deletes. `options.activate` (default `true`) flags the hierarchy; `options.activeInThesaurus` sets `hierarchy125`. Runs as ONE transaction that first locks the registry record (`FOR NO KEY UPDATE`), so two concurrent runs on the same registry record wait for each other. Before it looks for a root term, it also locks the TARGET section: a transaction advisory lock on that section, then the section's counter row (`FOR UPDATE`). So two registry records that declare the same target section never both mint a root (the second waits and links the first one's), and a create in flight in that section commits first and is linked instead of a second root being minted. One case is left open: the very first record ever created in a section (it has no counter row yet to wait on) racing an ensure can still leave two parentless records. |
 | `rebuildHierarchy(sectionId, userId, deleteRecord, options?)` | `ontology/hierarchy_state.ts` | Ontology teardown **from scratch + ensure**, in ONE transaction, only for an OWNED hierarchy (`classifyHierarchyRebuild`; otherwise `ontology.teardown_refused` + `reason`, nothing written). The `<tld>1` **terms are never touched** — only the `dd_ontology` nodes, the ontology-main row and the `<tld>0` node records — so the surviving root is re-linked afterwards; a failed re-provisioning rolls the teardown back. |
 | `classifyHierarchyRebuild(sectionId)` | `ontology/hierarchy_state.ts` | **Pure read.** `{allowed, reason, tld, detail}` — may *Force to create* run here? Refuses `core` (core or `test` TLD), `not_sole_declarer`, `root_only` (rooted at a defined section), `ontology_package`, `invalid_source`. Read from the stored `dd_ontology` shape, never from `hierarchy109`/`hierarchy53` alone. |
 | `inspectAllHierarchies()` | `ontology/hierarchy_state.ts` | Every `hierarchy1` record's state — the maintenance overview ("which of my hierarchies are broken, and why"). |
@@ -227,6 +227,12 @@ dropped is named in the outcome. When no locator is valid:
   nothing is written, and the *General term* check reports **root ambiguous** — link the right
   record in the hierarchy's *General term* field yourself. A record's id says nothing about
   its place in the tree, so the engine does not guess.
+- **the import's exception** — when a thesaurus is *imported* (Maintenance › Install
+  hierarchies, or the installer) and its section holds **several** records with no parent,
+  record **1** is linked as the root, provided it exists and has no parent itself (`<tld>1/1`
+  for the general term, `<tld>2/1` for the model). Shipped thesauri keep their root term at
+  record 1. The import succeeds with a **warning** that names the hierarchy and says the root
+  was ambiguous: review it. Repairing a hierarchy never applies this exception.
 
 A created root is **named after the hierarchy** (`hierarchy5`, every language item it holds),
 because an unnamed root renders as an empty row at the top of the tree. The term component is
@@ -342,8 +348,9 @@ const outcome = await ensureHierarchy(3, userId);
 
 !!! warning "ensureHierarchy() is a heavy, ordered mutation — but it never deletes"
     It may create ontology nodes, two section records, parent groupers and a root term,
-    and it writes `dd_ontology`. Provisioning runs inside one transaction: any failure
-    mid-sequence rolls the whole thing back. Treat it as an activation/repair action (it is
+    and it writes `dd_ontology`. The whole converge runs inside one transaction, with the
+    registry record locked first: a thrown failure mid-sequence rolls the whole thing back,
+    and a second run on the same hierarchy waits for the first to finish. Treat it as an activation/repair action (it is
     what the *hierarchy tool* button triggers), not a per-request helper. It validates the
     master record **before** writing anything, and refuses rather than papering over an
     operator error — a `hierarchy109` naming a section that does not exist is reported, not

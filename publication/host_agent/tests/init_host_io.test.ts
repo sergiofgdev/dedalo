@@ -15,16 +15,18 @@
  *   - readProcFile serves only the /proc allowlist.
  */
 import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
-import { chmodSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { type Stats, chmodSync, closeSync, fstatSync, linkSync, openSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import type { ProvisionExec } from '../src/provision/exec_contract';
 import { flockIo } from '../src/provision/flock';
-import { INIT_TEMP_SUFFIX, READ_CAP_BYTES, initHostIo, initTempPath, lstatFacts, PROC_ALLOWLIST, procPathAllowed, ensureDir } from '../src/provision/init/host_io';
+import { INIT_TEMP_SUFFIX, READ_CAP_BYTES, initHostIo, readStageFileAt, readLinesBackward, readLinesBackwardOver, initTempPath, lstatFacts, PROC_ALLOWLIST, procPathAllowed, ensureDir } from '../src/provision/init/host_io';
 import type { InitIo } from '../src/provision/init/types';
 import type { PinExpectation } from '../src/provision/plan';
 import { BINARY_READ_CAP_BYTES } from '../src/provision/init/types';
 import { freshScratch } from './fixtures/instance';
+import { MODES } from '../src/provision/layout';
+import { STATE_TREE_OWNERSHIP } from '../src/instance/roots';
 
 const UID = process.getuid?.() ?? 0;
 const GID = process.getgid?.() ?? 0;
@@ -141,6 +143,161 @@ describe('the ancestry is judged at the moment of every write', () => {
     expect(process.cwd()).toBe(cwd);
   });
 
+  // C9 campaign (S1-S4 F3): the READ of that file was refused by rule 1 — every re-run's last screen
+  // lost the read-only account line, silently (null). It is read through the same pin.
+  test('an untrusted GRANDPARENT: the file is READ through the pinned parent — never without the pin, never through another', () => {
+    const shared = nested('publication_api', 'v2', 'shared');
+    chmodSync(join(root, 'publication_api', 'v2'), 0o777);
+    chmodSync(shared, 0o750);
+    const file = join(shared, 'v2.env');
+    writeFileSync(file, 'DB_USER=museo_ro\n');
+    const cwd = process.cwd();
+    expect(io.readRootFile(file, sharedRow(shared))).toBe('DB_USER=museo_ro\n');
+    expect(process.cwd()).toBe(cwd);
+    expect(io.readRootFile(file)).toBeNull();
+    expect(io.readRootFile(file, sharedRow(join(root, 'publication_api', 'v2')))).toBeNull();
+    expect(io.readRootFile(file, { ...sharedRow(shared), mode: 0o755 })).toBeNull();
+    symlinkSync(file, join(shared, 'link'));
+    expect(io.readRootFile(join(shared, 'link'), sharedRow(shared))).toBeNull();
+  });
+
+  // Review C10 (S2/S3): readRootFileOrWhy's absent/why split, on the REAL door — readRootFile folds
+  // both into null, so only this tells "no such file" (said nothing) from "refused" (named on the
+  // last screen). Only ENOENT is absent.
+  test('readRootFileOrWhy: absent ONLY for no such file; every refusal or failure is a why naming it', () => {
+    const shared = nested('publication_api', 'v2', 'shared');
+    chmodSync(join(root, 'publication_api', 'v2'), 0o777);
+    chmodSync(shared, 0o750);
+    const file = join(shared, 'v2.env');
+    writeFileSync(file, 'DB_USER=museo_ro\n');
+    const why = (got: unknown) => (got as { why?: string }).why ?? `NOT A WHY: ${JSON.stringify(got)}`;
+    expect(io.readRootFileOrWhy(file, sharedRow(shared))).toEqual({ text: 'DB_USER=museo_ro\n' });
+    expect(io.readRootFileOrWhy(join(shared, 'missing.env'), sharedRow(shared))).toEqual({ absent: true });
+    expect(why(io.readRootFileOrWhy(file))).toContain('no pinned parent was stated');
+    expect(why(io.readRootFileOrWhy(file, sharedRow(join(root, 'publication_api', 'v2'))))).toContain('the pinned parent stated is');
+    symlinkSync(file, join(shared, 'link'));
+    expect(why(io.readRootFileOrWhy(join(shared, 'link'), sharedRow(shared)))).toContain('symbolic link');
+    mkdirSync(join(shared, 'adir'));
+    expect(why(io.readRootFileOrWhy(join(shared, 'adir'), sharedRow(shared)))).toContain('not a regular file');
+    writeFileSync(join(shared, 'big.env'), 'x'.repeat(READ_CAP_BYTES + 1));
+    expect(why(io.readRootFileOrWhy(join(shared, 'big.env'), sharedRow(shared)))).toContain(join(shared, 'big.env'));
+    // Review C10-2 #5: an lstat failure that is NOT ENOENT, as ANY uid (root too): a path through a
+    // regular file (ENOTDIR) is a why naming it — "any lstat error → absent" is red here, as root.
+    const through = io.readRootFileOrWhy(join(file, 'inner.env'));
+    expect(through).not.toEqual({ absent: true });
+    expect(why(through)).toContain('ENOTDIR');
+  });
+
+  // An unreadable regular file, and one whose parent cannot be searched (lstat EACCES): a why,
+  // never absent. Root reads past any mode, so this leg is skipped — VISIBLY — as root; the
+  // ENOTDIR leg above holds the same split for every uid. CI's tiers run as uid 1001.
+  test.if(UID !== 0)('readRootFileOrWhy: EACCES (an unreadable file, a sealed parent) is a why (skipped as root: root reads past any mode)', () => {
+    const shared = nested('publication_api', 'v2', 'shared');
+    chmodSync(join(root, 'publication_api', 'v2'), 0o777);
+    chmodSync(shared, 0o750);
+    const why = (got: unknown) => (got as { why?: string }).why ?? `NOT A WHY: ${JSON.stringify(got)}`;
+    {
+      writeFileSync(join(shared, 'closed.env'), 'x\n');
+      chmodSync(join(shared, 'closed.env'), 0o000);
+      expect(why(io.readRootFileOrWhy(join(shared, 'closed.env'), sharedRow(shared)))).toContain('EACCES');
+      const sealed = nested('sealed');
+      writeFileSync(join(sealed, 'f.env'), 'x\n');
+      chmodSync(sealed, 0o000);
+      try {
+        const got = io.readRootFileOrWhy(join(sealed, 'f.env'));
+        expect(why(got)).toContain('cannot be inspected either (EACCES)');
+      } finally {
+        chmodSync(sealed, 0o755);
+      }
+    }
+  });
+
+  // C10 S2/S3 F1 (Debian 13, Ubuntu 26): the pinned read above passed here and failed on every real
+  // re-run — init runs IN install.sh's stage and removes it (cleanupAfterSuccess) before the last
+  // screen, so withPinnedDir's process.cwd() threw ENOENT, caught as "no file": no read-only line.
+  // The real situation: a removed working directory, the file as init writes it (v2Env row 0640 in
+  // a v2Shared-row 0750 directory under an untrusted grandparent), read AND written through the pin.
+  test('a REMOVED working directory (init removed its own stage): the pinned read and write still land; the process ends in /', () => {
+    const shared = nested('publication_api', 'v2', 'shared');
+    chmodSync(join(root, 'publication_api', 'v2'), 0o777);
+    chmodSync(shared, MODES.v2Shared.mode);
+    const file = join(shared, 'v2.env');
+    writeFileSync(file, 'DB_USER=museo_ro\n', { mode: MODES.v2Env.mode });
+    chmodSync(file, MODES.v2Env.mode);
+    const stage = nested('init', 'stage');
+    const cwd = process.cwd();
+    try {
+      process.chdir(stage);
+      rmdirSync(stage);
+      expect(() => process.cwd()).toThrow(); // the situation is real: the cwd is gone
+      expect(io.readRootFile(file, sharedRow(shared))).toBe('DB_USER=museo_ro\n');
+      expect(process.cwd()).toBe('/');
+      process.chdir(nested('init', 'stage2'));
+      rmdirSync(join(root, 'init', 'stage2'));
+      io.writeBytesAtomic(join(shared, 'v1.txt'), new TextEncoder().encode('x\n'), 0o640, UID, GID, sharedRow(shared));
+      expect(readFileSync(join(shared, 'v1.txt'), 'utf8')).toBe('x\n');
+      expect(process.cwd()).toBe('/');
+    } finally {
+      process.chdir(cwd);
+    }
+  });
+
+  // C9 follow-up: the agent's AUDIT TRAIL (pairingState / the package item) is NOT behind an
+  // untrusted ancestor — audit/ and the state root are root's (STATE_TREE_OWNERSHIP, MODES rows):
+  // the plain door reads it, no pin. Its realistic refusal is the cap (append-only, never rotated):
+  // null, which run.ts auditTrail NAMES (init_run "the audit trail exists but cannot be read").
+  test('the audit trail under its MODES rows is read by the plain door; over the cap it is refused (null), never truncated', () => {
+    expect([STATE_TREE_OWNERSHIP.stateRoot, STATE_TREE_OWNERSHIP.audit]).toEqual(['root', 'root']);
+    const audit = nested('state', 'audit');
+    chmodSync(join(root, 'state'), 0o755);
+    chmodSync(audit, MODES.audit.mode);
+    const file = join(audit, 'audit.jsonl');
+    writeFileSync(file, '{"ts":"2999-01-01T00:00:00.000Z","action":"rules.apply"}\n', { mode: 0o600 });
+    expect(io.readRootFile(file)).toBe('{"ts":"2999-01-01T00:00:00.000Z","action":"rules.apply"}\n');
+    writeFileSync(file, 'x'.repeat(READ_CAP_BYTES + 1), { mode: 0o600 });
+    expect(io.readRootFile(file)).toBeNull();
+  });
+
+  // C9 follow-up: the trail over the cap is READ FROM ITS END through the same door — bounded,
+  // line-safe, a regular file only — instead of refused whole.
+  test('readRootFileBackward: a trail over the whole-file cap is read from its end, within the budget; a link or a directory is refused (null)', () => {
+    const audit = nested('state2', 'audit');
+    const file = join(audit, 'audit.jsonl');
+    const last = '{"ts":"2999-01-01T00:00:00.000Z","action":"rules.apply"}';
+    writeFileSync(file, `${'x'.repeat(READ_CAP_BYTES + 10)}\n${last}\n`, { mode: 0o600 });
+    expect(io.readRootFile(file)).toBeNull();
+    const seen: string[] = [];
+    expect(io.readRootFileBackward(file, l => { seen.push(l); return true; }, 64 * 1024)).toBe('stopped');
+    expect(seen).toEqual([last]);
+    const all: string[] = [];
+    expect(io.readRootFileBackward(file, l => { all.push(l); return false; }, 64 * 1024)).toBe('budget');
+    expect(all).toEqual([last]); // the oversized older line is never handed over in part
+    symlinkSync(file, join(audit, 'link'));
+    expect(io.readRootFileBackward(join(audit, 'link'), () => true, 1024)).toBeNull();
+    expect(io.readRootFileBackward(audit, () => true, 1024)).toBeNull();
+    expect(io.readRootFileBackward(join(audit, 'absent'), () => true, 1024)).toBeNull();
+  });
+
+  test('readLinesBackward is LINE-SAFE across chunk boundaries (every chunk size), newest first, the first line and a torn last line included', () => {
+    const lines = ['alpha', 'b', 'gamma-gamma', '', 'delta', 'torn-without-newline'];
+    const text = lines.join('\n');
+    const file = join(nested('chunks'), 'f');
+    writeFileSync(file, text);
+    for (let chunk = 1; chunk <= text.length + 1; chunk++) {
+      const got: string[] = [];
+      const fd = openSync(file, 'r');
+      try {
+        expect(readLinesBackward(fd, text.length, l => { got.push(l); return false; }, 1 << 20, chunk)).toBe('start');
+      } finally {
+        closeSync(fd);
+      }
+      expect({ chunk, got }).toEqual({ chunk, got: ['torn-without-newline', 'delta', 'gamma-gamma', 'b', 'alpha'] });
+      const over: string[] = [];
+      readLinesBackwardOver(Buffer.from(text), l => { over.push(l); return false; }, 1 << 20, undefined, chunk);
+      expect(over).toEqual(got);
+    }
+  });
+
   test('an untrusted grandparent: a parent swapped for a link, or one others may write, is refused and nothing is written', () => {
     const v2 = nested('publication_api', 'v2');
     chmodSync(v2, 0o777);
@@ -153,6 +310,45 @@ describe('the ancestry is judged at the moment of every write', () => {
     expect(() => io.writeBytesAtomic(join(loose, 'v2.env'), new Uint8Array([1]), 0o640, UID, GID, { ...sharedRow(loose), mode: 0o777 })).toThrow('group- or world-writable');
     expect(readdirSync(loose)).toEqual([]);
     expect(process.cwd()).not.toBe(loose);
+  });
+
+  // Review C9-2 #1: readRootFileBackward is the same door — its ancestry and pin refusals, twin of
+  // the readRootFile leg above.
+  test('readRootFileBackward, an untrusted GRANDPARENT: read only through the right pin — never without it, never another, never a wrong mode, never a link', () => {
+    const shared = nested('publication_api', 'v1', 'shared');
+    chmodSync(join(root, 'publication_api', 'v1'), 0o777);
+    chmodSync(shared, 0o750);
+    const file = join(shared, 'trail.jsonl');
+    writeFileSync(file, 'older\nnewest\n');
+    const seen: string[] = [];
+    const take = (line: string) => { seen.push(line); return true; };
+    expect(io.readRootFileBackward(file, take, 1024)).toBeNull();
+    expect(io.readRootFileBackward(file, take, 1024, sharedRow(join(root, 'publication_api', 'v1')))).toBeNull();
+    expect(io.readRootFileBackward(file, take, 1024, { ...sharedRow(shared), mode: 0o755 })).toBeNull();
+    // a well-formed pin naming ANOTHER directory that holds a file of the same name: never read there
+    const decoy = nested('decoy_shared');
+    chmodSync(decoy, 0o750);
+    writeFileSync(join(decoy, 'trail.jsonl'), 'decoy\n');
+    expect(io.readRootFileBackward(file, take, 1024, sharedRow(decoy))).toBeNull();
+    expect(seen).toEqual([]);
+    const cwd = process.cwd();
+    expect(io.readRootFileBackward(file, take, 1024, sharedRow(shared))).toBe('stopped');
+    expect(seen).toEqual(['newest']);
+    expect(process.cwd()).toBe(cwd);
+    symlinkSync(file, join(shared, 'link'));
+    expect(io.readRootFileBackward(join(shared, 'link'), take, 1024, sharedRow(shared))).toBeNull();
+  });
+
+  test('readRootFileBackward, an untrusted ancestor ABOVE the grandparent: refused, pin or not', () => {
+    const shared = nested('loose', 'api', 'v1', 'shared');
+    chmodSync(join(root, 'loose'), 0o777);
+    const file = join(shared, 'trail.jsonl');
+    writeFileSync(file, 'line\n');
+    expect(io.readRootFileBackward(file, () => true, 1024)).toBeNull();
+    expect(io.readRootFileBackward(file, () => true, 1024, sharedRow(shared))).toBeNull();
+    // control: the same tree trusted reads
+    chmodSync(join(root, 'loose'), 0o755);
+    expect(io.readRootFileBackward(file, () => true, 1024)).toBe('stopped');
   });
 
   test('S3-1: the pinned parent must be the MODES row the caller expects — any other root directory is refused', () => {
@@ -361,10 +557,15 @@ describe('readProcFile serves the allowlist only', () => {
     expect(io.readProcFile('/proc/sys/kernel/osrelease')).toBe('4.18.0-553.el8_10.x86_64\n');
     expect(io.readProcFile('/proc/self/environ')).toBe('PATH=/usr/bin\0');
     expect(io.readProcFile('/proc/locks')).toBeNull(); // allowed, absent here
-    for (const bad of ['/proc/cpuinfo', '/etc/passwd', '/proc/self/../1/environ', '/proc/1/environ', '/proc/sys/kernel/hostname', '/proc/net/../self/x']) {
+    // One process's status (its Gid and Groups: does the running work system hold the socket group?) — and nothing else of it.
+    nested('fakeproc', 'proc', '4242');
+    writeFileSync(join(root, 'fakeproc', 'proc', '4242', 'status'), 'Gid:\t1000\t1000\t1000\t1000\nGroups:\t1000 986 \n');
+    expect(io.readProcFile('/proc/4242/status')).toContain('Groups:\t1000 986');
+    expect(io.readProcFile('/proc/4243/status')).toBeNull(); // allowed, no such process
+    for (const bad of ['/proc/cpuinfo', '/etc/passwd', '/proc/self/../1/environ', '/proc/1/environ', '/proc/4242/environ', '/proc/4242/cmdline', '/proc/0/status', '/proc/4242/task/1/status', '/proc/4242/../self/status', '/proc/sys/kernel/hostname', '/proc/net/../self/x']) {
       expect(() => io.readProcFile(bad)).toThrow('not on the /proc allowlist');
     }
-    expect(PROC_ALLOWLIST).toHaveLength(5);
+    expect(PROC_ALLOWLIST).toHaveLength(6);
     expect(procPathAllowed('/proc/self/attr/current')).toBe(true);
     expect(procPathAllowed('/proc/net/tcp6')).toBe(true);
     expect(procPathAllowed('/proc/sys/kernel/random/boot_id')).toBe(true);
@@ -388,5 +589,82 @@ describe('flock.ts refuses a planted link at the lock paths (O_NOFOLLOW)', () =>
       symlinkSync(victim, join(root, name));
       expect(() => lockIo.openLockFile(join(root, name), { uid: UID, gid: GID, mode: 0o600, create: true })).toThrow();
     }
+  });
+});
+
+// C11 S4b F5 (beta9 condition a/b): install.sh's rerun_args read as DATA from the stage init started
+// in, before any world (rootUid 0 — and this uid, the account install.sh → init runs as): the stage
+// a real 0700 directory of that owner; the file regular, one link, 0600, that owner, bounded.
+describe('readStageFileAt: a stage file read as data', () => {
+  let n = 0;
+  const stage = async () => {
+    const dir = join(await freshScratch(`stage_read_${n++}`), 'stage');
+    mkdirSync(dir, { mode: 0o700 });
+    chmodSync(dir, 0o700);
+    return dir;
+  };
+  const file = (dir: string, body = 'cd /x && sh install.sh t\n', mode = 0o600) => {
+    writeFileSync(join(dir, 'rerun_args'), body, { mode });
+    chmodSync(join(dir, 'rerun_args'), mode);
+  };
+  test('the file as install.sh writes it: its text', async () => {
+    const dir = await stage();
+    file(dir);
+    expect(readStageFileAt(dir, 'rerun_args', 8192)).toEqual({ text: 'cd /x && sh install.sh t\n' });
+  });
+  test('nothing there: absent (only then)', async () => {
+    expect(readStageFileAt(await stage(), 'rerun_args', 8192)).toEqual({ absent: true });
+  });
+  test('refused, said: not 0600, a link, two links, over the cap, a stage not 0700, a stage that is a link', async () => {
+    const why = (dir: string) => {
+      const read = readStageFileAt(dir, 'rerun_args', 64);
+      return 'why' in read ? read.why : JSON.stringify(read);
+    };
+    const loose = await stage();
+    file(loose, 'x\n', 0o644);
+    expect(why(loose)).toContain("is not root's own 0600 file");
+    const linked = await stage();
+    file(linked);
+    renameSync(join(linked, 'rerun_args'), join(linked, 'real'));
+    symlinkSync(join(linked, 'real'), join(linked, 'rerun_args'));
+    expect(why(linked)).toContain('is a symbolic link');
+    const hard = await stage();
+    file(hard);
+    linkSync(join(hard, 'rerun_args'), join(hard, 'other'));
+    expect(why(hard)).toContain('not a regular file with one link');
+    const big = await stage();
+    file(big, `${'a'.repeat(100)}\n`);
+    expect(why(big)).toContain('over the 64-byte cap');
+    const open = await stage();
+    file(open);
+    chmodSync(open, 0o755);
+    expect(why(open)).toContain("is not root's own 0700 stage");
+    const away = await stage();
+    file(away);
+    const alias = join(away, '..', 'alias');
+    symlinkSync(away, alias);
+    expect(why(alias)).toContain('is not a real directory');
+  });
+  // beta9 review of 93bebcd72d #1/#4: the owner set is root or the uid running init — a stage or a
+  // file of ANOTHER owner is refused (off root there is no such file to make: the stat reports it)
+  test('a stage of another owner, and a file of another owner, are refused; the same as this uid read', async () => {
+    const self = process.geteuid?.() ?? 0;
+    const dir = await stage();
+    file(dir);
+    const foreign = (stats: Stats): Stats => Object.assign(stats, { uid: 4242 });
+    const read = (seam: Parameters<typeof readStageFileAt>[3]) => readStageFileAt(dir, 'rerun_args', 8192, seam);
+    expect(read({ selfUid: self })).toEqual({ text: 'cd /x && sh install.sh t\n' });
+    const stageWhy = read({ selfUid: self, lstat: path => foreign(lstatSync(path)) });
+    expect('why' in stageWhy ? stageWhy.why : '').toContain("is not root's own 0700 stage (uid 4242");
+    const fileWhy = read({ selfUid: self, fstat: fd => foreign(fstatSync(fd)) });
+    expect('why' in fileWhy ? fileWhy.why : '').toContain("is not root's own 0600 file (uid 4242");
+  });
+  // #2: decoded fatally — a byte that is not UTF-8 would print as U+FFFD, not the word given
+  test('a file that is not UTF-8: refused, said (never U+FFFD in a printed word)', async () => {
+    const dir = await stage();
+    writeFileSync(join(dir, 'rerun_args'), Buffer.from([0x63, 0x64, 0x20, 0xff, 0x0a]), { mode: 0o600 });
+    chmodSync(join(dir, 'rerun_args'), 0o600);
+    const read = readStageFileAt(dir, 'rerun_args', 8192);
+    expect('why' in read ? read.why : JSON.stringify(read)).toContain('is not UTF-8');
   });
 });

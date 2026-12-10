@@ -235,6 +235,18 @@ housekeeping runs over \`DEDALO_UPLOAD_TMP_SUBDIR\`.
 DEDALO_SESSION_CACHE_EXPIRE=180
 \`\`\``,
 	},
+	DEDALO_TEST_HARVEST_TRANSPORT: {
+		type: 'boolean',
+		scope: 'test_seam',
+		default: false,
+		heading: 'Arming a scripted transport for the harvesting door in a test',
+		typeLabel: 'boolean',
+		doc: `Test seam, not a setting. Every request Dédalo sends to another site for a tool or a map tile goes through the harvesting door, which connects only to the address it has just checked (the protection against requests to the internal network). A test replaces that connection with a scripted site so it can run without the network. The door accepts such a replacement only while this key is \`true\` AND the request runs inside a test's own scope; without either, a request carrying one is refused with an error and nothing is sent, so setting this key on an installation arms nothing by itself. The test suite sets it for every run (\`test/preload/session_db.ts\`). It is read from the process environment only, never from the configuration file. On a real installation it must stay unset.
+
+\`\`\`bash
+DEDALO_TEST_HARVEST_TRANSPORT=true
+\`\`\``,
+	},
 	DEDALO_SESSION_DB_PATH: {
 		type: 'string',
 		scope: 'test_seam',
@@ -271,6 +283,7 @@ DEDALO_SINGLE_SESSION=false
 	LOGIN_ACCOUNT_MAX_ATTEMPTS: {
 		type: 'number',
 		scope: 'operator',
+		clamp: { min: 1 },
 		default: 50,
 		heading: 'Defining the account-wide login attempt limit',
 		typeLabel: 'int',
@@ -292,6 +305,7 @@ LOGIN_ACCOUNT_MAX_ATTEMPTS=50
 	LOGIN_SOURCE_MAX_ATTEMPTS: {
 		type: 'number',
 		scope: 'operator',
+		clamp: { min: 1 },
 		default: 100,
 		heading: 'Defining the source-wide login attempt limit',
 		typeLabel: 'int',
@@ -317,6 +331,7 @@ LOGIN_SOURCE_MAX_ATTEMPTS=100
 	LOGIN_ATTEMPT_WINDOW: {
 		type: 'number',
 		scope: 'operator',
+		clamp: { min: 1 },
 		default: 900,
 		heading: 'Defining the login attempt window',
 		typeLabel: 'int',
@@ -335,6 +350,7 @@ LOGIN_ATTEMPT_WINDOW=900
 	LOGIN_LOCKOUT_SECONDS: {
 		type: 'number',
 		scope: 'operator',
+		clamp: { min: 1 },
 		default: 900,
 		heading: 'Defining the login lockout time',
 		typeLabel: 'int',
@@ -352,6 +368,7 @@ LOGIN_LOCKOUT_SECONDS=900
 	LOGIN_MAX_ATTEMPTS: {
 		type: 'number',
 		scope: 'operator',
+		clamp: { min: 1 },
 		default: 10,
 		heading: 'Defining the login attempt limit per address',
 		typeLabel: 'int',
@@ -392,6 +409,7 @@ MEDIA_HTACCESS_ADDONS=["RewriteCond %{REMOTE_ADDR} ^10\\\\.0\\\\.","RewriteRule 
 	PERMISSIONS_CACHE_TTL_SECONDS: {
 		type: 'number',
 		scope: 'operator',
+		clamp: { min: 0 },
 		default: 300,
 		heading: 'Defining the permissions cache lifetime',
 		typeLabel: 'int',
@@ -414,6 +432,7 @@ PERMISSIONS_CACHE_TTL_SECONDS=300
 	SESSION_ABSOLUTE_TTL_SECONDS: {
 		type: 'number',
 		scope: 'operator',
+		clamp: { min: 0 },
 		default: 43200,
 		heading: 'Defining the absolute session lifetime',
 		typeLabel: 'int',
@@ -462,6 +481,7 @@ SESSION_COOKIE_SECURE=true
 	SESSION_TTL_SECONDS: {
 		type: 'number',
 		scope: 'operator',
+		clamp: { min: 1 },
 		default: 3600,
 		heading: 'Defining the session idle timeout',
 		typeLabel: 'int',

@@ -7,7 +7,15 @@
  */
 import { describe, expect, test } from 'bun:test';
 import type { TtyInput, TtyOutput, TtySignals } from '../src/provision/init/tty';
-import { enterAnswer, SCRIPTED_ENTER, SECRET_ATTEMPTS, scriptedPrompter, ttyPrompter } from '../src/provision/init/tty';
+import {
+  enterAnswer,
+  Interrupted,
+  SCRIPTED_ENTER,
+  SECRET_ATTEMPTS,
+  scriptedPrompter,
+  TYPED_CONFIRM_PROMPT,
+  ttyPrompter,
+} from '../src/provision/init/tty';
 import type { Item } from '../src/provision/init/types';
 
 class FakeInput implements TtyInput {
@@ -76,9 +84,20 @@ const DECISION: Item = {
   facts: [],
   commands: [],
   options: [
-    { id: 'home', label: 'the per-site home', resolves: 'act' },
-    { id: 'system', label: '/srv and /opt', resolves: 'relocate' },
+    {
+      id: 'home',
+      label: 'the per-site home',
+      resolves: 'act',
+      effect: 'everything sits beside the website',
+    },
+    {
+      id: 'system',
+      label: '/srv and /opt',
+      resolves: 'relocate',
+      effect: 'the home is not touched',
+    },
   ],
+  why: 'it decides where the install lives',
   defaultOption: 'home',
   after: [],
   blocking: false,
@@ -87,14 +106,20 @@ const DECISION: Item = {
   hostWide: false,
 };
 
-/** The same decision with a typed option (an operator file edit): Enter takes nothing. */
+/** The same decision with a typed option (an operator file edit): choosing it asks for a typed `yes`. */
 const TYPED: Item = {
   ...DECISION,
   id: 'web.vhost.0123abcd',
   title: 'add the include',
   options: [
-    { id: 'act', label: 'do it', resolves: 'act', confirm: 'typed' },
-    { id: 'manual', label: 'by hand', resolves: 'manual' },
+    {
+      id: 'act',
+      label: 'do it',
+      resolves: 'act',
+      confirm: 'typed',
+      effect: 'what choosing it does',
+    },
+    { id: 'manual', label: 'by hand', resolves: 'manual', effect: 'what choosing it does' },
   ],
   defaultOption: 'act',
   operatorFile: true,
@@ -131,35 +156,126 @@ describe('ttyPrompter', () => {
     }
   });
 
-  test('choose: an unknown option asks again; a typed option is taken; the title is sanitized', async () => {
-    const t = terminal('nope\r', 'system\r');
+  test('choose: the decision explains itself — title, why, numbered options with their effect, the recommended one marked; the id is never shown', async () => {
+    const t = terminal('2\r');
     expect(await t.prompter.choose(DECISION)).toBe('system');
-    expect(t.output.text).toContain('home: the per-site home (default)');
-    expect(t.output.text).toContain("'nope' is not one of home, system");
-    expect(t.output.text).not.toContain('\x1b');
+    const shown = t.output.text;
+    expect(shown).toContain('layout red\n');
+    expect(shown).toContain('  Why: it decides where the install lives\n');
+    expect(shown).toContain('  1) the per-site home (recommended)\n');
+    expect(shown).toContain('       everything sits beside the website\n');
+    expect(shown).toContain('  2) /srv and /opt\n');
+    expect(shown).toContain('       the home is not touched\n');
+    expect(shown).toContain('Your choice [1-2, Enter = 1]: ');
+    // Internal words stay internal: neither the item id nor an option's code is printed.
+    expect(shown).not.toContain(DECISION.id);
+    expect(shown).not.toMatch(/\b(home|system):/);
+    expect(shown).not.toContain('\x1b');
   });
 
-  test('choose (class choose): Enter takes the shown default, and the prompt says so', async () => {
+  // C11 S3#5 (Ubuntu 26): the vhost question said "the two lines shown above" while they were ~30
+  // lines up, in the report. The question shows what it changes WITH it — the diff and the
+  // commands, after Why and before the options that call them "shown above" — as the census does.
+  test('choose: a decision that changes a file shows that change with it, before its options', async () => {
+    const t = terminal('1\r');
+    const vhost: Item = {
+      ...DECISION,
+      title: "add the instance's include to /etc/nginx/sites-available/example.org",
+      commands: ['nginx -t'],
+      diff: { path: '/etc/nginx/sites-available/example.org', unified: '@@ -1 +1,2 @@\n server {\n+    include /etc/x.conf;\n' },
+    };
+    expect(await t.prompter.choose(vhost)).toBe('home');
+    const shown = t.output.text;
+    const why = shown.indexOf('  Why: it decides where the install lives\n');
+    const diff = shown.indexOf('      diff /etc/nginx/sites-available/example.org:\n');
+    const added = shown.indexOf('        +    include /etc/x.conf;\n');
+    const command = shown.indexOf('      $ nginx -t\n');
+    const first = shown.indexOf('  1) the per-site home');
+    expect(why).toBeGreaterThan(-1);
+    for (const at of [command, diff, added]) {
+      expect(at).toBeGreaterThan(why);
+      expect(at).toBeLessThan(first);
+    }
+    // a decision that shows nothing prints nothing more
+    const plain = terminal('1\r');
+    await plain.prompter.choose(DECISION);
+    expect(plain.output.text).not.toContain('diff ');
+  });
+
+  test('choose: a number answers; an unknown answer asks again; an option id is accepted too (scripts)', async () => {
+    const t = terminal('nope\r', '7\r', '0\r', 'system\r');
+    expect(await t.prompter.choose(DECISION)).toBe('system');
+    expect(
+      t.output.text.split('is not one of the choices: type a number from 1 to 2'),
+    ).toHaveLength(4);
+    const one = terminal('1\r');
+    expect(await one.prompter.choose(DECISION)).toBe('home');
+  });
+
+  test('choose: Enter takes the recommended option', async () => {
     const t = terminal('\r');
     expect(await t.prompter.choose(DECISION)).toBe('home');
-    expect(t.output.text).toContain('choose home | system (default home — Enter takes it): ');
     expect(t.input.raw).toEqual([true, false]);
+    // …whichever position it is listed in.
+    const second = terminal('\r');
+    expect(await second.prompter.choose({ ...DECISION, defaultOption: 'system' })).toBe('system');
+    expect(second.output.text).toContain('Your choice [1-2, Enter = 2]: ');
   });
 
-  test('choose (class typed): Enter is refused, naming why; only a typed option answers', async () => {
-    const t = terminal('\r', '\r', 'act\r');
-    expect(await t.prompter.choose(TYPED)).toBe('act');
-    expect(t.output.text).toContain('choose act | manual (default act — type it): ');
-    expect(t.output.text.split('this decision changes your files or the whole host: Enter takes nothing, type an option')).toHaveLength(3);
-    const manual = terminal('\r', 'manual\r');
+  test("choose: an edit of the operator's file is confirmed by typing yes — by number, by Enter or by id; anything else goes back to the choices", async () => {
+    for (const pick of ['1\r', '\r', 'act\r']) {
+      const t = terminal(pick, 'yes\r');
+      expect(await t.prompter.choose(TYPED)).toBe('act');
+      expect(t.output.text).toContain('  1) do it (recommended, asks you to type yes)\n');
+      expect(t.output.text).toContain(`do it: ${TYPED_CONFIRM_PROMPT}: `);
+    }
+    // Enter at the confirmation, `y`, or any other word confirms NOTHING: the choices are asked again.
+    const t = terminal('1\r', '\r', '1\r', 'y\r', '\r', 'no\r', '2\r');
+    expect(await t.prompter.choose(TYPED)).toBe('manual');
+    expect(t.output.text.split('not confirmed: nothing was chosen')).toHaveLength(4);
+    // The by-hand answer needs no confirmation.
+    const manual = terminal('2\r');
     expect(await manual.prompter.choose(TYPED)).toBe('manual');
+    expect(manual.output.text).not.toContain(TYPED_CONFIRM_PROMPT);
   });
 
-  test('choose without a default: Enter takes nothing', async () => {
-    const t = terminal('\r', 'system\r');
-    expect(await t.prompter.choose({ ...DECISION, defaultOption: undefined })).toBe('system');
-    expect(t.output.text).toContain('this decision has no default: type an option');
-    expect(t.output.text).toContain('choose home | system: ');
+  test('choose: a recommended answer that is NOT the typed one is taken by Enter as it is; the typed one beside it still asks for yes (the MariaDB account that exists)', async () => {
+    const MIXED: Item = {
+      ...TYPED,
+      options: [
+        { id: 'keep', label: 'I know its password', resolves: 'act', effect: 'the account keeps its password' },
+        { id: 'reset', label: 'Give it a new password', resolves: 'act', effect: 'init sets a new password', confirm: 'typed' },
+      ],
+      defaultOption: 'keep',
+    };
+    const enter = terminal('\r');
+    expect(await enter.prompter.choose(MIXED)).toBe('keep');
+    expect(enter.output.text).not.toContain(TYPED_CONFIRM_PROMPT);
+    // The new password: never on its number alone.
+    const refused = terminal('2\r', 'no\r', '2\r', '\r', '\r');
+    expect(await refused.prompter.choose(MIXED)).toBe('keep');
+    expect(refused.output.text.split('not confirmed: nothing was chosen')).toHaveLength(3);
+    const confirmed = terminal('2\r', 'yes\r');
+    expect(await confirmed.prompter.choose(MIXED)).toBe('reset');
+    expect(confirmed.output.text).toContain(`Give it a new password: ${TYPED_CONFIRM_PROMPT}: `);
+  });
+
+  test('choose: a decision that recommends no option takes nothing on Enter and says why', async () => {
+    const open: Item = {
+      ...DECISION,
+      defaultOption: undefined,
+      noRecommendation: 'init cannot tell which is the public site',
+    };
+    const t = terminal('\r', '2\r');
+    expect(await t.prompter.choose(open)).toBe('system');
+    expect(t.output.text).toContain(
+      '  No option is recommended: init cannot tell which is the public site\n',
+    );
+    expect(t.output.text).toContain(
+      'no option is recommended (init cannot tell which is the public site): type a number\n',
+    );
+    expect(t.output.text).toContain('Your choice [1-2]: ');
+    expect(t.output.text).not.toContain('(recommended)');
   });
 
   test('visible: echoed, backspace edits, an empty answer takes the shown default', async () => {
@@ -209,33 +325,112 @@ describe('ttyPrompter', () => {
     expect(never.input.rawNow).toBe(false);
   });
 
-  test('Ctrl-C and Ctrl-D abort the item (null) and restore the terminal', async () => {
-    for (const key of ['\x03', '\x04']) {
-      const t = terminal(`abc${key}`);
-      expect(await t.prompter.secret('pw')).toBeNull();
-      expect(t.output.text).toContain('aborted by operator; nothing was written for this item');
-      expect(t.input.raw).toEqual([true, false]);
-    }
-    const c = terminal('\x03');
-    expect(await c.prompter.choose(DECISION)).toBeNull();
-    expect(await terminal('\x03').prompter.confirm('Apply?')).toBe(false);
+  test('Ctrl-D ends the question with no answer (null) and restores the terminal', async () => {
+    const t = terminal('abc\x04');
+    expect(await t.prompter.secret('pw')).toBeNull();
+    expect(t.output.text).toContain('aborted by operator; nothing was written for this item');
+    expect(t.input.raw).toEqual([true, false]);
+    expect(await terminal('\x04').prompter.choose(DECISION)).toBeNull();
+    expect(await terminal('\x04').prompter.confirm('Apply?')).toBe(false);
   });
 
-  test('SIGINT while a question is open restores raw mode and aborts the item', async () => {
+  // C7 campaign 2026-11-30, S1 F5: Ctrl-C ended only the question, and init went on to the next one.
+  test('Ctrl-C STOPS INIT at every kind of question: it throws Interrupted (never an answer, never null), the terminal restored', async () => {
+    const kinds: readonly [string, (p: ReturnType<typeof terminal>['prompter']) => Promise<unknown>][] = [
+      ['secret', p => p.secret('pw')],
+      ['choose', p => p.choose(DECISION)],
+      ['confirm', p => p.confirm('Apply?')],
+      ['visible', p => p.visible('name', 'proposed')],
+    ];
+    for (const [kind, ask] of kinds) {
+      for (const typed of ['\x03', 'abc\x03', '\x1b[\x03']) {
+        const t = terminal(typed);
+        let thrown: unknown = null;
+        const answer = await ask(t.prompter).catch(error => {
+          thrown = error;
+          return 'threw';
+        });
+        expect([kind, answer, thrown instanceof Interrupted]).toEqual([kind, 'threw', true]);
+        expect(t.input.rawNow).toBe(false);
+        expect(t.signals.listeners).toEqual([]);
+        expect(t.output.text).not.toContain('aborted by operator');
+        expect(t.output.text).toContain('^C');
+      }
+    }
+  });
+
+  test('a typed choice: Ctrl-C at "type yes to confirm" stops init too — it does not go back to the choices', async () => {
+    const t = terminal('1\r\x03');
+    await expect(t.prompter.choose(TYPED)).rejects.toBeInstanceOf(Interrupted);
+    expect(t.input.rawNow).toBe(false);
+  });
+
+  test('SIGINT while a question is open restores raw mode and stops init', async () => {
     const t = terminal();
     const pending = t.prompter.secret('pw');
     await Promise.resolve();
     expect(t.signals.listeners).toHaveLength(1);
     t.signals.listeners[0]?.();
-    expect(await pending).toBeNull();
+    await expect(pending).rejects.toBeInstanceOf(Interrupted);
     expect(t.input.rawNow).toBe(false);
     expect(t.signals.listeners).toEqual([]); // the handler is removed with the question
+  });
+
+  // Review of 5d5736d463 S3 #7: stop_signals.ts leaves a SIGINT to an OPEN question (asking()). A
+  // count left raised swallows every later Ctrl-C outside a question (nothing withdrawn, no stop).
+  test('asking(): true only while a question is open — false before, and after an answer, an abort (Ctrl-D), a Ctrl-C and a throw; a non-TTY prompter never asks', async () => {
+    const t = terminal();
+    expect(t.prompter.asking?.()).toBe(false);
+    const answered = t.prompter.confirm('Apply?');
+    await Promise.resolve();
+    expect(t.prompter.asking?.()).toBe(true);
+    t.input.type('y\r');
+    expect(await answered).toBe(true);
+    expect(t.prompter.asking?.()).toBe(false);
+    const aborted = terminal('\x04');
+    expect(await aborted.prompter.choose(DECISION)).toBeNull();
+    expect(aborted.prompter.asking?.()).toBe(false);
+    const stopped = terminal('\x03');
+    await expect(stopped.prompter.secret('pw')).rejects.toBeInstanceOf(Interrupted);
+    expect(stopped.prompter.asking?.()).toBe(false);
+    const broken = terminal('y\r');
+    broken.output.write = () => { throw new Error('the terminal went away'); };
+    await expect(broken.prompter.confirm('Apply?')).rejects.toThrow('the terminal went away');
+    expect(broken.prompter.asking?.()).toBe(false);
+    const pipe = terminal('y\r');
+    pipe.input.isTTY = false;
+    const notTty = ttyPrompter({ input: pipe.input, output: pipe.output, signals: pipe.signals });
+    const unasked = notTty.confirm('Apply?');
+    expect(notTty.asking?.()).toBe(false);
+    expect(await unasked).toBe(false);
+    expect(notTty.asking?.()).toBe(false);
   });
 
   test('control keys are not part of an answer', async () => {
     // The cursor key's sequence goes whole (it once left '[A' in the answer: init_tty_escape.test.ts).
     const t = terminal('a\x1b[Ab\tc\r');
     expect(await t.prompter.visible('x', null)).toBe('abc');
+  });
+});
+
+describe('abandon (a TERM/HUP at an open question: C11 S4b F2 review #5)', () => {
+  test('an open question is left as its Ctrl-C leaves it: cooked mode again, the prompt line ended', async () => {
+    const t = terminal();
+    void t.prompter.confirm('Apply 3 changes?');
+    await Promise.resolve();
+    expect(t.prompter.asking?.()).toBe(true);
+    expect(t.input.rawNow).toBe(true);
+    t.prompter.abandon?.();
+    expect(t.input.rawNow).toBe(false);
+    expect(t.output.text).toBe('Apply 3 changes? [y/N] \n');
+  });
+  test('no question open: nothing written, the mode untouched', async () => {
+    const t = terminal('y\r');
+    expect(await t.prompter.confirm('Apply?')).toBe(true);
+    const [text, modes] = [t.output.text, [...t.input.raw]];
+    t.prompter.abandon?.();
+    expect(t.output.text).toBe(text);
+    expect(t.input.raw).toEqual(modes);
   });
 });
 
@@ -253,7 +448,7 @@ describe('scriptedPrompter', () => {
     expect(p.asked).toEqual(['confirm Apply?', 'choose declaration.layout', 'choose other', 'visible host', 'visible port', 'secret pw', 'secret other']);
   });
 
-  test('SCRIPTED_ENTER is the terminal\'s Enter: the default of a choose decision; nothing for a typed one', async () => {
+  test('SCRIPTED_ENTER is what Enter ALONE settles: the recommended option of a choose decision; nothing where a yes must then be typed', async () => {
     const p = scriptedPrompter({ choices: { [DECISION.id]: SCRIPTED_ENTER, [TYPED.id]: SCRIPTED_ENTER } });
     expect(await p.choose(DECISION)).toBe('home');
     expect(await p.choose(TYPED)).toBeNull();

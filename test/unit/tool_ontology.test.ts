@@ -16,6 +16,7 @@ import { describe, expect, test } from 'bun:test';
 import type { Principal } from '../../src/core/security/permissions.ts';
 import { getLoadedTool } from '../../src/core/tools/loader.ts';
 import type { ToolActionContext } from '../../src/core/tools/module.ts';
+import { ontologyWriteFailureMessage } from '../../tools/tool_ontology/server/tool_ontology.ts';
 import { mustGet } from '../helpers/assert.ts';
 import { refusalOf } from '../helpers/refusal.ts';
 
@@ -75,5 +76,19 @@ describe('tool_ontology module', () => {
 		);
 		expect(refusal.code).toBe('request.invalid_options');
 		expect(String(refusal.publicMessage)).toContain('is not an ontology node section');
+	});
+
+	test('a refused write still names every HELD record by address in its log message', () => {
+		// The structured `held` list rides only a success payload and the sentence names only
+		// the count: a failed batch (nothing processed, an error line) must not lose WHICH.
+		const message = ontologyWriteFailureMessage({
+			msg: 'Request failed for qq0 — 1 node(s) held (…)',
+			errors: ['qq0/5: refused'],
+			held: [{ section_tipo: 'qq0', section_id: 7, node: 'qq7', detail: "node 'qq7' held — x" }],
+		});
+		expect(message).toBe(
+			"Request failed for qq0 — 1 node(s) held (…) — qq0/5: refused — held: qq0/7: node 'qq7' held — x",
+		);
+		expect(ontologyWriteFailureMessage({ msg: 'm', errors: [] })).toBe('m');
 	});
 });

@@ -24,10 +24,14 @@ CREATE EXTENSION IF NOT EXISTS btree_gin WITH SCHEMA public;
 
 
 --
--- Name: EXTENSION btree_gin; Type: COMMENT; Schema: -; Owner: -
+-- EXTENSION btree_gin: its comment CLEARED (RCX-236). CREATE EXTENSION sets the
+-- control file's comment and pg_dump would ship it as COMMENT ON EXTENSION,
+-- which only the extension's OWNER may run: a restore into a database whose
+-- btree_gin another role created (a DBA's pre-created extensions) then failed.
+-- The comment carries no engine meaning; a commentless extension dumps none.
 --
 
-COMMENT ON EXTENSION btree_gin IS 'support for indexing common datatypes in GIN';
+COMMENT ON EXTENSION btree_gin IS NULL;
 
 
 --
@@ -38,10 +42,14 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;
 
 
 --
--- Name: EXTENSION pg_trgm; Type: COMMENT; Schema: -; Owner: -
+-- EXTENSION pg_trgm: its comment CLEARED (RCX-236). CREATE EXTENSION sets the
+-- control file's comment and pg_dump would ship it as COMMENT ON EXTENSION,
+-- which only the extension's OWNER may run: a restore into a database whose
+-- pg_trgm another role created (a DBA's pre-created extensions) then failed.
+-- The comment carries no engine meaning; a commentless extension dumps none.
 --
 
-COMMENT ON EXTENSION pg_trgm IS 'text similarity measurement and index searching based on trigrams';
+COMMENT ON EXTENSION pg_trgm IS NULL;
 
 
 --
@@ -52,10 +60,14 @@ CREATE EXTENSION IF NOT EXISTS unaccent WITH SCHEMA public;
 
 
 --
--- Name: EXTENSION unaccent; Type: COMMENT; Schema: -; Owner: -
+-- EXTENSION unaccent: its comment CLEARED (RCX-236). CREATE EXTENSION sets the
+-- control file's comment and pg_dump would ship it as COMMENT ON EXTENSION,
+-- which only the extension's OWNER may run: a restore into a database whose
+-- unaccent another role created (a DBA's pre-created extensions) then failed.
+-- The comment carries no engine meaning; a commentless extension dumps none.
 --
 
-COMMENT ON EXTENSION unaccent IS 'text search dictionary that removes accents';
+COMMENT ON EXTENSION unaccent IS NULL;
 
 
 --
@@ -2924,6 +2936,74 @@ COMMENT ON COLUMN public.matrix_ontology_main.meta IS 'Component metadata, used 
 
 
 --
+-- Name: matrix_pending_task_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.matrix_pending_task_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: matrix_pending_task_section_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.matrix_pending_task_section_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: matrix_pending_task; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.matrix_pending_task (
+    id integer DEFAULT nextval('public.matrix_pending_task_id_seq'::regclass) NOT NULL,
+    "timestamp" timestamp without time zone DEFAULT now(),
+    section_id integer DEFAULT nextval('public.matrix_pending_task_section_id_seq'::regclass),
+    section_tipo character varying DEFAULT 'dd1604'::character varying NOT NULL,
+    data jsonb,
+    relation jsonb,
+    string jsonb,
+    date jsonb,
+    iri jsonb,
+    geo jsonb,
+    number jsonb,
+    media jsonb,
+    misc jsonb,
+    relation_search jsonb,
+    meta jsonb
+);
+
+
+--
+-- Name: TABLE matrix_pending_task; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.matrix_pending_task IS 'Pending tasks (dd1604): durable engine work owed after a COMMIT, deleted when done';
+
+
+--
+-- Name: matrix_pending_task_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.matrix_pending_task_id_seq OWNED BY public.matrix_pending_task.id;
+
+
+--
+-- Name: matrix_pending_task_section_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.matrix_pending_task_section_id_seq OWNED BY public.matrix_pending_task.section_id;
+
+
+--
 -- Name: matrix_profiles; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4393,6 +4473,22 @@ ALTER TABLE ONLY public.matrix_ontology
 
 ALTER TABLE ONLY public.matrix
     ADD CONSTRAINT matrix_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: matrix_pending_task matrix_pending_task_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.matrix_pending_task
+    ADD CONSTRAINT matrix_pending_task_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: matrix_pending_task matrix_pending_task_section_id_section_tipo_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.matrix_pending_task
+    ADD CONSTRAINT matrix_pending_task_section_id_section_tipo_key UNIQUE (section_id, section_tipo);
 
 
 --

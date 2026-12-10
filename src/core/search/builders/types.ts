@@ -17,6 +17,8 @@
  * filters) are built from validated/derived data only.
  */
 
+import { SCALAR_BOUNDS } from '../../concepts/scalar_bounds.ts';
+import { DedaloError } from '../../errors/dedalo_error.ts';
 import type { SqlTipo } from '../identifier_gate.ts';
 
 /** Resolved context for one leaf (everything already gate-validated). */
@@ -67,7 +69,20 @@ export interface BuilderContext {
 	 * from a "different from X" search.
 	 */
 	columnExpr?: string;
+	/**
+	 * The table a SHALLOW leaf's own sub-select reads (the '!!' aggregate, the
+	 * children scan): conform sets {@link BRANCH_TABLE_TOKEN}, which the
+	 * assembler binds per UNION branch (RCX-278). Absent → `table`.
+	 */
+	fromTable?: string;
 }
+
+/**
+ * The placeholder a shallow leaf names its own table by (BuilderContext
+ * fromTable): sql_assembler bindBranchTable replaces it with each UNION
+ * branch's table. Never a real identifier, so an unbound one fails loudly.
+ */
+export const BRANCH_TABLE_TOKEN = '__dd_branch_table__';
 
 /** A resolved SQL fragment: sentence with _Q1_-style tokens + their values. */
 export interface Fragment {
@@ -119,12 +134,65 @@ export function extractNormalizedQ(q: unknown): string | null {
 }
 
 /**
+ * The most tokens ONE q_split leaf may fan out to (RCX-022). Each token becomes
+ * its own EXISTS sentence and bound parameter: a few MB of `a a a …` used to
+ * build millions of fragments (≈420× amplification, GBs of heap) before a
+ * single statement was sent. A real search is a handful of words; past the cap
+ * the leaf is REFUSED (`search.invalid_sqo`), never truncated — a silently
+ * dropped word would widen the result.
+ */
+export const MAX_SEARCH_TERMS = SCALAR_BOUNDS.searchTerms;
+
+/** One whitespace unit, exactly as the regex `\s` class reads it. */
+const WHITESPACE_RUN = /\s+/y;
+
+/** The end of the whitespace run starting at `index` (== index when there is none). Linear: a sticky greedy run never backtracks. */
+function whitespaceRunEnd(text: string, index: number): number {
+	WHITESPACE_RUN.lastIndex = index;
+	return WHITESPACE_RUN.test(text) ? WHITESPACE_RUN.lastIndex : index;
+}
+
+/**
+ * `text` with every whitespace run that is directly followed by `*` removed —
+ * the linear twin of `.replace(/\s+(\*)/g, '$1')`, which retried at every
+ * space of a run with no `*` after it and rescanned the run: O(run²) (RCX-024,
+ * 1 MB of spaces ≈ 500 s, for a leaf that yields two tokens).
+ */
+function glueStarsToPrevious(text: string): string {
+	let out = '';
+	let index = 0;
+	while (index < text.length) {
+		const runEnd = whitespaceRunEnd(text, index);
+		if (runEnd === index) {
+			out += text[index];
+			index += 1;
+			continue;
+		}
+		if (text[runEnd] !== '*') out += text.slice(index, runEnd);
+		index = runEnd;
+	}
+	return out;
+}
+
+/**
  * Split a q string into search tokens (PHP split_search_terms): operators and
- * wildcards are glued to their word, then whitespace-split.
+ * wildcards are glued to their word, then whitespace-split. Linear in `q`
+ * (gate: test/unit/search_bounds_linear_native.test.ts — a differential
+ * against the retired regex pair, and N vs 4N timing). More than
+ * MAX_SEARCH_TERMS tokens is refused.
  */
 export function splitSearchTerms(q: string): string[] {
-	const compacted = q.replace(/(!=|==|!!|!\*|=|-)\s+/g, '$1').replace(/\s+(\*)/g, '$1');
-	return compacted.split(/\s/).filter((token) => token.length > 0);
+	// The operator glue is linear as written: it starts only at an operator and
+	// `\s+` after it always succeeds once it matched one char — no failed retry.
+	const compacted = glueStarsToPrevious(q.replace(/(!=|==|!!|!\*|=|-)\s+/g, '$1'));
+	const tokens = compacted.split(/\s/).filter((token) => token.length > 0);
+	if (tokens.length > MAX_SEARCH_TERMS) {
+		throw new DedaloError('search.invalid_sqo', {
+			message: `sqo: a q_split leaf splits into ${tokens.length} terms (maximum ${MAX_SEARCH_TERMS})`,
+			publicMessage: `The search text holds more than the maximum of ${MAX_SEARCH_TERMS} words`,
+		});
+	}
+	return tokens;
 }
 
 /**
@@ -241,9 +309,10 @@ export function isLiteralQ(q: string): boolean {
  *                             after '!=', wildcards kept, anchors as '!=' reads
  *                             them) — no re-parse through the q grammar.
  * - `aggTable`/`aggAcl`     — '!!': the duplicate aggregate reads this table
- *                             restricted by this record predicate (a deep hop's
- *                             SEC-02 ACL), so a hidden record never makes a
- *                             visible one a "duplicate".
+ *                             restricted by this record predicate (the leaf
+ *                             section's record ACL, shallow or deep hop), so a
+ *                             hidden record never makes a visible one a
+ *                             "duplicate".
  */
 export interface BuilderOpts {
 	mode?: 'nonEmpty' | 'containsRaw' | 'hasEntries' | 'differentTwin';
@@ -286,9 +355,18 @@ export function effectiveOf(rawQ: unknown, qOperator: string | null): string {
 }
 
 /**
- * The deep '!!' ACL restriction of the duplicate aggregate (BuilderOpts
- * aggAcl): '' on a shallow leaf, so the shallow sentence is byte-identical.
+ * The '!!' ACL restriction of the duplicate aggregate (BuilderOpts aggAcl),
+ * shallow and deep alike (conform.ts duplicateAggregateOpts): '' only when the
+ * caller's record predicate is empty (internal search, global admin).
  */
 export function aggAclClause(opts: BuilderOpts | undefined): string {
 	return opts?.aggAcl ? ` AND (${opts.aggAcl('m2')})` : '';
+}
+
+/**
+ * The '!!' duplicate aggregate's FROM table: the deep hop's (`aggTable`), else
+ * the shallow leaf's own branch table (`fromTable`, RCX-278), else the table.
+ */
+export function aggregateTableOf(context: BuilderContext, opts: BuilderOpts | undefined): string {
+	return opts?.aggTable ?? context.fromTable ?? context.table;
 }

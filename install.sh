@@ -38,15 +38,29 @@
 #      install the instance runtime from this same verified zip;
 #   4. the installer's own dependencies (a release carries no node_modules):
 #      `bun install --frozen-lockfile --production --ignore-scripts`, only when
-#      the tree has none. Under sudo in a checkout that is NOT root's (an
+#      the tree has none. Run as root in a checkout that is NOT root's (an
 #      operator's clone), they are installed BY THAT CHECKOUT'S OWNER (runuser,
 #      a root-owned copy of the verified Bun it can run): root never writes in
 #      a user's tree (campaign 3 C3-24 — a root-owned node_modules the user
 #      could not `git clean`, and a 400 MB /root/.bun). Root installing into its
 #      own tree (a staged --release) keeps Bun's package cache under the cache
-#      root below, never in /root/.bun;
+#      root below, never in /root/.bun. With FAPOLICYD running (RHEL), first
+#      ONE named rule file, /etc/fapolicyd/rules.d/40-dedalo-installer.rules,
+#      lets the bootstrap's Bun run and open the release, the cache and the
+#      owner's package cache — by directory, never trust-database entries
+#      (campaign C6: 35 318 entries overflowed it). Its name sorts BEFORE
+#      fapolicyd's 41-shared-obj, whose deny of every untrusted shared
+#      library no later rule can undo (campaign C7: the one package with a
+#      native library, EPERM); a dependency failure there
+#      is named as fapolicyd, not as the network. The file is for this run
+#      only: the bootstrap removes it when the installer ends, however it
+#      ends (campaign C8: it stayed behind, unannounced). Another account than root
+#      is refused and told to run as root (no rule for a Bun under a cache
+#      an unprivileged account writes);
 #   5. `exec bun scripts/install.ts <your arguments>` — stdin and the terminal
-#      are the installer's; your arguments reach it unchanged. Bun starts with
+#      are the installer's; your arguments reach it unchanged (holding the
+#      fapolicyd rule file of step 4 the installer is a child instead, so
+#      the shell can remove the file afterwards; same stdin, terminal, status). Bun starts with
 #      --no-env-file (no stray .env), --no-install and the release's own
 #      bunfig (never one from the directory you run this in).
 #
@@ -54,6 +68,7 @@
 # 0755; bun/<pin>/ and release/<sha256>/ under it 0700); otherwise
 # ${XDG_CACHE_HOME:-~/.cache}/dedalo-install (0700). Production needs root:
 # `sudo sh install.sh …` (the installer itself says so when it is not).
+# `install.sh` is a copy you downloaded, never the one inside the instance folder.
 #
 # Library mode (the gates): `set -- --lib; . ./install.sh` defines the
 # functions and runs nothing. POSIX sh: no bash-isms, no `local`. Functions
@@ -78,6 +93,43 @@ TREE_FILES='scripts/install.ts .bun-version .bun-sha256 package.json bun.lock'
 # twins of src/core/install/host/os_support.ts OS_ROWS / supportedOsList (gate-held equal).
 SUPPORTED_PRODUCTION='ubuntu:26.04 debian:13 rhel:10 rocky:10 almalinux:10'
 SUPPORTED_PRODUCTION_WORDS='Ubuntu 26.04 LTS, Debian 13 (trixie), RHEL / Rocky Linux / AlmaLinux 10'
+# fapolicyd's rule fragments and Dédalo's file name in it — the twins of
+# publication/host_agent/src/provision/fapolicyd_rules.ts (gate-held equal).
+FAPOLICYD_RULES_DIR=/etc/fapolicyd/rules.d
+FAPOLICYD_RULES_PREFIX=40-dedalo-
+# Set by fapolicyd_gate once this run holds the bootstrap's rule file (fapolicyd_withdraw removes it).
+FAPOLICYD_HELD=
+# The rule file is SHARED by every bootstrap run on the host (one name) — but its TEXT is each run's
+# own (its tree, its cache, its checkout owner's package cache): each run that relies on it holds a
+# SHARED flock on this file (descriptor 7, inherited by the installer it starts) for its whole life,
+# and a run withdraws the rule file only when it can turn that into an EXCLUSIVE lock without
+# waiting — no other run holds it. Review 5efca2cddb..1f2927897d #2: a second run that merely found
+# the file removed it as it ended, under the first run's feet. Pubhost review2 #4: a second run with
+# OTHER directories rewrote it under the first run's Bun — so the file is compared and written by one
+# run at a time (descriptor 8 on "$FAPOLICYD_HOLD_LOCK.write", held only around that), and a text that
+# differs from this run's is replaced only when no other run holds it; otherwise this run is refused
+# (fapolicyd_gate says why refusing, not waiting).
+FAPOLICYD_HOLD_LOCK=/run/dedalo-installer-fapolicyd.lock
+# fapolicyd's restart, which a run makes while it holds descriptor 8 (review5 #2), is bounded: 300 s
+# is above systemd's default stop + start timeouts (90 s each) and a restart behind a queued job,
+# so a restart systemd still runs is not cut short — past it the run stops and says so. Run under
+# `timeout --foreground` (review6 #5): plain `timeout` puts systemctl in a process group of its own,
+# where the terminal's Ctrl-C never reaches it, and the run sat out the whole limit.
+FAPOLICYD_RESTART_LIMIT=300
+# A run waits for descriptor 8 at most this long FOR EACH run that holds it in turn (the clock
+# restarts when the holder changes: fapolicyd_take_wlock), and says it waits. One holder keeps it
+# at most two restarts — its gate's, and, when that one fails, its withdrawal's under the same
+# hold (review6 #4) — plus the seconds its compare-and-write takes. Derived, so the two cannot drift
+# (gate: the shipped values in install_bootstrap_fapolicyd.test.ts).
+FAPOLICYD_LOCK_WAIT=$((2 * FAPOLICYD_RESTART_LIMIT + 30))
+# Set while this run holds descriptor 8 (fapolicyd_take_wlock): a withdrawal that runs then — the
+# gate died under it — withdraws under that SAME hold, never re-opening the descriptor (which
+# would drop the lock and let a queued run in between: review6 #4).
+FAPOLICYD_WLOCK_HELD=
+# This run's turns on descriptor 8 (its holder mark is <pid>.<turn>).
+FAPOLICYD_WLOCK_TURN=0
+# This run's own temporary file while it writes the rule file (never another run's).
+FAPOLICYD_TMP=
 
 die() {
 	printf 'install.sh: %s\n' "$*" >&2
@@ -281,6 +333,9 @@ stage_release() {
 	printf '%s\n' "$2" | grep -Eq "$SHA256_RE" \
 		|| die "--release-sha256 takes the 64 hex digits of the release's sha256, not '$2' — the first field of <archive>.sha256 (curl -fsSL <archive url>.sha256 | cut -c1-64)"
 	_kind=$(archive_kind "$1") || exit 3
+	# The stage is writable by root alone, whatever the umask: the --refresh-units verb
+	# (refresh_units_verb.ts) refuses a stage dir a group or other could write.
+	private_dir "$3/release"
 	_stage=$3/release/$2
 	private_dir "$_stage"
 	_archive=$_stage/release.$_kind
@@ -298,6 +353,8 @@ stage_release() {
 	rm -rf "$_stage/tree"
 	private_dir "$_stage/tree"
 	extract_members "$_kind" "$_archive" "$_stage/tree"
+	# The archive's modes and the umask never leave a group/other-writable member.
+	chmod -R go-w "$_stage/tree" || die "cannot make $_stage/tree root's alone"
 	tree_root "$_stage/tree"
 }
 
@@ -425,16 +482,504 @@ install_deps() {
 		_run=$(shared_bun "$1" "$4" "$6") || exit 3
 		say "  as $_as (the owner of $2: root never writes in it)"
 		(cd "$2" && runuser -u "$_as" -- "$_run" install --frozen-lockfile --production --ignore-scripts ${DEPS_QUIET-}) \
-			|| die 'bun install failed — see its output above (this host needs to reach the npm registry once)'
+			|| deps_failed
 		return 0
 	fi
 	if [ "$3" = 0 ]; then
 		(cd "$2" && BUN_INSTALL_CACHE_DIR="$4/bun-install-cache" "$1" install --frozen-lockfile --production --ignore-scripts ${DEPS_QUIET-}) \
-			|| die 'bun install failed — see its output above (this host needs to reach the npm registry once)'
+			|| deps_failed
 		return 0
 	fi
 	(cd "$2" && "$1" install --frozen-lockfile --production --ignore-scripts ${DEPS_QUIET-}) \
-		|| die 'bun install failed — see its output above (this host needs to reach the npm registry once)'
+		|| deps_failed
+}
+
+# deps_failed: the dependency install failed — named as fapolicyd when it is running (its denial
+# reads 'Operation not permitted', EPERM: never a network problem), else as the registry. The hint
+# names the REAL cause (C7 campaign, S4): fapolicyd obeys the first rule that matches, so with our
+# rule file in place a denial is a rule read BEFORE it or a path outside the directories it names —
+# never "the file is missing". (Measured: 41-shared-obj denied one native library while the
+# message sent the operator to check a file that was there and loaded.)
+deps_failed() {
+	fapolicyd_active || die 'bun install failed — see its output above (this host needs to reach the npm registry once)'
+	_rules=$FAPOLICYD_RULES_DIR/${FAPOLICYD_RULES_PREFIX}installer.rules
+	if [ -f "$_rules" ]; then
+		_state="This bootstrap's rule file $_rules is in place, so the denial comes from a rule fapolicyd reads BEFORE it (a file in $FAPOLICYD_RULES_DIR that sorts before ${FAPOLICYD_RULES_PREFIX}*: the first rule that matches decides, and no later one can allow it) or from a path outside the directories that file names"
+	else
+		_state="This bootstrap's rule file $_rules is NOT there: only root writes it — run this bootstrap as root (with sudo)"
+	fi
+	die "bun install failed — fapolicyd is running on this host, and an 'Operation not permitted' (EPERM) above is fapolicyd denying Bun, not the network. $_state. See what was denied and which rule decided: ausearch -m fanotify -ts recent (the denied path and the rule's number); fapolicyd-cli --list (the rules, numbered in the order fapolicyd reads them); journalctl -u fapolicyd"
+}
+
+# ── fapolicyd (C6 campaign, RHEL 10): rules by directory, never trust entries ──
+
+# fapolicyd_active: is fapolicyd running here? (No systemd, or not running: no.)
+fapolicyd_active() {
+	command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet fapolicyd 2>/dev/null
+}
+
+# ── fapolicyd reads rules.d through ONE door (C11 S4b F3): reloaded, never stopped ──
+# Every rule change of this bootstrap (the write of its rule file, its removal) has the RUNNING
+# fapolicyd read rules.d with `fagenrules --load` — the same process rereads its rules — and the
+# outcome is probed: the bootstrap's Bun reading the installer's code. A restart stopped and
+# started the daemon (MainPID=0 for ~1.5 s, twice per install, measured on RHEL 10): while it is
+# down nothing on the host is checked. It is now ONLY the fallback, said in a line with why. The
+# twin of the publication host's install.sh door (publication/host_agent/deploy/install.sh).
+#
+# Each fagenrules run and each probe is bounded: FAPOLICYD_PROBE_S seconds, then TERM, then KILL a
+# second later (`timeout --foreground`: Ctrl-C still reaches it). Status 124 or 137: it did not
+# finish — never read as allowed, nor as denied.
+FAPOLICYD_PROBE_S=5
+# How long a load waits for the outcome to show: no probe STARTS once FAPOLICYD_SHOW_S seconds have
+# passed on a clock that never steps back (fapolicyd_now_cs) — nor after FAPOLICYD_SHOW_S * 4 polls,
+# whatever the clock says (review of e7c43aa163 #7, review2 #5). A probe that started keeps its own
+# whole bound: one that does not finish gave NO answer (status 3), never "the window ended" (review2
+# #1). A load waits at most FAPOLICYD_SHOW_S + FAPOLICYD_PROBE_S + 1 s for its outcome.
+FAPOLICYD_SHOW_S=5
+# The clock the window is counted on: Linux's /proc/uptime (seconds since boot — CLOCK_BOOTTIME: a
+# clock step of chronyd/ntpd never moves it; fapolicyd runs on Linux only). Without it (the gates on
+# macOS) the wall clock, read as over once it steps back.
+FAPOLICYD_UPTIME=/proc/uptime
+# The commands run (test seams: stand-ins — timeout runs no shell function).
+FAPOLICYD_FAGENRULES=fagenrules
+FAPOLICYD_SYSTEMCTL=systemctl
+# What the probe runs: the bootstrap's Bun, reading the installer's entry, with an EMPTY bunfig of
+# the root-only cache from / (fapolicyd_gate sets all three): a bunfig.toml in the directory root
+# runs this from is never read — its preload would run as root (review of e7c43aa163 #2).
+FAPOLICYD_PROBE_BUN=
+FAPOLICYD_PROBE_FILE=
+FAPOLICYD_PROBE_CONFIG=
+# The probe's answer before this run's rule file was written (whether or not a file of that name
+# was there): allow | deny | '' (not known — the probe did not answer, or failed otherwise). It
+# decides what each load waits to see.
+FAPOLICYD_BEFORE=
+# How this run last had fapolicyd read rules.d: '' | reload | restart (fapolicyd_load).
+FAPOLICYD_LOAD=
+
+# (This file runs under `set -eu`: every status these read is taken with `|| _rc=$?`.)
+# fapolicyd_timed_out <status>: a bounded command's status that means its bound stopped it.
+fapolicyd_timed_out() {
+	[ "$1" -eq 124 ] || [ "$1" -eq 137 ]
+}
+
+# fapolicyd_reads: may the bootstrap's Bun read the installer's code? Its status, read by
+# fapolicyd_seen. Under fapolicyd's default rules root may run an untrusted Bun, but that Bun may not
+# OPEN the TypeScript it runs (a language file): reading the entry is what the rule file changes.
+# A refused open is status 42 (EPERM/EACCES); any other failure is not a denial. Bounded by
+# FAPOLICYD_PROBE_S; run from / with the pinned empty bunfig.
+fapolicyd_reads() {
+	[ -n "$FAPOLICYD_PROBE_BUN" ] || return 2
+	(cd / && timeout --foreground -k 1 "$FAPOLICYD_PROBE_S" env -i PATH="$PATH" HOME=/nonexistent BUN_RUNTIME_TRANSPILER_CACHE_PATH=0 \
+		"$FAPOLICYD_PROBE_BUN" --no-env-file --config="$FAPOLICYD_PROBE_CONFIG" \
+		-e "try { require('node:fs').readFileSync('$FAPOLICYD_PROBE_FILE') } catch (e) { process.exit(e.code === 'EPERM' || e.code === 'EACCES' ? 42 : 1) }") >/dev/null 2>&1
+}
+
+# fapolicyd_now_cs: now, in hundredths of a second, on FAPOLICYD_UPTIME's clock (else the wall clock's).
+fapolicyd_now_cs() {
+	if [ -r "$FAPOLICYD_UPTIME" ]; then
+		awk '{ split($1, t, "."); printf "%d\n", t[1] * 100 + substr(t[2] "00", 1, 2) }' "$FAPOLICYD_UPTIME"
+	else
+		echo $(($(date +%s) * 100))
+	fi
+}
+
+# fapolicyd_seen <status>: a fapolicyd_reads status in words — allow (0), deny (42: the open refused;
+# 126: env could not run the Bun, refused its execute), timeout (124/137: it did not finish), or
+# unknown (anything else: a Bun gone, a crash — never taken for a denial, review of e7c43aa163 #9).
+fapolicyd_seen() {
+	case $1 in
+		0) echo allow ;;
+		42 | 126) echo deny ;;
+		124 | 137) echo timeout ;;
+		*) echo unknown ;;
+	esac
+}
+
+# fapolicyd_restart: `systemctl try-restart fapolicyd`, bounded by FAPOLICYD_RESTART_LIMIT. Called ONLY
+# by fapolicyd_load, as its fallback (census: install_bootstrap_fapolicyd.test.ts).
+fapolicyd_restart() {
+	timeout --foreground "$FAPOLICYD_RESTART_LIMIT" "$FAPOLICYD_SYSTEMCTL" try-restart fapolicyd
+}
+
+# fapolicyd_load <want>: THE ONE DOOR by which this run has the running fapolicyd read rules.d.
+# `fagenrules --load` (bounded) signals the daemon, which rereads LATER, so the outcome is probed
+# until it shows (every 0.25 s, while FAPOLICYD_SHOW_S lasts): <want> allow = the Bun may now
+# read its code, deny = it may not any more, none = nothing to tell apart (the Bun read its code
+# before the change) — then fagenrules' own success is all there is: fapolicyd was TOLD
+# (FAPOLICYD_LOAD=told); unknown = whether it could before is not known, so nothing would show it:
+# the restart, which returns once the daemon read rules.d (fagenrules answering 0 is the daemon
+# signalled, not the rules applied — 37ec020fc4). The restart is the fallback ONLY — that, fagenrules
+# missing, failing or not finishing, the outcome never showing, or an earlier load of this run that
+# needed it — and a line says so, with why. Status 0: read (FAPOLICYD_LOAD says how); 3: a probe gave
+# no answer (did not finish, or failed otherwise) — the reload stands, NOT confirmed, nothing more is
+# run; 4: the restart did not finish within FAPOLICYD_RESTART_LIMIT; other: neither made fapolicyd
+# read rules.d.
+fapolicyd_load() {
+	_want=$1
+	if [ "$FAPOLICYD_LOAD" = restart ]; then
+		_why='fagenrules --load did not make fapolicyd read rules.d earlier in this run'
+	elif ! command -v "$FAPOLICYD_FAGENRULES" >/dev/null 2>&1; then
+		_why='fagenrules is not installed'
+	elif [ "$_want" = unknown ]; then
+		_why="whether this run's Bun could read its code before the change is not known (the check gave no answer), so a reload could not be shown to have worked"
+	else
+		_rc=0
+		timeout --foreground -k 1 "$FAPOLICYD_PROBE_S" "$FAPOLICYD_FAGENRULES" --load >/dev/null 2>&1 || _rc=$?
+		if [ "$_rc" -eq 0 ]; then
+			FAPOLICYD_LOAD=told
+			[ "$_want" != none ] || return 0
+			FAPOLICYD_LOAD=reload
+			_start=$(fapolicyd_now_cs)
+			_polls=0
+			while :; do
+				sleep 0.25
+				_polls=$((_polls + 1))
+				_now=$(fapolicyd_now_cs)
+				# the window is over: its time passed, the clock stepped back, or its polls are spent
+				[ "$_now" -ge "$_start" ] && [ $((_now - _start)) -lt $((FAPOLICYD_SHOW_S * 100)) ] &&
+					[ "$_polls" -le $((FAPOLICYD_SHOW_S * 4)) ] || break
+				_rc=0
+				fapolicyd_reads || _rc=$?
+				_seen=$(fapolicyd_seen "$_rc")
+				[ "$_seen" != "$_want" ] || return 0
+				case $_seen in allow | deny) ;; *) return 3 ;; esac
+			done
+			_why="fapolicyd did not show it read rules.d within $FAPOLICYD_SHOW_S s of fagenrules --load"
+		elif fapolicyd_timed_out "$_rc"; then
+			_why="fagenrules --load did not finish within $FAPOLICYD_PROBE_S s"
+		else
+			_why="fagenrules --load failed (status $_rc)"
+		fi
+	fi
+	FAPOLICYD_LOAD=restart
+	say "install.sh: $_why: RESTARTING fapolicyd instead to read rules.d (it stops and starts: while it is down, nothing on this host is checked)"
+	_rc=0
+	fapolicyd_restart || _rc=$?
+	! fapolicyd_timed_out "$_rc" || return 4
+	return "$_rc"
+}
+
+# fapolicyd_how: how the last fapolicyd_load had fapolicyd read rules.d, in words — told: signalled
+# only, with nothing this run could see change (37ec020fc4 F4: never claimed read).
+fapolicyd_how() {
+	case $FAPOLICYD_LOAD in
+		restart) printf 'restarted fapolicyd' ;;
+		told) printf 'told fapolicyd to read its rules again (fagenrules --load, no restart)' ;;
+		*) printf 'had fapolicyd read its rules again (fagenrules --load, no restart)' ;;
+	esac
+}
+
+# fapolicyd_load_failed <status> <what>: the words for a fapolicyd_load that did not make fapolicyd
+# read <what> (its status 3, 4 or another).
+fapolicyd_load_failed() {
+	case $1 in
+		3) printf 'fapolicyd was told to read %s (fagenrules --load), but whether it did is NOT confirmed: the check gave no answer (it did not finish in time, or failed otherwise) — read why: systemctl status fapolicyd; ausearch -m fanotify -ts recent' "$2" ;;
+		4) printf 'fapolicyd did not read %s: fagenrules --load did not make it, and its restart did not finish within %s s (whether it read it is NOT confirmed) — read why: systemctl status fapolicyd; journalctl -u fapolicyd; fagenrules --check' "$2" "$FAPOLICYD_RESTART_LIMIT" ;;
+		*) printf 'fapolicyd did not read %s: fagenrules --load did not make it, and it did not restart — read why: systemctl status fapolicyd; fagenrules --check' "$2" ;;
+	esac
+}
+
+# rule_dir <dir>: <dir> resolved, when a rule can name it unquoted (absolute, no space, no quote).
+rule_dir() {
+	_d=$(cd "$1" 2>/dev/null && pwd -P) || _d=$1
+	case "$_d" in
+		/*) ;;
+		*) die "fapolicyd rules: '$_d' is not an absolute directory" ;;
+	esac
+	case "$_d" in
+		*[!A-Za-z0-9._@+,=:~/-]* | */ | *//* | */./* | */../* | */. | */..)
+			die "fapolicyd rules: the directory '$_d' cannot be named in a rule (a space or a sign fapolicyd reads apart) — move it to a plain path"
+			;;
+	esac
+	echo "$_d"
+}
+
+# fapolicyd_rules_text <name> <writer> <runtime dirs> <trees> (space-separated, already
+# rule_dir'd): the rule file — the twin of fapolicyd_rules.ts renderFapolicydRules (byte-equal).
+fapolicyd_rules_text() {
+	printf '%s\n' "# dedalo-fapolicyd-rules: $1" \
+		"# GENERATED by $2 - do not edit: it is rewritten. To withdraw it: rm $FAPOLICYD_RULES_DIR/$FAPOLICYD_RULES_PREFIX$1.rules && fagenrules --load" \
+		'# fapolicyd denies an untrusted program every language file (.js, .ts) and an unprivileged account every' \
+		'# untrusted program. These rules let the Bun runtimes under the named directories run, and open the named' \
+		'# Dedalo trees; nothing else is allowed by this file, and no file is added to the trust database.'
+	for _r in $3; do printf 'allow perm=execute all : dir=%s/\n' "$_r"; done
+	for _r in $3; do
+		for _t in $4; do printf 'allow perm=open dir=%s/ : dir=%s/\n' "$_r" "$_t"; done
+	done
+}
+
+# fapolicyd_write_rules <rules dir> <name> <text>: write the file unless it already holds <text>
+# (status 1: unchanged). A file of that name without Dédalo's first line is the operator's: refused.
+fapolicyd_write_rules() {
+	_file=$1/$FAPOLICYD_RULES_PREFIX$2.rules
+	if [ -e "$_file" ]; then
+		[ "$(head -n 1 "$_file")" = "# dedalo-fapolicyd-rules: $2" ] \
+			|| die "$_file is not Dédalo's (its first line is not '# dedalo-fapolicyd-rules: $2'): left as it is — rename yours, then run again"
+		[ "$(cat "$_file")" != "$3" ] || return 1
+	fi
+	# A temporary of this run's own (another run may be writing the same file): never `$_file.new`.
+	FAPOLICYD_TMP=$(mktemp "$_file.XXXXXX") || die "cannot write $_file"
+	(chmod 0644 "$FAPOLICYD_TMP" && printf '%s\n' "$3" >"$FAPOLICYD_TMP" && mv -f "$FAPOLICYD_TMP" "$_file") || die "cannot write $_file"
+	FAPOLICYD_TMP=
+}
+
+# root_only_dir <dir>: <dir> — or, while it does not exist yet, the nearest directory above it —
+# and every directory above it up to /: owned by root, not writable by group or others, and no
+# symbolic link. An `allow perm=execute all : dir=<dir>/` rule lets EVERY account run ANY program
+# found under <dir>: whoever can write there, or rename a directory above it, runs what they
+# like past fapolicyd — so the rule is written only for such a directory. Dies otherwise.
+root_only_dir() {
+	_at=$1
+	while :; do
+		[ ! -L "$_at" ] \
+			|| die "fapolicyd rules: $_at (the Bun directory $1, or a directory above it) is a symbolic link — no rule is written for it: a rule lets every account run any program under the directory it names, so it must be root's all the way up. Use $ROOT_CACHE (run this bootstrap as root with its own cache)"
+		if [ -e "$_at" ]; then
+			_loose=$(find "$_at" -prune \( ! -user 0 -o -perm -020 -o -perm -002 \) -print) \
+				|| die "fapolicyd rules: cannot read the owner and mode of $_at"
+			[ -z "$_loose" ] \
+				|| die "fapolicyd rules: $_at (the Bun directory $1, or a directory above it) is not root's alone (another owner, or writable by group or others) — no rule is written for it: a rule lets every account run any program under the directory it names. Use $ROOT_CACHE: chown root and chmod go-w every directory from / down to it"
+		fi
+		[ "$_at" != / ] || return 0
+		_at=$(dirname "$_at")
+	done
+}
+
+# fapolicyd_gate <uid> <cache> <tree> <kernel> [<bun>]: with fapolicyd running, the bootstrap's Bun (the
+# verified one under <cache>/bun, the shared copy under <cache>/bun-shared) may run and open the
+# release, the cache, and the checkout owner's package cache — through ONE named rule file
+# (fapolicyd_rules.ts's header says why not trust entries). Root writes it, for runtime
+# directories that are root's alone (root_only_dir), and has fapolicyd read it. Another account
+# is refused and told to run as root: its cache is its own, and a rule that lets every account
+# run programs from a directory an unprivileged account writes is never printed.
+# Each directory is resolved in an assignment of its own: `die` inside $(…) ends only the
+# subshell, and of two substitutions in one assignment `set -e` sees the last status alone.
+fapolicyd_gate() {
+	fapolicyd_active || return 0
+	if [ "$1" != 0 ]; then
+		die "fapolicyd is running on this host: it denies Bun every program and every .js/.ts file, so nothing below can run (an 'Operation not permitted'). Only root can let it, and only for a Bun in a directory nobody but root can write: run this bootstrap as root (with sudo) — it then keeps its Bun under $ROOT_CACHE and writes $FAPOLICYD_RULES_DIR/${FAPOLICYD_RULES_PREFIX}installer.rules itself. No rule is offered for the Bun under your own cache ($2): it would let every account run any program put there"
+	fi
+	_cache=$(rule_dir "$2") || exit 3
+	_tree=$(rule_dir "$3") || exit 3
+	_runtimes="$_cache/bun $_cache/bun-shared"
+	for _runtime in $_runtimes; do root_only_dir "$_runtime"; done
+	_trees="$_tree $_cache"
+	_owner=$(deps_user "$3" "$1" "$4") || exit 3
+	if [ -n "$_owner" ]; then
+		_home=$(getent passwd "$_owner" | cut -d: -f6) || true
+		if [ -n "$_home" ]; then
+			_home=$(rule_dir "$_home") || exit 3
+			_trees="$_trees $_home/.bun/install/cache"
+		fi
+	fi
+	_text=$(fapolicyd_rules_text installer "install.sh (the installer's bootstrap)" "$_runtimes" "$_trees") || exit 3
+	# the probe of every load (fapolicyd_load): this Bun reading the installer's entry, with the
+	# cache's empty bunfig (root's: the gate runs as root only)
+	FAPOLICYD_PROBE_BUN=${5:-}
+	FAPOLICYD_PROBE_FILE=$_tree/scripts/install.ts
+	FAPOLICYD_PROBE_CONFIG=$(empty_bunfig "$2") || exit 3
+	# This run relies on the file from here: a SHARED hold on FAPOLICYD_HOLD_LOCK (descriptor 7).
+	# Holding it MEANS "my text is in the file": it is taken only once the file holds this run's text,
+	# still under the compare-and-write lock (descriptor 8) — a run merely queued for that lock holds
+	# nothing yet, so it never counts as a live user of a text it has not written (review3 #4). A run
+	# withdrawing the file takes descriptor 8 too, so no run looks at the file while it is removed.
+	# flock is util-linux's, timeout coreutils' (fapolicyd runs on EL only).
+	(: >>"$FAPOLICYD_HOLD_LOCK") 2>/dev/null || die "cannot open $FAPOLICYD_HOLD_LOCK"
+	exec 7>>"$FAPOLICYD_HOLD_LOCK"
+	# From here the file is this run's to withdraw, however the run ends (fapolicyd_withdraw): the
+	# trap is armed BEFORE the write, so a write that dies half-way is still cleaned up.
+	FAPOLICYD_HELD=1
+	trap fapolicyd_withdraw EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	trap 'exit 129' HUP
+	# Compare-and-write, one run at a time (descriptor 8). A Dédalo file holding ANOTHER text is
+	# another run's: replaced only when no run holds descriptor 7 (a run killed before it could
+	# withdraw it), never under a live run — its Bun would lose its own release half-way. That run
+	# is REFUSED, not made to wait: an installer run is interactive and may sit at a prompt for any
+	# time, so a wait would hang this one silently on another; a union file would need per-run
+	# bookkeeping of whose lines may leave when. Refusing names the cause and the remedy.
+	_wlock=$FAPOLICYD_HOLD_LOCK.write
+	(: >>"$_wlock") 2>/dev/null || die "cannot open $_wlock"
+	exec 8>>"$_wlock"
+	fapolicyd_take_wlock "$_wlock" "fapolicyd: waiting for another run of this installer — it is changing $FAPOLICYD_RULES_DIR/${FAPOLICYD_RULES_PREFIX}installer.rules and having fapolicyd read it" ||
+		die "fapolicyd: another run of this installer$FAPOLICYD_WLOCK_HOLDER held $_wlock for ${FAPOLICYD_LOCK_WAIT} s — it is changing the rule file or restarting fapolicyd, which did not end. See it: systemctl status fapolicyd; then run this again"
+	_file=$FAPOLICYD_RULES_DIR/${FAPOLICYD_RULES_PREFIX}installer.rules
+	if [ -e "$_file" ] && [ "$(head -n 1 "$_file")" = '# dedalo-fapolicyd-rules: installer' ] && [ "$(cat "$_file")" != "$_text" ]; then
+		# Exclusive WITHOUT waiting = no run holds the text that is in the file. (Every holder of
+		# descriptor 7 wrote that text: under descriptor 8 nobody else is between its write and its hold.)
+		flock -x -n 7 || die "fapolicyd: another run of this installer, still running, holds $_file with ITS directories (another checkout, cache or checkout owner than this run's: $_trees). Replacing them would deny that run's Bun its own release half-way. Let it end, then run this again"
+	fi
+	# What the probe says BEFORE this run's text is in place — no file yet, or another run's stale one
+	# (review of e7c43aa163 #3: that branch waited for nothing): what the load waits for, and what its
+	# removal waits to see again. A probe that gave no answer: not known (the load then restarts).
+	FAPOLICYD_BEFORE=
+	if [ -n "$FAPOLICYD_PROBE_BUN" ]; then
+		_rc=0
+		fapolicyd_reads || _rc=$?
+		case $(fapolicyd_seen "$_rc") in
+			allow) FAPOLICYD_BEFORE=allow ;;
+			deny) FAPOLICYD_BEFORE=deny ;;
+		esac
+	fi
+	_wrote=
+	if fapolicyd_write_rules "$FAPOLICYD_RULES_DIR" installer "$_text"; then _wrote=1; fi
+	# The file holds this run's text: the shared hold (an exclusive one taken above turns shared). It
+	# never waits — under descriptor 8 no run holds descriptor 7 exclusively (fapolicyd_withdraw gives
+	# its exclusive hold up BEFORE descriptor 8).
+	flock -s -n 7 || die "cannot take a shared lock on $FAPOLICYD_HOLD_LOCK"
+	# fapolicyd reads the file BEFORE descriptor 8 is given up (review4 #3): a run that finds this
+	# text already in place writes nothing and restarts nothing, so it may go on only once fapolicyd
+	# has read it — whoever holds descriptor 8 changes the file AND has fapolicyd read it. A restart
+	# that fails or runs out dies UNDER descriptor 8: the withdrawal (EXIT trap) removes the file
+	# fapolicyd never read under that same hold, so no queued run takes it as read (review6 #4).
+	if [ -n "$_wrote" ]; then
+		case $FAPOLICYD_BEFORE in
+			allow) _want=none ;;
+			deny) _want=allow ;;
+			*) _want=unknown ;;
+		esac
+		_rc=0
+		fapolicyd_load "$_want" || _rc=$?
+		[ "$_rc" -eq 0 ] || die "$(fapolicyd_load_failed "$_rc" "$_file")"
+		say "fapolicyd is running: wrote $_file (Bun under $2 may run and open the release — by directory, no trust entry) and $(fapolicyd_how) to read it. It is for this installer only: it is removed when the last run of it ends"
+	fi
+	fapolicyd_unmark "$_wlock"
+	exec 8>&-
+}
+
+# fapolicyd_take_wlock <lock file> <waiting line>: takes descriptor 8 (opened on <lock file> by the
+# caller) exclusively — at once, or after saying <waiting line>. The wait is bounded PER HOLDER:
+# each holder marks the file with <pid>.<turn> as it takes its turn, and the wait is counted in
+# one-second slices from when the CURRENT mark was first seen — a mark that changes starts the count
+# again (a queue of runs, each within its bounds, is outwaited: review6 #7), and a holder whose mark
+# appears after the wait began is counted from then, never given a second whole bound (review7 #6).
+# Returns 1 when ONE holder kept it FAPOLICYD_LOCK_WAIT s; FAPOLICYD_WLOCK_HOLDER is then
+# " (pid <its pid>)", or empty for a holder that left no mark.
+fapolicyd_take_wlock() {
+	if ! flock -x -n 8 2>/dev/null; then
+		say "$2 (at most ${FAPOLICYD_LOCK_WAIT} s for each run ahead of this one)…"
+		_mark=$(cat "$1" 2>/dev/null)
+		_waited=0
+		until flock -x -w 1 8 2>/dev/null; do
+			_now=$(cat "$1" 2>/dev/null)
+			if [ "$_now" != "$_mark" ]; then
+				_mark=$_now
+				_waited=0
+				continue
+			fi
+			_waited=$((_waited + 1))
+			if [ "$_waited" -ge "$FAPOLICYD_LOCK_WAIT" ]; then
+				FAPOLICYD_WLOCK_HOLDER=${_now:+ (pid ${_now%%.*})}
+				return 1
+			fi
+		done
+	fi
+	FAPOLICYD_WLOCK_HELD=1
+	FAPOLICYD_WLOCK_TURN=$((FAPOLICYD_WLOCK_TURN + 1))
+	printf '%s.%s\n' "$$" "$FAPOLICYD_WLOCK_TURN" >"$1" 2>/dev/null || true
+}
+
+# fapolicyd_unmark <lock file>: the holder's mark is taken off as its turn ends (the caller then
+# closes descriptor 8) — a run waiting then never names a run that no longer holds it.
+fapolicyd_unmark() {
+	FAPOLICYD_WLOCK_HELD=
+	: >"$1" 2>/dev/null || true
+}
+
+# fapolicyd_withdraw: the bootstrap's rule file is for the bootstrap's own run (C8 S4 F8: it stayed
+# on the host after the install, unannounced, naming the checkout owner's package cache). Nothing
+# that runs afterwards needs it — the instance has its own Bun under /opt/dedalo/bun and its own
+# rule file (40-dedalo-instance-<i>.rules), and the next `sh install.sh` writes this one again —
+# so the run that held it removes it and has fapolicyd read its rules again, on every way out
+# (the EXIT trap fapolicyd_gate arms; INT, TERM and HUP exit through it). Only Dédalo's file (its
+# first line) is removed, and only by a run that can take FAPOLICYD_HOLD_LOCK exclusively (no
+# other run holds it shared: that run removes it as IT ends). It never fails the run: it executes while the shell is already
+# exiting, so what it could not do is said, with the two commands.
+fapolicyd_withdraw() {
+	[ -n "$FAPOLICYD_HELD" ] || return 0
+	FAPOLICYD_HELD=
+	_held=$FAPOLICYD_RULES_DIR/${FAPOLICYD_RULES_PREFIX}installer.rules
+	[ -z "$FAPOLICYD_TMP" ] || rm -f "$FAPOLICYD_TMP" 2>/dev/null || true
+	if [ ! -e "$_held" ]; then
+		# Died holding descriptor 8 with no file to withdraw: its mark comes off all the same, so a
+		# waiting run never names a run that is gone (review7 #6).
+		[ -z "$FAPOLICYD_WLOCK_HELD" ] || fapolicyd_unmark "$FAPOLICYD_HOLD_LOCK.write"
+		return 0
+	fi
+	# Under the compare-and-write lock (descriptor 8, fapolicyd_gate): no run looks at the file, or
+	# takes its hold on it, while this one decides and removes.
+	# The gate died while holding it: withdraw under THAT hold — re-opening descriptor 8 would drop
+	# the lock and let a queued run take a file fapolicyd never read (review6 #4).
+	_wlock=$FAPOLICYD_HOLD_LOCK.write
+	if [ -z "$FAPOLICYD_WLOCK_HELD" ]; then
+		if ! (: >>"$_wlock") 2>/dev/null; then
+			exec 7>&-
+			say "fapolicyd: left $_held in place — $_wlock cannot be opened. It is no longer needed once no run of this installer is running — as root: rm -f $_held && fagenrules --load"
+			return 0
+		fi
+		exec 8>>"$_wlock"
+		if ! fapolicyd_take_wlock "$_wlock" "fapolicyd: waiting for another run of this installer to finish with $_held"; then
+			exec 7>&-
+			exec 8>&-
+			say "fapolicyd: left $_held in place — another run of this installer$FAPOLICYD_WLOCK_HOLDER held $_wlock for ${FAPOLICYD_LOCK_WAIT} s. It is no longer needed once no run of this installer is running — as root: rm -f $_held && fagenrules --load"
+			return 0
+		fi
+	fi
+	# Every way out gives descriptor 7 up BEFORE descriptor 8 (review4 #3). Held past it — shared,
+	# or exclusive as taken below — it outlives this decision until the shell exits: a run starting
+	# in between writes its text under descriptor 8 and dies at its shared hold, or two runs ending
+	# together each see the other and both leave the file behind.
+	# Another run still relies on it (its shared hold): it is that run's to withdraw.
+	if ! flock -x -n 7 2>/dev/null; then
+		fapolicyd_unmark "$_wlock"
+		exec 7>&-
+		exec 8>&-
+		say "fapolicyd: left $_held in place — another run of this installer is still using it (the last one to end removes it)"
+		return 0
+	fi
+	if [ "$(head -n 1 "$_held" 2>/dev/null)" != '# dedalo-fapolicyd-rules: installer' ]; then
+		fapolicyd_unmark "$_wlock"
+		exec 7>&-
+		exec 8>&-
+		return 0
+	fi
+	# Removed AND re-read by fapolicyd under descriptor 8, as fapolicyd_gate writes and has it read:
+	# a run that starts meanwhile waits for both, then writes its own text and has it read.
+	# What it waits to see: the Bun denied again, when it was denied before this run's file.
+	_removed=
+	_load_rc=
+	rm -f "$_held" 2>/dev/null && _removed=1
+	if [ -n "$_removed" ]; then
+		_want=none
+		[ "$FAPOLICYD_BEFORE" != deny ] || _want=deny
+		_load_rc=0
+		fapolicyd_load "$_want" || _load_rc=$?
+	fi
+	fapolicyd_unmark "$_wlock"
+	exec 7>&-
+	exec 8>&-
+	if [ "$_load_rc" = 0 ]; then
+		say "fapolicyd: removed $_held and $(fapolicyd_how) — that file only let this installer's own Bun run; an installed instance keeps its own rule file (${FAPOLICYD_RULES_PREFIX}instance-<instance>.rules)"
+	elif [ -n "$_removed" ]; then
+		say "fapolicyd: $_held is removed, but $(fapolicyd_load_failed "$_load_rc" "rules.d without it") — it still allows what that file allowed until it does. As root: fagenrules --load"
+	else
+		say "fapolicyd: $_held could not be removed. It is no longer needed (it only let this installer's own Bun run) — as root: rm -f $_held && fagenrules --load"
+	fi
+	return 0
+}
+
+# start_installer <argv…>: the installer takes over. Without a rule file to withdraw the shell is
+# REPLACED (exec: stdin, the terminal and the exit status are the installer's, nothing of the
+# bootstrap stays). Holding the rule file, the shell must outlive the installer to remove it: the
+# installer runs as its foreground child with the same stdin and terminal, Ctrl-C is the
+# installer's to answer (the shell only notes it — a caught signal, never an ignored one, which
+# the child would inherit), and the shell exits with the installer's status through the trap.
+start_installer() {
+	[ -n "$FAPOLICYD_HELD" ] || exec "$@"
+	trap : INT
+	_status=0
+	"$@" || _status=$?
+	exit "$_status"
 }
 
 # root_bun_env <uid> <cache>: as root, the installer's own Bun keeps nothing in /root/.bun —
@@ -516,14 +1061,20 @@ production_os_gate() {
 	die "$_name is not supported — the production route supports $SUPPORTED_PRODUCTION_WORDS (newest releases only)"
 }
 
+# empty_bunfig <cache>: an empty bunfig in <cache> (its path) — what a Bun run with no release
+# bunfig reads instead of one from the directory it runs in.
+empty_bunfig() {
+	: >"$1/empty.bunfig.toml" || die 'cannot write an empty bunfig'
+	echo "$1/empty.bunfig.toml"
+}
+
 # bun_config <tree> <cache>: the release's own bunfig (an empty one when it has none).
 bun_config() {
 	if [ -f "$1/bunfig.toml" ]; then
 		echo "$1/bunfig.toml"
 		return 0
 	fi
-	: >"$2/empty.bunfig.toml" || die 'cannot write an empty bunfig'
-	echo "$2/empty.bunfig.toml"
+	empty_bunfig "$2"
 }
 
 # ── the arguments ─────────────────────────────────────────────────────────────
@@ -588,6 +1139,7 @@ main() {
 	TABLE=$(hash_table "$SRC" "$KERNEL") || exit 3
 	BUN=$(provide_bun "$SRC" "$PIN" "$ASSET" "$CACHE" "$TABLE") || exit 3
 	plain_colours "$@"
+	fapolicyd_gate "$_uid" "$CACHE" "$SRC" "$KERNEL" "$BUN"
 	install_deps "$BUN" "$SRC" "$_uid" "$CACHE" "$KERNEL" "$PIN"
 	CONFIG=$(bun_config "$SRC" "$CACHE") || exit 3
 	root_bun_env "$_uid" "$CACHE"
@@ -596,4 +1148,4 @@ main() {
 parse_args "$@"
 shift $(($# - REST_COUNT))
 main "$@"
-exec "$BUN" --no-env-file --no-install --config="$CONFIG" "$SRC/scripts/install.ts" "$@"
+start_installer "$BUN" --no-env-file --no-install --config="$CONFIG" "$SRC/scripts/install.ts" "$@"

@@ -42,6 +42,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { readEnv } from '../../config/env.ts';
 import { readOptionalList } from '../../config/readers.ts';
+import { UNKNOWN_ACTIVITY_HOST } from '../../core/api/handlers/activity_log.ts';
 import { toStructuredErr } from '../../core/errors/convert.ts';
 import { DedaloError } from '../../core/errors/dedalo_error.ts';
 import {
@@ -50,10 +51,11 @@ import {
 	seedRequestLangs,
 } from '../../core/resolve/request_lang.ts';
 import { readAccountStateById } from '../../core/security/auth.ts';
-import { resolvePrincipal } from '../../core/security/permissions.ts';
+import { type Principal, resolvePrincipal } from '../../core/security/permissions.ts';
+import { runWithRequestContext } from '../../core/security/request_context.ts';
 import { asToolResult } from './envelope.ts';
 import { type RegistryGates, registeredTools, runTool } from './registry.ts';
-import { STRUCTURED_OUTPUT_SHAPE } from './tool_spec.ts';
+import { STRUCTURED_OUTPUT_SHAPE, type ToolSpec } from './tool_spec.ts';
 
 /** Options for buildMcpServer. */
 export interface McpServerOptions {
@@ -127,16 +129,55 @@ export function buildMcpServer(
 			// `read_record`, `search_section`, link targets) follows the account's
 			// langs, exactly as the same account's web session would — not the
 			// scope-less DATA_LANG_DEFAULT fallback.
+			//
+			// …and inside the service account's REQUEST CONTEXT (RCD-09): the readers
+			// that ask the AMBIENT principal (`currentPrincipal()` — component_inverse
+			// backlinks, relation_index's pointingSectionReadable, the request_config
+			// section ddos) read "no principal" as a system walk and answer UNSCOPED.
+			// Without this scope a least-privilege account read, over stdio, what the
+			// same account's web session is refused.
 			async (args: Record<string, unknown>) =>
-				runWithRequestLangs(serviceAccountLangs(), async () => {
-					const current = await currentServicePrincipal(principal, gates);
-					if (current instanceof DedaloError) return asToolResult(toStructuredErr(current));
-					return asToolResult(await runTool(spec, current, args, gates));
-				}),
+				runWithRequestLangs(serviceAccountLangs(), () => runToolCall(spec, principal, gates, args)),
 		);
 	}
 
 	return server;
+}
+
+/** The Activity host of a stdio call — no client; PHP's CLI/script value. */
+const STDIO_CLIENT_HOST = UNKNOWN_ACTIVITY_HOST;
+
+/**
+ * ONE stdio tool call: re-ask the account's standing, then run the tool with the
+ * RE-ASKED principal as the request context's principal — the explicit handler
+ * argument and the ambient one are the same identity, so no reader can fall back
+ * to the unscoped system posture. Sessionless (a stdio process has none); a fresh
+ * correlation id per call, as the HTTP door mints one per request.
+ *
+ * clientIp is UNKNOWN_ACTIVITY_HOST: a stdio process has no client. The Activity
+ * host (dd544, `hostFromClientIp`) maps an absent or blank IP to the same value
+ * (RCD-09), so this names explicitly what the mapping would store anyway —
+ * PHP's CLI/scripts 'unknown'.
+ */
+async function runToolCall(
+	spec: ToolSpec,
+	startup: Principal,
+	gates: RegistryGates,
+	args: Record<string, unknown>,
+): Promise<ReturnType<typeof asToolResult>> {
+	const current = await currentServicePrincipal(startup, gates);
+	if (current instanceof DedaloError) return asToolResult(toStructuredErr(current));
+	const context = {
+		principal: current,
+		session: null,
+		requestId: `mcp-stdio-${crypto.randomUUID()}`,
+		clientIp: STDIO_CLIENT_HOST,
+		// The one surface the media import drop-box serves (RCX-032).
+		surface: 'mcp_stdio' as const,
+	};
+	return runWithRequestContext(context, async () =>
+		asToolResult(await runTool(spec, current, args, gates)),
+	);
 }
 
 /**

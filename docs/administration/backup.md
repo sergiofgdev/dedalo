@@ -94,6 +94,18 @@ Each unit declares the stores it promises (`DEDALO_BACKUP_EXPECTED_STORES`), and
 a run that leaves one of them without a status fails, so a truncated store list
 cannot report success.
 
+**How long the database dumps are kept.** Each run writes a full dump, so the
+job prunes them after the new one is verified: it keeps the 14 newest nightly
+dumps and the newest dump of each of the last 12 months (`--keep 14
+--keep-monthly 12` in the unit; in the compose stacks `DEDALO_BACKUP_KEEP` and
+12). It removes only its own nightly series: dumps made from the maintenance
+panel or before a code update, and any file you put in the directory, are never
+pruned, so remove those yourself when you no longer need them (the Docker image
+updater keeps its own 5 newest pre-update dumps). A unit written before this
+change has no `--keep`: its runs still make and keep the dump, but report a
+failure until the units are rendered again ([Re-rendering the units](../install/multi_instance.md#re-rendering-the-units)). The media and
+`private` copies keep 14 dated generations.
+
 ## Backup the work system
 
 Work system use PostgreSQL database, doing a backup of this database you will create the full copy of your data.
@@ -138,6 +150,14 @@ infix before the extension (custom `pg_dump -F c` format, e.g.
 — otherwise the naming follows `<date>.<db>.postgresql_<user>[_forced]_dbv<version>`.
 The user-id segment is always `-1` (superuser), since the maintenance panel is
 a global-admin/root-only surface.
+
+The database segment is what makes a dump count. Before a destructive maintenance
+action or a code update, the engine looks for a fresh dump it can fully read, and
+it considers only files named `<date>.<this database>.<anything>.backup`. A dump of
+another database in a shared backup directory, or a file you copied in under
+another name, is not this database's restore point. Name a hand-made dump the same
+way (for example `2026-08-29_033000.my_dedalo_db.postgresql_manual.custom.backup`)
+if it should count.
 
 ### Making a manual backup in the server shell
 
@@ -200,12 +220,23 @@ and its runtime `<root bin directory>/bun` ([The layout](../install/manual_insta
     Exit status `0` means restored with nothing left to decide; `2` means
     restored, and the report lists checks HELD for your decision (the
     `reconcile` panel in the maintenance area, or `bun scripts/reconcile.ts`);
-    `1` means it refused or failed — and your database is untouched.
+    `1` means it refused or failed, and your database is untouched. A failure
+    after the connection check (for example a role without `CREATEDB`) has
+    already switched maintenance mode on, and the message says so: switch it
+    off from the maintenance area if you will not run the door again.
 
 3. Restore the media files from a backup generation older than the problem
    (see below), rebuild the derivatives with the *update cache* tool, and start
-   the engine again. Switch maintenance mode off from the maintenance area once
-   you have read the report.
+   the engine **and its watchdog timer** again. Stopping a timer leaves it off
+   until the next boot, and without it a failed code update is never rolled
+   back:
+
+    ```shell
+    systemctl start dedalo-ts@<i>.service dedalo-ts-watchdog@<i>.timer
+    ```
+
+    Switch maintenance mode off from the maintenance area once you have read
+    the report.
 
 4. When the restored system is accepted, drop the previous copy — it is a full
    second database on the same disk:
@@ -271,31 +302,9 @@ You can add more scripts to create a weekly or monthly backups in the same way.
 
 The publishing system uses the MariaDB/MySQL database. By backing up this database, you will create a copy of the data that was published, a copy of the public data.
 
-!!! warning "Gap: no publishing-system backup button"
-    MariaDB is the diffusion **engine's** database, not the work server's —
-    the maintenance panel's `get_dedalo_backup_files` action always reports an
-    empty `mysql_backup_files` list, and there is no "Make a publishing backup"
-    action registered (`make_backup` in
-    `src/core/area_maintenance/widgets/make_backup.ts` only implements
-    `make_psql_backup`/`get_dedalo_backup_files`). Use the manual `mysqldump`
-    steps below.
-
-### Manual backup
-
-To create a full copy of Dédalo publishing system manually, follow this:
-
-1. Login as global administrator or root account
-2. Enter into Maintenance panel:
-
-    > System administration -> Maintenance
-
-3. Locate the "Make Backup" panel
-4. Press the "Make a publishing backup" button.
-5. Wait to be finished.
-
-The panel will indicate the directory of the copy, it will be storage into bk directory in the server and it will be named with the date, name of the database, as:
-
-> 2023-09-09_205044.mysql_dump_my_publishing_database.sql
+The maintenance panel makes no backup of the publishing database: MariaDB is the
+diffusion engine's database, not the work server's. Back it up from the server
+shell:
 
 ### Making a manual backup in the server shell
 
@@ -347,12 +356,6 @@ The most important situations will happen in  case you lose the configuration fi
 Both situations are reversible but are not simple processes.
 
 Configuration files do not change every day and usually only change when new features are required or some changes are set into the work system, so it's not mandatory to create a daily backup, but it's high recommendable create a script to automate the backup process. We recommended a monthly backup of the config files.
-
-For transfer the files to the backup server consider compress the files in this way:
-
-```shell
-tar cvfz dedalo_configuration.tar.gz ../dedalo/config
-```
 
 Dédalo keeps its per-install configuration and secrets outside the code tree
 entirely, in `../private/` (a sibling of the install tree — see the

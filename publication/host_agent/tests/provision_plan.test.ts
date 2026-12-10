@@ -3,10 +3,13 @@
  * non-root principal could replace, configtest before any web reload.
  */
 import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { apply } from '../src/provision/apply';
 import { stamp } from '../src/provision/hash';
+import { MAP_GRAMMAR, MAP_RENDERER_FILES } from '../src/provision/host_map_renderer';
 import type { AgentLayout, HostDeclaration } from '../src/provision/layout';
-import { PUBHOST_GROUP, derive, markerContent } from '../src/provision/layout';
+import { derive, markerContent, PUBHOST_GROUP } from '../src/provision/layout';
 import type {
   Action,
   HostState,
@@ -19,16 +22,8 @@ import type {
   SelinuxRestoreconAction,
   WriteAction,
 } from '../src/provision/plan';
-import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { MAP_GRAMMAR, MAP_RENDERER_FILES } from '../src/provision/host_map_renderer';
-import { restoreconTargets, selinuxRules } from '../src/provision/selinux';
 import {
   AGENT_DEV_DEPENDENCIES,
-  POLKIT_DAEMON_USER,
-  PlanRefused,
-  RENDERERS,
-  TEST_SCRATCH_DIR,
   agentDevDependencyPaths,
   agentScratchPath,
   ancestorsBelow,
@@ -37,14 +32,20 @@ import {
   describe as describeAction,
   hostDirTemp,
   judgeAncestors,
+  PlanRefused,
+  POLKIT_DAEMON_USER,
   plan,
   planReport,
-  selinuxPaths,
+  RENDERERS,
   renderAll,
+  selinuxPaths,
+  TEST_SCRATCH_DIR,
   trustProblem,
 } from '../src/provision/plan';
+import { auditRotateTimerPath, auditRotateUnitPath } from '../src/provision/render/audit_rotate';
 import type { Renderer } from '../src/provision/render/types';
 import { artifact, PENDING_FACTS } from '../src/provision/render/types';
+import { restoreconTargets, selinuxRules } from '../src/provision/selinux';
 import { unixDeclaration } from './fixtures/provision_declaration';
 import { FakeHost, FakeInitHost } from './support/provision_fake_host';
 
@@ -107,6 +108,8 @@ describe('renderer registry', () => {
       l.sudoersPath,
       l.v2ScratchUnitPath,
       l.v2UnitPath,
+      auditRotateUnitPath(l),
+      auditRotateTimerPath(l),
       l.agentUnitPath,
     ]);
     const twin: Renderer = { kind: 'env', render: x => [artifact(x, { kind: 'env', path: x.envFile, mode: 'envFile', body: 'x\n' })] };
@@ -153,6 +156,8 @@ describe('plan on a fresh host', () => {
       [l.sudoersPath, 'sudoers', 'create'],
       [l.v2ScratchUnitPath, 'v2_scratch_unit', 'create'],
       [l.v2UnitPath, 'unit_v2', 'create'],
+      [auditRotateUnitPath(l), 'audit_rotate_unit', 'create'],
+      [auditRotateTimerPath(l), 'audit_rotate_timer', 'create'],
       [l.agentUnitPath, 'unit_agent', 'create'],
     ]);
     expect(writes.find(a => a.path === l.sudoersPath)).toMatchObject({ validate: 'sudoers', mode: 0o440 });
@@ -172,12 +177,14 @@ describe('plan on a fresh host', () => {
     });
   });
 
-  test('the tail: daemon-reload, enable both units, start only the agent (v2 has no release yet)', () => {
+  test('the tail: daemon-reload, enable both units and the audit rotation timer, start the agent and the timer (v2 has no release yet)', () => {
     // (the provision record, LAST, is retire's: tests/provision_retire.test.ts)
     expect(actions.filter(a => !['mkdir', 'write', 'append-only', 'provision-record'].includes(a.op))).toEqual([
       { op: 'daemon-reload' },
       { op: 'enable', unit: 'dedalo-publication-api-v2' },
+      { op: 'enable', unit: 'dedalo-publication-host-test-audit-rotate.timer' },
       { op: 'enable', unit: 'dedalo-publication-host-test' },
+      { op: 'start', unit: 'dedalo-publication-host-test-audit-rotate.timer' },
       { op: 'start', unit: 'dedalo-publication-host-test' },
     ]);
   });
@@ -341,7 +348,7 @@ describe('plan refusals', () => {
     // Accounts first, in the order the commands must run: the v2 group before the v2 user joining it.
     expect(reasons.slice(0, 5)).toEqual([
       "group 'dedalo-api-v2' (v2.group) does not exist — create it: groupadd --system dedalo-api-v2",
-      "group 'dedalo' (engine_group) does not exist — it must be the group of the account that runs Dédalo on this machine (id -gn <that account>); correct the declaration rather than creating it",
+      "group 'dedalo' (engine_group) does not exist — it must hold the account that runs Dédalo on this machine and nobody else: provision init creates it (<that account>_pubagent); by hand: groupadd --system dedalo && usermod -aG dedalo <that account>, then restart Dédalo",
       "user 'dedalo-pubhost' (agent_user) does not exist — create it: useradd --system --no-create-home --shell /usr/sbin/nologin --user-group dedalo-pubhost",
       "user 'dedalo-api-v1' (v1.user) does not exist — create it: useradd --system --no-create-home --shell /usr/sbin/nologin --user-group dedalo-api-v1; it runs only the dedicated v1 pool",
       "user 'dedalo-api-v2' (v2.user) does not exist — create it: useradd --system --no-create-home --shell /usr/sbin/nologin -g dedalo-api-v2 dedalo-api-v2",
@@ -728,7 +735,7 @@ describe('a site (spec S4, S5): pool, web include, v1 directories, validators, t
 
   test('the tail: daemon-reload → fpm-configtest → fpm-reload → web-configtest → web-reload → units, each reload restoring its files', () => {
     const tail = actions.filter(a => !['mkdir', 'write', 'chown', 'chmod', 'append-only', 'remove'].includes(a.op)).map(a => a.op);
-    expect(tail).toEqual(['daemon-reload', 'fpm-configtest', 'fpm-reload', 'web-configtest', 'web-reload', 'enable', 'enable', 'start', 'provision-record']);
+    expect(tail).toEqual(['daemon-reload', 'fpm-configtest', 'fpm-reload', 'web-configtest', 'web-reload', 'enable', 'enable', 'enable', 'start', 'start', 'provision-record']);
     expect(actions.find(a => a.op === 'fpm-reload')).toEqual({
       op: 'fpm-reload',
       unit: 'php8.2-fpm',
@@ -922,7 +929,7 @@ describe('nginx conf_d (spec §13.5, §13.6): identities, the sweep, the rendere
     const install = plan(l, { ...host.state(), renderer: { installed: null, ownDigest: digest } }).find(a => a.op === 'renderer-install') as RendererInstallAction;
     expect(install).toMatchObject({ dir: l.host.mapRendererDir, sourceDir: l.agentDir, bun: l.bunBin, why: 'absent' });
     expect(install.files).toEqual([...MAP_RENDERER_FILES]);
-    expect(install.subdirs).toEqual(['src', 'src/instance', 'src/provision', 'src/rules']);
+    expect(install.subdirs).toEqual(['src', 'src/instance', 'src/media', 'src/provision', 'src/rules']);
     expect(JSON.parse(install.versionBody)).toEqual({ digest, from: 'test', grammar: MAP_GRAMMAR });
     const newer = JSON.stringify({ digest: 'b'.repeat(64), from: 'other', grammar: MAP_GRAMMAR + 1 });
     expect(plan(l, { ...host.state(), renderer: { installed: newer, ownDigest: digest } }).some(a => a.op === 'renderer-install')).toBe(false);
@@ -963,9 +970,16 @@ describe('planReport (spec §5.9 check facts)', () => {
     );
   });
 
-  test('the web reference: missing = drift; unknown = a fact', () => {
+  test('the web reference: missing after the include existed = drift; unknown = a fact', () => {
     const { l, host } = siteHost(siteDecl());
-    expect(planReport(l, { ...host.state(), webReference: false }).drift.join('\n')).toContain('the vhost reference was removed');
+    const include = join(l.instanceDir, `web.${l.web.server}.conf`);
+    const state = host.state();
+    const withInclude = { ...state, paths: new Map([...state.paths, [include, { type: 'file' as const, uid: 0, gid: 0, mode: 0o644 }]]) };
+    expect(planReport(l, { ...withInclude, webReference: false }).drift.join('\n')).toContain('the vhost reference was removed');
+    // C8 S2 F4: the FIRST apply — no include yet, so no reference can have been removed: a fact, not drift.
+    const first = planReport(l, { ...state, paths: new Map([...state.paths].filter(([path]) => path !== include)), webReference: false });
+    expect(first.drift).toEqual([]);
+    expect(first.facts).toContain(`the web server's configuration does not include ${include} yet: this apply writes it, and provision init adds the vhost reference after it`);
     expect(planReport(l, host.state()).facts.join('\n')).toContain('the vhost reference to the web include was not checked');
     expect(planReport(l, { ...host.state(), webReference: true }).drift).toEqual([]);
   });

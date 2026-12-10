@@ -9,7 +9,7 @@ The Publication API v2 ships an embedded [Model Context Protocol](https://modelc
 The server wraps the same services that back the REST routes, so the data, the security model and the DoS bounds described in [endpoints.md](endpoints.md) and [http_semantics.md](http_semantics.md) all still apply — and since the 2026-08-26 audit that is enforced rather than assumed: the tools parse the **same** bound schemas the REST routes do, on every call, before a query is built. It is **read-only**: there is no tool that writes, updates or deletes.
 
 !!! info "Tool results are JSON text"
-    Every tool returns a single MCP `text` content block whose body is a pretty-printed JSON string. The payload is the *service envelope* (`{ data, ... }`), not the full REST envelope — there is no `pagination` block and no `meta.response_time_ms` inside a tool result. On error the block is the plain string `Error: <message>` rather than an RFC 9457 Problem Details body.
+    Every tool returns a single MCP `text` content block whose body is a pretty-printed JSON string. The payload is the *service envelope* (`{ data, ... }`), not the full REST envelope — there is no `pagination` block and no `meta.response_time_ms` inside a tool result. On error the block is the plain string `Error: <message>` rather than an RFC 9457 Problem Details body. The message is echoed only for a deliberate API error (a validation failure, an unknown table, a time or size limit, a relation whose read failed — `Error: Could not resolve "documentos" → "image"`, the cause logged on the server); any other failure — a database driver error, say — reads `Error: An unexpected error occurred` and is logged on the server, the same disclosure rule the REST error handler follows.
 
     Source: `src/mcp/tools.ts` (`textContent` / `errorContent`).
 
@@ -20,12 +20,15 @@ The server wraps the same services that back the REST routes, so the data, the s
 | `MCP_ENABLED` | `true` | Master switch. When `false`, the path falls through to the normal router and `404`s. |
 | `MCP_PATH` | `/mcp` | Path (relative to `BASE_PATH`) where the MCP transport is mounted. |
 
-The endpoint is `POST {BASE_PATH}{MCP_PATH}` — with the defaults, `POST /publication/server_api/v2/mcp`. The router dispatches it *before* the static and `/:db/...` routes, so it can never be shadowed by a database named `mcp`.
+The endpoint is `POST {BASE_PATH}{MCP_PATH}` — with the defaults, `POST /publication/server_api/v2/mcp`. The router dispatches it *before* the static and `/:db/...` routes, so it can never be shadowed by a database named `mcp`. **Only `POST` is served**: a `GET` or `DELETE` on the path answers `405 Method Not Allowed` (`Allow: POST`). The server is stateless, so there is no session for a `GET` stream to listen on or for a `DELETE` to end.
 
-!!! note "Caching and timeouts are bypassed"
-    The MCP path is excluded from the HTTP cache layer and is exempt from the request-level timeout middleware (`REQUEST_TIMEOUT_MS`). Per-query database timeouts still apply inside each tool.
+!!! note "Caching is bypassed; the request deadline is not"
+    The MCP path is excluded from the HTTP cache layer, and an event-stream reply is never compressed or buffered. Every tool call of one `POST` runs inside that request's deadline (`REQUEST_TIMEOUT_MS`, default `10000`), exactly like a REST request: each statement is limited to what is left of it, none is sent after it has passed (the call answers `Error: The request took too long to process`), and `DB_STATEMENT_TIMEOUT_MS` bounds each statement under it.
 
-    Sources: `src/router.ts`, `src/config.ts`, `src/middleware/http-cache.ts`, `src/middleware/timeout.ts`.
+    Sources: `src/mcp/server.ts`, `src/middleware/http-cache.ts`, `src/middleware/compress.ts`, `src/db/pool.ts`.
+
+!!! note "A JSON-RPC batch costs what its messages cost"
+    One `POST` may carry a JSON-RPC batch (an array of messages). It is treated like [`/batch`](batch.md): at most **20** messages (more is a `400`), each charged one rate-limit token, and the tool calls run **one after another**, never concurrently — one HTTP request holds at most one database connection at a time.
 
 The transport is an HTTP streamable transport, served **statelessly**: every request gets its own
 server instance and no session id is issued. All tools are independent reads against the published
@@ -42,7 +45,7 @@ your MCP client's HTTP transport at the URL above.
     - Conditions are combined with **AND**.
 - **`fields`, `sort`, `resolve_relations`, `resolve_inverse_relations`** keep the same string forms as the REST query model: comma-separated field lists, `-`-prefixed descending sort keys, and JSON-string relation maps (or `"auto"` / `"true"`). See [querying.md](querying.md) for the full semantics.
 - **`limit` / `offset`** are numbers (limit defaults to `100`, max `1000`; offset defaults to `0`). **Over the cap is an error result, not a clamp** — the tool answers `Error: Invalid arguments for <tool> — limit: …` and nothing is queried. The bounds are the same objects the REST routes parse (`src/validators.ts`), so the two doors cannot drift; the advertised JSON Schema carries the maxima, and the same holds for `section_id` (positive integer), `max_characters` (10–5000), `max_occurrences` (1–10) and the 512-character cap on `q`/`terms`.
-- **A tool call is bounded as a whole, too.** Relation resolution is capped at 10 resolve-map keys, depth 3 and 50 related rows per cell, and one request may issue at most 500 database statements (`MAX_QUERIES_PER_REQUEST`) — past that the call fails rather than saturating the published database's connection pool.
+- **A request is bounded as a whole, too.** Relation resolution is capped at 10 resolve-map keys, depth 3 and 50 related rows per cell. One `POST` — all the tool calls of a batch together — may issue at most 500 database statements (`MAX_QUERIES_PER_REQUEST`) and read at most 20,000 rows / ~32 MB (`MAX_ROWS_PER_REQUEST`, `MAX_RESULT_BYTES_PER_REQUEST`); past either the call answers an error result instead of running on. What keeps one client from saturating the published database's connection pool is these bounds **together** with the deadline, the serial execution and the per-message rate-limit charge above — not the statement cap alone.
 - **`lang`** uses the `lg-xxx` form (e.g. `lg-eng`, `lg-spa`).
 
 Source: `src/mcp/tools.ts` (`dbParam`, `filtersParam`, `resolveDb`, `toConditions`).
@@ -119,7 +122,7 @@ Count matching records without fetching them. Counts by structured filters, or b
 | `filters` | array | no | `[{ field, op?, value? }]`. Ignored when `q` is set. |
 | `lang` | string | no | Language filter. |
 | `q` | string | no | Fulltext query; counts fulltext matches instead of filters. |
-| `column` | string | no | Column for the fulltext count (default `transcription`). |
+| `column` | string | no | Column for the fulltext count (omitted → resolved from the table, see [Which column](search_and_fragments.md#which-column)). |
 
 Returns `{ total }`.
 
@@ -132,7 +135,7 @@ MariaDB `FULLTEXT` search (`MATCH … AGAINST` in boolean mode). Returns rows wi
 | `db` | string | no | Defaults to the first configured database. |
 | `table` | string | **yes** | Target table. |
 | `q` | string | **yes** | Query; supports boolean operators (`+word`, `-word`, `"phrase"`). |
-| `column` | string | no | Column to search (default `transcription`). |
+| `column` | string | no | Column to search (omitted → resolved from the table, see [Which column](search_and_fragments.md#which-column)). |
 | `lang` | string | no | One language variant; without it a hit is returned once per language. |
 | `limit` | number | no | Default `100`, max `1000` (a larger value is refused, not clamped). |
 | `offset` | number | no | Default `0`. |
@@ -152,7 +155,7 @@ Extract highlighted excerpts from a large publication text column (books, theses
 | `table` | string | **yes** | Table holding the text (e.g. `publications`). |
 | `section_id` | number | **yes** | Record id. |
 | `terms` | string | **yes** | Whitespace-separated literal terms to find. |
-| `column` | string | no | Text column (default `transcription`). |
+| `column` | string | no | Text column (omitted → resolved from the table, see [Which column](search_and_fragments.md#which-column)). |
 | `lang` | string | no | Language variant to read. |
 | `max_characters` | number | no | Characters per fragment (default `320`). |
 | `max_occurrences` | number | no | Fragments per term (default `1`). |
@@ -161,35 +164,36 @@ Returns `{ data: [{ text, page?, position }] }`. `page` is derived from `[page-n
 
 ### `get_av_fragment`
 
-Extract audiovisual interview excerpts with video timecodes, media URLs and speaker placeholders.
+Extract audiovisual excerpts matching words, with video timecodes and, per fragment, the media URLs of its own tape.
 
 | Argument | Type | Required | Notes |
 |----------|------|----------|-------|
 | `db` | string | no | Defaults to the first configured database. |
-| `table` | string | no | Default `interview`. |
-| `section_id` | number | **yes** | The interview's record id. |
+| `table` | string | no | Default `interview` (searched through every tape it relates to); the audiovisual table searches that record. |
+| `section_id` | number | **yes** | The record id in `table`. |
 | `terms` | string | **yes** | Whitespace-separated terms within the transcription. |
 | `lang` | string | no | Language variant to read. |
 | `max_characters` | number | no | Characters per fragment (default `320`). |
 | `max_occurrences` | number | no | Fragments per term (default `1`). |
 
-Returns `{ data: [{ transcription, media:{ video_url, image_url, tc_in, tc_out }, speakers:[] }] }`. The media URLs encode the timecode window, e.g. `…/video.mp4?vbegin=120&vend=180`. This tool takes **no** `column` argument.
+Returns `{ data: [{ transcription, media:{ video_url, image_url, subtitles_url, tc_in, tc_out }, speakers:[] }] }`. The media URLs encode the timecode window, e.g. `…/video.mp4?vbegin=120&vend=180`, estimated from the transcription's `[TC_…_TC]` marks exactly as the REST endpoint does (see [How the window is estimated](search_and_fragments.md)). This tool takes **no** `column` argument.
 
 ### `get_av_indexation_fragment`
 
-Resolve a thesaurus indexation locator to a single audiovisual fragment: a video clip with timecodes, its transcription and the associated thesaurus terms.
+Resolve a thesaurus indexation locator to a single audiovisual fragment: the tag's passage (or a window's), video clip, posterframe and subtitles URLs with timecodes, the speakers and the associated thesaurus terms.
 
 | Argument | Type | Required | Notes |
 |----------|------|----------|-------|
 | `db` | string | no | Defaults to the first configured database. |
-| `section_id` | number | **yes** | Record id. |
+| `section_id` | number | **yes** | The audiovisual record id (`rsc167`). |
 | `section_tipo` | string | no | Section type identifier. |
 | `component_tipo` | string | no | Component type identifier. |
 | `tag_id` | number | no | Tag id from the indexation. |
 | `tc_in` | number | no | Timecode in (seconds). |
 | `tc_out` | number | no | Timecode out (seconds). |
+| `lang` | string | no | Language variant to read. |
 
-Returns `{ data: { locator:{ section_id, section_tipo, component_tipo, tag_id, tc_in, tc_out }, transcription, media:{ video_url, image_url, tc_in, tc_out }, speakers:[{ name, role }], terms:[{ term_id, term }] } }`.
+Returns `{ data: { locator:{ section_id, section_tipo, component_tipo, tag_id, tc_in, tc_out }, transcription, media:{ video_url, image_url, subtitles_url, tc_in, tc_out }, speakers:[{ name, role }], terms:[{ term_id, term }] } }`.
 
 ## Client usage example
 

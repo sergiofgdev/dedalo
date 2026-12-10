@@ -209,6 +209,8 @@ these in `parseSectionRecordToOntologyNode()` (`src/core/ontology/parser.ts`):
 | is_model (yes/no) | `ontology30` | `ONTOLOGY_IS_MODEL` | `component_radio_button` |
 | relations (connected-to) | `ontology10` | `ONTOLOGY_CONNECTED_TO` | autocomplete/portal |
 | term (`lg-*`) | `ontology5` | `ONTOLOGY_TERM` | `component_input_text` (multilingual) |
+| machine name | `ontology43` | `ONTOLOGY_MACHINE_NAME` | `component_input_text` (one value, not translatable) |
+| use machine name (yes/no) | `ontology44` | `ONTOLOGY_USE_MACHINE_NAME` | `component_radio_button` |
 | properties — general | `ontology18` | `ONTOLOGY_PROPERTIES` | `component_json` |
 | properties — css | `ontology16` | `ONTOLOGY_CSS` | `component_json` |
 | properties — source / request_config | `ontology17` | `ONTOLOGY_SOURCE` | `component_json` |
@@ -240,6 +242,13 @@ compile time: the general blob (`ontology18`) plus the dedicated `css`
    `source`/`request_config` in `ontology17`, everything else in `ontology18`.
 8. **Regenerate** so the edit goes live (see
    [How changes apply live](#how-changes-apply-live)).
+
+!!! note "Machine name or label"
+    A node is named either by its translatable term or by a language-free
+    machine name (`ontology43`, used when `ontology44` is *Yes*). Changing a node
+    from one to the other takes several saves; each is kept, and the form shows
+    the configuration as incomplete until it is consistent. See
+    [Machine names in the ontology](machine_names.md).
 
 !!! note "Overriding a shared node locally"
     To change a shared node for your installation only (a label, its CSS, one
@@ -462,11 +471,27 @@ After that the TLD's first node is created from
 
 Deleting a TLD is **trigger-based, not a standalone call**: deleting a record of
 the `hierarchy1`/`ontology35` registry sections cascades through
-`deleteOntologyMain()` (`src/core/ontology/ontology_delete.ts`). It purges every
-`dd_ontology` node of that TLD (parameterized on the validated TLD, refusing on
-an empty/unsafe value), deletes the registry record itself, then every node
-record of the TLD's `<tld>0` section — through the normal per-record delete
-pipeline, Time Machine snapshots included. Global-admin gated.
+`deleteOntologyMains()` (`src/core/ontology/ontology_delete.ts`). Global-admin
+gated. For each registry record, in this order: every `dd_ontology` node of the
+record's TLD is purged (parameterized on the validated TLD, refusing on an
+empty/unsafe value); the TLD's `ontology35` registry record is deleted (unless it
+is the record being deleted); every node record of the TLD's `<tld>0` section is
+deleted; and last the registry record itself. Every record deletion goes through
+the normal per-record delete pipeline, Time Machine snapshots included.
+
+The whole cascade is ONE transaction, and nothing is written before every row it
+will delete is locked and every record is admitted (a core or `test` TLD, or a
+TLD another registry record also declares, refuses the whole request). The locks
+follow one order: the `hierarchy1` records being deleted (ascending id), then for
+each TLD (ascending) its `<tld>0` records and then its `ontology35` record(s),
+then the ontology projection. A `hierarchy1` record is locked first and its TLD
+read under that lock. An `ontology35` record is one of the `ontology35` rows that
+rank after the `<tld>0` rows, so its TLD is read before locking, then read again
+under the lock (a TLD that changed in between is retried, then refused as
+`resource.conflict`). A failure part-way rolls every step back, so a TLD is never
+left half uninstalled. Deleting several registry records in one request is still
+ONE transaction for all of them: an error on any record leaves every TLD of the
+selection installed.
 
 ## How changes apply live
 

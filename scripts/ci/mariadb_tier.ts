@@ -34,7 +34,7 @@
  *      ≥1 case — reported, not all skipped, and ≥1 `expect` executed (a file whose
  *      `beforeAll` threw reports ONE failed '(unnamed)' case and 0 assertions: it never
  *      reached the code that could open a pool, so it proves nothing) — unless a
- *      reasoned, shrink-only NO_CONTACT_IDLE row says why it runs nothing by
+ *      reasoned, shrink-only NO_CONTACT_IDLE row (empty since 2026-11-27) says why it runs nothing by
  *      construction (a row whose file now runs, or left the population, is red);
  *      partial skips are printed, not judged; its pass/fail is the unit / parity tier's
  *      verdict, not this stage's. A population file that ACQUIRES (through a wrapper
@@ -172,6 +172,13 @@ export const ROW_CONTRACT: ReadonlyMap<string, RowContract> = new Map<string, Ro
 	// DIFF-2 (measured 2026-10-01, l3: +93 inserted, +17 deleted, 0 updated): the sql
 	// element's fenced publications and the fenced delete doors' unpublishes.
 	['test/unit/diffusion_target_fence_native.test.ts', { rises: ['rows_inserted', 'rows_deleted'] }],
+	// RCX-055/065 (2026-11-30, from the legs — not yet measured in ci:local): the RUNNER legs
+	// writeRows a scratch row and removeRecords it (twice); the P3 leg's 1044 database is never
+	// reached. Updates are not claimed.
+	[
+		'test/unit/diffusion_unpublish_fault_matrix_native.test.ts',
+		{ rises: ['rows_inserted', 'rows_deleted'] },
+	],
 	// Measured 2026-10-21 (l3: +17 inserted, 0 deleted, 0 updated): each leg's table reset
 	// writes its rows; every blocked DELETE/upsert fails on its lock wait, so none moves.
 	['test/unit/diffusion_target_statement_lock_wait_native.test.ts', { rises: ['rows_inserted'] }],
@@ -183,7 +190,35 @@ export const ROW_CONTRACT: ReadonlyMap<string, RowContract> = new Map<string, Ro
 		'test/unit/diffusion_global_table_native.test.ts',
 		{ rises: ['rows_inserted', 'rows_deleted', 'rows_updated'] },
 	],
+	// RCD-14 (2026-11-28): each leg fills its dedalo_ts_zzdelchunk_* table with literal
+	// INSERTs (70,001 ghosts) and the chunked unpublish DELETEs them; C3's locked chunk
+	// rolls back, then its retry deletes.
+	[
+		'test/unit/diffusion_delete_chunked_native.test.ts',
+		{ rises: ['rows_inserted', 'rows_deleted'] },
+	],
 	[MEASURE_SELF_GATE, { rises: ['rows_inserted', 'rows_deleted'] }],
+	[
+		'test/unit/publication_api_v2_statement_timeout_native.test.ts',
+		{
+			none: 'RCD-26 (2026-11-28): the Publication API v2 pool runs SELECT SLEEP(n) and one bound SELECT through the suite server to prove the per-statement and request-deadline bounds kill the statement; no table is read or written',
+		},
+	],
+	// W7 review #5/#7 (2026-11-30, from the legs — not yet measured in ci:local): three scratch
+	// api_rb_* tables created, filled (40 + 607 rows) and dropped; the API's real pool reads them.
+	['test/unit/publication_api_v2_result_bounds_native.test.ts', { rises: ['rows_inserted'] }],
+	// TODO-106 (2026-12-07, from the legs — not yet measured in ci:local): two scratch api_dt_*
+	// tables created, filled (6 + 4 rows, zero/partial dates) and dropped; the API reads them.
+	['test/unit/publication_api_v2_dates_native.test.ts', { rises: ['rows_inserted'] }],
+	// TODO-108 (2026-12-07, from the legs — not yet measured in ci:local): four scratch api_av_*
+	// tables created, filled (3 + 3 + 4 + 2 rows) and dropped; the API reads them.
+	['test/unit/publication_api_v2_av_fragments_native.test.ts', { rises: ['rows_inserted'] }],
+	[
+		'test/unit/public_tier_shared_table_skip_native.test.ts',
+		{
+			none: 'RCX-056 (2026-11-30, from the leg — not yet measured in ci:local): the public-tier reconcile DRY scan reads the suite targets (a missing zzpts table reads as empty) and writes nothing',
+		},
+	],
 	[
 		'test/unit/diffusion_row_size_native.test.ts',
 		{
@@ -250,6 +285,26 @@ export const ROW_CONTRACT: ReadonlyMap<string, RowContract> = new Map<string, Ro
 			none: 'Its door legs reach dd_diffusion_api (lang_sweep) and the maintenance-area widgets, which read each declared target database to report — no leg writes, measured 0/0/0',
 		},
 	],
+	// Acquirers since 2026-12-07: their check_config panel reads run the published-language
+	// coherence AUDIT (each declared target database) — the legs assert the panel, never a write.
+	[
+		'test/unit/media_image_id_translatable_native.test.ts',
+		{
+			none: 'T3 reads the check_config panel, whose published-language coherence AUDIT counts langs in each declared target database — read only',
+		},
+	],
+	[
+		'test/unit/notification_banner_shape_native.test.ts',
+		{
+			none: 'its legs read check_config get_value around set_notification (a Postgres-side setting); the panel AUDIT counts langs in each declared target database — read only',
+		},
+	],
+	[
+		'test/unit/proxy_body_limits_check_native.test.ts',
+		{
+			none: 'leg (d) reads the check_config card through the widget registry; the panel AUDIT counts langs in each declared target database — read only',
+		},
+	],
 ]);
 
 /**
@@ -273,20 +328,9 @@ export const NO_CONTACT_PARITY_FLOOR = 20;
  * import is still seen); only its case bodies are unmeasured. A row whose file is not in
  * the population, or whose file RAN a case in the batch, is red.
  */
-export const NO_CONTACT_IDLE: ReadonlyMap<string, string> = new Map([
-	[
-		'test/parity/delete_children_guard_differential.test.ts',
-		'A LIVE-PHP-oracle differential (describe.if(hasLivePhpOracle())): the oracle is decommissioned, so every case skips forever. Owner decision pending (closure plan integrator request 10): twin it or delete it.',
-	],
-	[
-		'test/parity/get_widget_data_differential.test.ts',
-		'A LIVE-PHP-oracle differential (describe.if(hasLivePhpOracle())): the oracle is decommissioned, so every case skips forever. Owner decision pending (closure plan integrator request 10): twin its uncovered legs or delete it.',
-	],
-	[
-		'test/parity/info_observer_differential.test.ts',
-		'A LIVE-PHP-oracle differential (describe.if(hasLivePhpOracle())): the oracle is decommissioned, so every case skips forever. Owner decision pending (closure plan integrator request 10): twin it or delete it.',
-	],
-]);
+// EMPTY since 2026-11-27: its three rows were the idle live-PHP-oracle differentials,
+// retired with TS-native twins (req-10 / Dec-21). A new row needs its reason.
+export const NO_CONTACT_IDLE: ReadonlyMap<string, string> = new Map<string, string>([]);
 
 /** A product module that imports by a COMPUTED path, and the files that path can name. */
 export interface SeamEdge {
@@ -959,7 +1003,7 @@ type Reader<K extends string> = () => Promise<Record<K, number>>;
  * runner or a measure that fails is a FAULT in the result, so the stage always reaches
  * its structured report.
  */
-async function measured<K extends string>(
+export async function measured<K extends string>(
 	read: Reader<K>,
 	runner: (files: string[]) => ParityRun,
 	files: string[],
@@ -985,7 +1029,8 @@ async function measured<K extends string>(
 		return {
 			run: null,
 			deltas: null,
-			faults: [`${label}: the runner reported nothing (${String(error).split('\n')[0]})`],
+			// Whole message: runTier's carries the run's stderr tail, the only trace of WHY.
+			faults: [`${label}: the runner reported nothing (${String(error)})`],
 		};
 	}
 	try {

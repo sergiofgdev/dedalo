@@ -30,6 +30,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Glob } from 'bun';
 import * as realConfigModule from '../../src/config/config.ts';
+import { config } from '../../src/config/config.ts';
 import { processEnvValue, readEnv, seedProcessEnv, unsetProcessEnv } from '../../src/config/env.ts';
 import * as realBackupModule from '../../src/core/area_maintenance/backup.ts';
 import {
@@ -894,7 +895,10 @@ describe('widget open mode (mocked gate; engine short-circuits on the empty cata
 		const gate = join(BACKUP_SCRATCH, 'cut.release');
 		mkdirSync(dir, { recursive: true });
 		mkdirSync(binDir, { recursive: true });
-		const archive = join(dir, '2026-01-01_000000.zz.postgresql_-1_forced_dbv7.custom.backup');
+		const archive = join(
+			dir,
+			`2026-01-01_000000.${config.db.database}.postgresql_-1_forced_dbv7.custom.backup`,
+		);
 		writeFileSync(archive, 'PGDMP a dump cut short');
 		const halfHourAgo = new Date(Date.now() - 30 * 60_000);
 		utimesSync(archive, halfHourAgo, halfHourAgo);
@@ -942,6 +946,7 @@ describe('widget open mode (mocked gate; engine short-circuits on the empty cata
 			expect(record?.deadline_ms, 'the update job inherits the lane deadline').toBe(0);
 			const control = mediaJobs.submit('zz_update_deadline_control', async () => true, {
 				lane: 'maintenance',
+				userId: -1,
 			});
 			expect(
 				control.deadline_ms,

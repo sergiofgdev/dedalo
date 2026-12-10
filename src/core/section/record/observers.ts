@@ -110,7 +110,7 @@ import { incrementCounter } from '../../api/counters.ts';
 import { MATRIX_JSONB_COLUMNS, type MatrixJsonbColumn } from '../../db/matrix.ts';
 import { readMatrixKeyForUpdate } from '../../db/matrix_write.ts';
 import { isInTransaction, registerCommitAction, sql, withTransaction } from '../../db/postgres.ts';
-import { recordTimeMachine } from '../../db/time_machine.ts';
+import { recordTimeMachine, slotHasTimeMachineRowSince } from '../../db/time_machine.ts';
 import { DedaloError } from '../../errors/dedalo_error.ts';
 import {
 	getColumnNameByModel,
@@ -119,11 +119,19 @@ import {
 	getNode,
 } from '../../ontology/resolver.ts';
 import { mayDeclareOrder } from '../../relations/order_locators.ts';
+import { failureSentence } from '../../section_record/pending_task_store.ts';
 import { dbTimestamp } from './create_record.ts';
-// type-only: the law registry (external_laws/) is reached by DYNAMIC import on
-// the compute path; these erase at build.
+// external_laws/: the law registry (classify / resolvers / compute) is reached
+// ONLY by dynamic import on the compute path. Static imports from it are
+// type-only, except types.ts — an import-free leaf (constants + types), the one
+// module of the directory this file may import by value (no cycle can form
+// through it; import_scc_tripwire guards the rest).
 import type { ObservableTarget } from './external_laws/inverse_search.ts';
-import type { ExternalLawRefusalReason, StoredLocator } from './external_laws/types.ts';
+import {
+	EXTERNAL_REFERENCES_FREEZE,
+	type ExternalLawRefusalReason,
+	type StoredLocator,
+} from './external_laws/types.ts';
 import {
 	entryServerBlock,
 	getObserverSubscriptions,
@@ -231,8 +239,77 @@ export interface CascadeGuard {
 	 * own milestone. SHARED like `visited`; absent = none.
 	 */
 	written?: Set<string>;
+	/**
+	 * GENERATIONS of this logical operation's DERIVED writes (owner ruling
+	 * 2026-11-27 — the addenda on WC-2026-09-30-record-write-obligation-ledger and
+	 * WC-2026-08-02-observer-cascade-bounded-flag): execute-once becomes
+	 * generation-aware. Every recompute that WROTE a mirror takes the next `seq`
+	 * and hops with it; a slot's recompute is deduplicated only when it ran at or
+	 * after the generation of the input that reaches it (`recomputedAt` ≥ the
+	 * hop's `inputSeq`) — else it is REDONE (counted
+	 * `observers_cascade_regenerated`): a mirror of a mirror recomputed while its
+	 * input still held a phantom (a save queued before a soft-cascade or
+	 * undelete restore, one transaction) converges in the same operation. A hop
+	 * already emitted is re-emitted only for a NEWER generation (`emittedAt`).
+	 * Only DERIVED writes count — a primary write never bumps `seq`, so an
+	 * ordinary save (and the 1,189-owner delete loop) stays execute-once. SHARED
+	 * like `visited`; optional, planted on first use (generationsOf) like
+	 * `resaved`.
+	 */
+	generations?: CascadeGenerations;
+	/**
+	 * The generation of the derived write whose hop REACHED this propagation (0 /
+	 * absent = a primary write's: the root, or a hop of a write that bumped
+	 * nothing). PER HOP, never shared — set on the child guard by emitCascadeHop.
+	 */
+	inputSeq?: number;
 	/** Per-branch human-readable path (`tipo@section/id`) for loud failures. */
 	chain: string[];
+	/**
+	 * The DRAIN's failure sink (RCD-24 — obligation_ledger.ts durable store):
+	 * every swallowed propagation / hop / re-save failure below this guard
+	 * pushes its message here (noteGuardFailure), so the drain of a durable
+	 * obligation knows whether it SETTLED — a failed one keeps its dd1604 row
+	 * (attempts + 1, last error) instead of being deleted as done. A deliberate
+	 * refusal (cycle, depth budget, shrink) is an answer, not a failure: a retry
+	 * gives the same one, so it is never pushed. SHARED by reference like
+	 * `visited`; absent = nobody listens (the swallow stays loud and counted).
+	 */
+	failures?: string[];
+	/**
+	 * A BOOT REPLAY of a durable obligation (obligation_ledger.ts
+	 * replayPendingObligations, RCD-24): the change it carries is a STORED
+	 * payload, possibly old. The recomputes read truth and are idempotent; the
+	 * one edge-triggered effect — the `refresh_data` clear — is re-run only on
+	 * a slot nobody wrote since the original save (applyRefreshDataClear).
+	 * `since` is that ORIGINAL write's instant — the probe's only use of it:
+	 * every write a replay makes is stamped at the drain (`now`), never at the
+	 * stored instant, or a target's modified date and its TM history would go
+	 * backwards (RCX-104, WC-2026-11-30-replay-stamps-drain-time).
+	 * SHARED by reference with every child guard, like `failures`.
+	 */
+	replay?: { readonly since: Date };
+}
+
+/** Push a swallowed failure onto the guard's drain sink (CascadeGuard.failures). */
+function noteGuardFailure(guard: CascadeGuard | undefined, what: string, error: unknown): void {
+	guard?.failures?.push(failureSentence(what, error));
+}
+
+/** The shared generation clock of one logical operation (CascadeGuard.generations). */
+export interface CascadeGenerations {
+	/** The last generation issued (0 = no derived write yet). */
+	seq: number;
+	/** `observerTipo|section_tipo|section_id` → the generation its last recompute read. */
+	recomputedAt: Map<string, number>;
+	/** emitCascadeHop's visited key → the generation of the hop it last emitted. */
+	emittedAt: Map<string, number>;
+}
+
+/** The guard's generation clock — planted on first use (CascadeGuard.generations). */
+function generationsOf(guard: CascadeGuard): CascadeGenerations {
+	guard.generations ??= { seq: 0, recomputedAt: new Map(), emittedAt: new Map() };
+	return guard.generations;
 }
 
 /** The depth ceiling — a backstop over a measured depth-≤2 graph. Exported
@@ -266,6 +343,12 @@ export async function emitCascadeHop(
 	 * this observer re-derives the records that left it. Absent = none.
 	 */
 	removed: readonly unknown[] = [],
+	/**
+	 * The generation of the DERIVED write this hop announces (CascadeGuard
+	 * .generations); absent = the reaching propagation's own (`inputSeq`), so a
+	 * relay or info hop carries its input's generation forward.
+	 */
+	generation?: number,
 ): Promise<void> {
 	// Leaf pre-gate (Act 2: registry, not the node's own `observers` array):
 	// a hop is worth scheduling only when the observer's OWN saves would
@@ -277,7 +360,9 @@ export async function emitCascadeHop(
 	if (hopSubscriptions.length === 0) return; // leaf — nothing to relay into
 	const chainLabel = `${observerTipo}@${sectionTipo}/${sectionId}`;
 	const key = `${observerTipo}|${kind}|${sectionTipo}|${sectionId}`;
-	if (guard.visited.has(key)) {
+	const generations = generationsOf(guard);
+	const hopGeneration = generation ?? guard.inputSeq ?? 0;
+	if (guard.visited.has(key) && !isNewerHop(guard, generations, key, chainLabel, hopGeneration)) {
 		// A revisit stops the branch either way (execute-once dispatch — the
 		// visited set is shared across the whole cascade tree), but the TWO cases
 		// are different signals (review 2026-08-02): the node already on the
@@ -308,6 +393,7 @@ export async function emitCascadeHop(
 		return;
 	}
 	guard.visited.add(key);
+	generations.emittedAt.set(key, hopGeneration);
 	const childGuard: CascadeGuard = {
 		maxDepth: guard.maxDepth,
 		visited: guard.visited,
@@ -316,8 +402,12 @@ export async function emitCascadeHop(
 		resaved: resavedSetOf(guard),
 		verbatim: guard.verbatim,
 		written: guard.written,
+		generations,
+		inputSeq: hopGeneration,
 		depth: nextDepth,
 		chain: [...guard.chain, chainLabel],
+		failures: guard.failures,
+		...(guard.replay !== undefined ? { replay: guard.replay } : {}),
 	};
 	const hop = () =>
 		runObserverCascadeHop(observerTipo, sectionTipo, sectionId, userId, now, childGuard, removed);
@@ -338,6 +428,22 @@ export async function emitCascadeHop(
 	} else {
 		await hop();
 	}
+}
+
+/**
+ * A revisited hop key is RE-EMITTED only for a NEWER derived generation than the
+ * one it last emitted (CascadeGuard.generations) — and never when the node is on
+ * its own chain (a TRUE cycle stays refused, whatever the generation).
+ */
+function isNewerHop(
+	guard: CascadeGuard,
+	generations: CascadeGenerations,
+	key: string,
+	chainLabel: string,
+	hopGeneration: number,
+): boolean {
+	if (guard.chain.includes(chainLabel)) return false;
+	return hopGeneration > (generations.emittedAt.get(key) ?? 0);
 }
 
 /**
@@ -411,6 +517,7 @@ export async function runObserverCascadeHop(
 			error,
 		);
 		incrementCounter('observers_cascade_hop_failed');
+		noteGuardFailure(guard, `cascade hop '${observerTipo}' @ ${sectionTipo}/${sectionId}`, error);
 	}
 }
 
@@ -801,6 +908,11 @@ export async function propagateToObservers(
 			error,
 		);
 		incrementCounter('observers_propagation_failed');
+		noteGuardFailure(
+			cascade,
+			`propagation of '${observedTipo}' @ ${sectionTipo}/${sectionId}`,
+			error,
+		);
 	}
 	return observersData;
 }
@@ -813,7 +925,9 @@ export async function propagateToObservers(
  *
  * Deduplicated on the guard (`observerTipo|section_tipo|section_id` — the
  * recompute identity): a recompute is idempotent and reads truth, so doing it
- * twice within one operation is pure waste. D2: a PERSISTED recompute is a
+ * twice within one operation is pure waste — UNLESS its input was written by a
+ * derived write AFTER it (generation-aware, CascadeGuard.generations: redone,
+ * counted `observers_cascade_regenerated`). D2: a PERSISTED recompute is a
  * save — PHP's Save() re-enters propagate_to_observers, so the written observer
  * fires its own observers, bounded and post-commit — with the locators it
  * DROPPED as the hop's removed set, like any save's before-image, so an
@@ -851,8 +965,19 @@ export async function recomputeMirrorAndHop(
 ): Promise<ExternalRecomputeOutcome | undefined> {
 	const key = `${observerTipo}|${sectionTipo}|${sectionId}`;
 	const always = hop === 'always';
-	if (guard.recomputed.has(key)) {
-		if (always) await hopRecomputedSlot(guard, observerTipo, sectionTipo, sectionId, userId, now);
+	const generations = generationsOf(guard);
+	if (
+		await recomputeDeduplicated(
+			guard,
+			key,
+			always,
+			observerTipo,
+			sectionTipo,
+			sectionId,
+			userId,
+			now,
+		)
+	) {
 		return undefined;
 	}
 	guard.recomputed.add(key);
@@ -872,6 +997,9 @@ export async function recomputeMirrorAndHop(
 		},
 	);
 	if (outcome.wrote === true) {
+		// A DERIVED write: the next generation, announced by its hop.
+		generations.seq += 1;
+		generations.recomputedAt.set(key, generations.seq);
 		await emitCascadeHop(
 			guard,
 			observerTipo,
@@ -881,9 +1009,11 @@ export async function recomputeMirrorAndHop(
 			userId,
 			now,
 			droppedLocatorsOf(outcome),
+			generations.seq,
 		);
 		return outcome;
 	}
+	generations.recomputedAt.set(key, generations.seq);
 	// STRICT host precondition: a slot stored on a record whose section does not
 	// declare the observer is not that record's value — the kernel neither
 	// computed nor healed it, so it is not a value with observers either. Hopping
@@ -893,6 +1023,32 @@ export async function recomputeMirrorAndHop(
 		await hopUnlessEmitted(guard, observerTipo, sectionTipo, sectionId, userId, now);
 	}
 	return outcome;
+}
+
+/**
+ * recomputeMirrorAndHop's dedup: true when this guard already recomputed the
+ * slot AND that recompute read the input that reaches it now (GENERATION-AWARE,
+ * CascadeGuard.generations) — then an `always` hop rides hopRecomputedSlot and
+ * nothing is recomputed. A stale earlier recompute counts a regeneration and
+ * answers false (recompute again).
+ */
+async function recomputeDeduplicated(
+	guard: CascadeGuard,
+	key: string,
+	always: boolean,
+	observerTipo: string,
+	sectionTipo: string,
+	sectionId: number,
+	userId: number,
+	now: Date,
+): Promise<boolean> {
+	if (!guard.recomputed.has(key)) return false;
+	if ((generationsOf(guard).recomputedAt.get(key) ?? 0) >= (guard.inputSeq ?? 0)) {
+		if (always) await hopRecomputedSlot(guard, observerTipo, sectionTipo, sectionId, userId, now);
+		return true;
+	}
+	incrementCounter('observers_cascade_regenerated');
+	return false;
 }
 
 /**
@@ -980,6 +1136,11 @@ async function resaveIsolated(
 			error,
 		);
 		incrementCounter('observers_resave_failed');
+		noteGuardFailure(
+			guard,
+			`re-save '${observerTipo}' @ ${address.section_tipo}/${address.section_id}`,
+			error,
+		);
 	}
 }
 
@@ -1187,6 +1348,27 @@ async function dispatchRefreshData(
 	}
 }
 
+/**
+ * A REPLAYED clear (guard.replay) whose slot was written since the original
+ * save (`guard.replay.since` — the payload's instant; `now` is the drain's): the TM says so (time_machine.ts
+ * slotHasTimeMachineRowSince — the curator's later value, or the original
+ * drain's own clear). Read under the slot's row lock, so no save slips between
+ * the probe and the clear.
+ */
+async function replaySuperseded(
+	guard: CascadeGuard,
+	target: { section_tipo: string; section_id: number },
+	observerTipo: string,
+): Promise<boolean> {
+	if (guard.replay === undefined) return false;
+	return slotHasTimeMachineRowSince(
+		target.section_tipo,
+		target.section_id,
+		observerTipo,
+		guard.replay.since,
+	);
+}
+
 /** What one refresh_data clear did (applyRefreshDataClear) — the gates read it. */
 export type RefreshDataClearOutcome =
 	/** This operation already cleared the slot (the guard's `resaved` set, own namespace). */
@@ -1199,6 +1381,8 @@ export type RefreshDataClearOutcome =
 	| { readonly kind: 'absent' }
 	/** The slot holds nothing: no write, no TM row (PHP saved anyway — elided). */
 	| { readonly kind: 'already_empty' }
+	/** A REPLAY (guard.replay) and the slot was written since the original save: not cleared from a stale payload (counted observers_refresh_data_replay_superseded). */
+	| { readonly kind: 'replay_superseded' }
 	/** The slot was cleared; `cleared` = the value it held (the hop's removed set). */
 	| { readonly kind: 'cleared'; readonly cleared: readonly unknown[] };
 
@@ -1266,6 +1450,10 @@ export async function applyRefreshDataClear(
 		// null = no row; [] = the key is absent or already empty: nothing to clear.
 		if (stored === null) return { kind: 'absent' };
 		if (stored.length === 0) return { kind: 'already_empty' };
+		if (await replaySuperseded(guard, target, observerTipo)) {
+			incrementCounter('observers_refresh_data_replay_superseded');
+			return { kind: 'replay_superseded' };
+		}
 		const stamp = verbatimStampOptions(guard, sectionTipo, sectionId);
 		await auditedObserverWrite(writeTarget, observerTipo, stored, userId, now, () =>
 			persistObserverResaveKeys(
@@ -1489,6 +1677,17 @@ export async function isCoveredObserverTipo(tipo: string): Promise<boolean> {
 }
 
 /**
+ * The same predicate, answering the covered law's MERGE ORDER ('stored' |
+ * 'desired') or null when not covered — the record-write chokepoint's
+ * derived-slot judge (§3k) reads it: a hand reorder survives only a 'stored'
+ * law's recompute.
+ */
+export async function coveredObserverOrder(tipo: string): Promise<'stored' | 'desired' | null> {
+	const { coveredExternalObserverOrder } = await import('./external_laws/resolvers.ts');
+	return coveredExternalObserverOrder(tipo);
+}
+
+/**
  * component_info observer recompute (PHP update_observer_data for a
  * use_db_data=false compute component — oracle-verified on scratch twins
  * 2026-07-10): resolve the target records, recompute the widgets per target,
@@ -1668,16 +1867,6 @@ async function recomputeInfoObserver(
 	}
 	return responseItems;
 }
-
-/**
- * PHP's big-result freeze (v6 class.component_relation_common.php:2087,
- * `$total_ar_result>2000`): above this the order-preserving merge is skipped
- * AND the save is withheld (`$changed = false; // avoid expensive save`) —
- * PHP computes but never persists. TS ports it as an explicit WRITE REFUSAL
- * (counted + logged; the compute still reports the diff). Reachable on this
- * install: rsc387 → cult1/5 holds 4,547 referencers.
- */
-const EXTERNAL_REFERENCES_FREEZE = 2000;
 
 /**
  * The classifier refusals that are a law-less node, not a refused law (the
@@ -2064,6 +2253,7 @@ export async function recomputeExternalRelation(
 			referenceCount,
 			freeze,
 			defects,
+			overFreeze,
 		} = await compute(true);
 		reportSlowLockedCompute(performance.now() - lockedStart, observerTipo, targetSection, targetId);
 		// The target record does not exist (deleted, never recreated): nothing to
@@ -2096,6 +2286,14 @@ export async function recomputeExternalRelation(
 			incrementCounter('observers_index_repaired');
 			return { indexDrift: true };
 		};
+		// FROZEN BEFORE MATERIALIZED (RCX-255): law (c)'s locked search stopped at
+		// the freeze — no desired set was built, nothing is written.
+		if (overFreeze === true) {
+			return refuseUnmaterializedFreeze(
+				{ observerTipo, targetSection, targetId, referenceCount, stored: existing.length },
+				await keepStoredValue(),
+			);
+		}
 		// No drift → no write (PHP re-saves anyway; we skip the no-op to
 		// avoid TM noise — the stored VALUE converges either way).
 		if (JSON.stringify(replaced) === JSON.stringify(existing)) {
@@ -2166,7 +2364,11 @@ export async function recomputeExternalRelation(
 		// then the grow-only merge (every existing entry kept in place + the
 		// additions appended).
 		// The withheld merge passes the save rules too (AS IT WILL BE STORED, above).
-		const finalData = withheld ? await asStored([...existing, ...additions]) : replaced;
+		const finalData = await persistedObserverValue(
+			withheld,
+			{ existing, additions, replaced },
+			asStored,
+		);
 		if (JSON.stringify(finalData) === JSON.stringify(existing)) {
 			// Pure withheld shrink: nothing to persist. `after` = the law's
 			// target count (what an undegraded seed would write), like the dry run.
@@ -2251,6 +2453,52 @@ function reportSlowLockedCompute(
 }
 
 /** The BIG-RESULT FREEZE predicate: a freezing law (c) above EXTERNAL_REFERENCES_FREEZE references. */
+/**
+ * The freeze refusal when law (c) stopped its locked search at FREEZE+1 hits
+ * (RCX-255): the referencers were never materialized, so the outcome reports
+ * the stored value unchanged (`after` = `before`) and `refusedBigResult` — the
+ * same counter and log as the post-compute freeze, with the count a floor.
+ */
+function refuseUnmaterializedFreeze(
+	at: {
+		observerTipo: string;
+		targetSection: string;
+		targetId: number;
+		referenceCount: number;
+		stored: number;
+	},
+	index: { indexDrift?: true },
+): ExternalRecomputeOutcome {
+	console.error(
+		`observer '${at.observerTipo}' @ ${at.targetSection}/${at.targetId}: more than ${EXTERNAL_REFERENCES_FREEZE} references (search stopped at ${at.referenceCount}) — write REFUSED before materializing (${at.stored} stored)`,
+	);
+	incrementCounter('observers_big_result_refused');
+	return {
+		changed: false,
+		before: at.stored,
+		after: at.stored,
+		dropped: 0,
+		added: 0,
+		refusedBigResult: true,
+		...index,
+	};
+}
+
+/**
+ * What an observer write persists: the full law (`replaced`), or — when this
+ * record's degraded seed withheld the drops — the grow-only merge (every
+ * existing entry kept in place + the additions appended), passed through the
+ * save rules AS IT WILL BE STORED.
+ */
+async function persistedObserverValue(
+	withheld: boolean,
+	values: { existing: unknown[]; additions: unknown[]; replaced: unknown[] },
+	asStored: (value: unknown[]) => Promise<unknown[]>,
+): Promise<unknown[]> {
+	if (!withheld) return values.replaced;
+	return await asStored([...values.existing, ...values.additions]);
+}
+
 function exceedsReferencesFreeze(freeze: boolean, referenceCount: number): boolean {
 	return freeze && referenceCount > EXTERNAL_REFERENCES_FREEZE;
 }

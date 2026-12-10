@@ -77,9 +77,13 @@ import {
 import { stripTags } from '../resolve/html_text.ts';
 import { currentDataLang } from '../resolve/request_lang.ts';
 import { countInverseReferences } from '../search/search_related.ts';
+import { recordConfigStamp, treeConfigKeys } from '../section_record/machine_name_save.ts';
+import { currentSectionDataGeneration, memoizeDataReadAt } from '../section_record/save_event.ts';
 import { escapeHtml } from '../security/html_escape.ts';
 import type { Principal } from '../security/permissions.ts';
 import { getPermissions } from '../security/permissions.ts';
+import { scopeRecords } from '../security/record_scope.ts';
+import { assertEmissionScoped } from '../security/scope_ledger.ts';
 import { batchDescriptorFlags, fetchNodeInfo, type NodeLocator } from './node_repository.ts';
 import {
 	getDdoValueByLocator,
@@ -155,6 +159,15 @@ export interface TsNodeData {
 	permissions_button_delete: number;
 	children_tipo?: string | null;
 	has_descriptor_children?: boolean;
+	/**
+	 * The machine-name configuration defect KINDS of an ontology node record (staged
+	 * machine-name config plan P4, WC-2026-11-04-ontology-machine-names addendum S2) —
+	 * present only when non-empty, for an armed in-scope record (machine_name_save.ts
+	 * recordConfigStamp, the ONE stamp builder).
+	 */
+	config_defects?: string[];
+	/** `true` when config_defects is present AND the node's last good dd_ontology row exists; else absent. */
+	config_held?: true;
 }
 
 // ---------------------------------------------------------------------------
@@ -200,6 +213,39 @@ async function readDdoMap(sectionTipo: string): Promise<DdoMapEntry[] | null> {
 	}
 	const ddoMap = props?.show?.ddo_map;
 	return Array.isArray(ddoMap) ? ddoMap : null;
+}
+
+/**
+ * The component tipos whose VALUE a tree node of `sectionTipo` shows on the
+ * SECTION grant alone (buildNodeData asks no per-component grant): every
+ * `term` element's tipos, plus the section_map `machine_name` role when the
+ * map also names `use_machine_name` (termTiposShown may show it instead of the
+ * label). A tree SEARCH floors exactly these (area/read.ts confineTreeSearch —
+ * SEARCH-ACL: the search asks what the read path asks). Never the icon /
+ * img / link elements: they show presence, a count or media, never the text,
+ * so a content search on them would be the oracle the read path refuses.
+ */
+export async function treeTermTipos(sectionTipo: string): Promise<string[]> {
+	const tipos = new Set<string>();
+	for (const entry of (await readDdoMap(sectionTipo)) ?? []) {
+		if (entry.type === 'term') addTermEntryTipos(entry, tipos);
+	}
+	const machineName = await shownMachineNameTipo(sectionTipo);
+	if (machineName !== null) tipos.add(machineName);
+	return [...tipos];
+}
+
+/** A `term` ddo_map entry's declared tipos (one or a list; empty/non-string skipped). */
+function addTermEntryTipos(entry: DdoMapEntry, tipos: Set<string>): void {
+	const declared = Array.isArray(entry.tipo) ? entry.tipo : [entry.tipo];
+	for (const tipo of declared) if (typeof tipo === 'string' && tipo !== '') tipos.add(tipo);
+}
+
+/** The section_map `machine_name` tipo when the map also names `use_machine_name`, else null. */
+async function shownMachineNameTipo(sectionTipo: string): Promise<string | null> {
+	const machineName = await sectionMapRoleTipo(sectionTipo, 'machine_name');
+	if (machineName === null) return null;
+	return (await sectionMapRoleTipo(sectionTipo, 'use_machine_name')) !== null ? machineName : null;
 }
 
 /**
@@ -344,9 +390,10 @@ export async function getCountDataGroupBy(
 		const cacheKey = `${sectionTipo}_${sectionId}`;
 		let records = resolvedChildCache.get(cacheKey);
 		if (records === undefined) {
+			const generation = currentSectionDataGeneration(); // before the await (RCX-271 class)
 			records = await getChildrenRecursive(sectionId, sectionTipo);
 			if (resolvedChildCache.size >= 1000) resolvedChildCache.clear();
-			resolvedChildCache.set(cacheKey, records);
+			memoizeDataReadAt(resolvedChildCache, cacheKey, records, generation);
 		}
 		for (const record of records) {
 			targets.push({ section_tipo: record.section_tipo, section_id: record.section_id });
@@ -617,6 +664,9 @@ export async function buildNodeData(
 	tsParent: string | null,
 	principal: Principal,
 ): Promise<TsNodeData> {
+	// THE EMITTER CHECK (security/scope_ledger.ts): a node is a record's
+	// content, emitted only when the record-scope predicate admitted it.
+	assertEmissionScoped('ts_object.buildNodeData', sectionTipo, sectionId);
 	const isIndexableValue =
 		options.is_indexable !== undefined
 			? Boolean(options.is_indexable)
@@ -650,6 +700,8 @@ export async function buildNodeData(
 		permissions_button_new: permissionsButtonNew,
 		permissions_button_delete: permissionsButtonDelete,
 	};
+	// The node's machine-name config stamp (absent outside the ontology node sections).
+	Object.assign(data, await nodeConfigKeys(sectionTipo, sectionId, principal));
 
 	const arElements = await getArElements(sectionTipo, options.model ?? null);
 	if (arElements.length === 0) return data;
@@ -699,6 +751,49 @@ export async function buildNodeData(
 	}
 
 	return data;
+}
+
+/**
+ * A tree node's machine-name config keys (TsNodeData.config_defects / config_held) from
+ * the ONE stamp builder (machine_name_save.ts recordConfigStamp): `{}` for a complete
+ * record and for every record outside the machine-name scope or rules not armed.
+ */
+async function nodeConfigKeys(
+	sectionTipo: string,
+	sectionId: number,
+	principal: Principal | undefined,
+): Promise<{ config_defects?: string[]; config_held?: true }> {
+	const stamped = await recordConfigStamp(sectionTipo, sectionId, principal);
+	return treeConfigKeys(stamped === null ? null : stamped.stamp);
+}
+
+/**
+ * A node that keeps a record's PLACE in a tree without any of its content
+ * (RC deep audit RCX-110): the tree search's ancestor that lies outside the
+ * caller's record scope — the hit below it must still render under a parent,
+ * and nothing of the ancestor's record is read or emitted (no element, no
+ * write affordance, never indexable). Not an emitter: it reads nothing.
+ */
+export function withheldNodeData(
+	sectionTipo: string,
+	sectionId: number,
+	order: number | null,
+	tsParent: string,
+): TsNodeData {
+	return {
+		section_tipo: sectionTipo,
+		section_id: sectionId,
+		ts_id: `${sectionTipo}_${sectionId}`,
+		ts_parent: tsParent,
+		order,
+		mode: 'list',
+		lang: currentDataLang(),
+		is_descriptor: true,
+		is_indexable: false,
+		ar_elements: [],
+		permissions_button_new: 0,
+		permissions_button_delete: 0,
+	};
 }
 
 /**
@@ -1201,6 +1296,29 @@ export interface ParseLocator {
 }
 
 /**
+ * The record addresses of `locators`, canonicalized, first occurrence kept: a
+ * locator without a section or whose id is no record address is skipped
+ * (WC-2026-08-10-section-id-int-canonical), and a repeated address builds ONE
+ * node (RC deep audit RCX-107 — the client list was built once per copy).
+ */
+function nodeAddresses(
+	locators: readonly ParseLocator[],
+): { section_tipo: string; section_id: number }[] {
+	const seen = new Set<string>();
+	const addresses: { section_tipo: string; section_id: number }[] = [];
+	for (const locator of locators) {
+		if (typeof locator.section_tipo !== 'string') continue;
+		const sectionId = canonicalizeStoredSectionId(locator.section_id);
+		if (!isSectionId(sectionId)) continue;
+		const key = `${locator.section_tipo}_${sectionId}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		addresses.push({ section_tipo: locator.section_tipo, section_id: sectionId });
+	}
+	return addresses;
+}
+
+/**
  * Convert child locators into TsNodeData objects (PHP parse_child_data). Assumes
  * homogeneous children (order tipo resolved from the FIRST locator). Prefetches
  * order + is_indexable in one batch, parent-aware when `parentLocator` is given.
@@ -1217,6 +1335,12 @@ export async function parseChildData(
 	tsObjectOptions: TsOptions | null,
 	parentLocator: NodeLocator | null,
 	principal: Principal,
+	/**
+	 * Sections the calling door admits WITHOUT the principal's section grant
+	 * (a verified tree picker's targets — ts_api treeAdmission). Their records
+	 * still pass the projects filter and the record ACL.
+	 */
+	admittedSections?: ReadonlySet<string>,
 ): Promise<TsNodeData[]> {
 	void areaModel;
 	const childrenData: TsNodeData[] = [];
@@ -1226,13 +1350,20 @@ export async function parseChildData(
 	}
 
 	const componentOrderTipo = await getComponentOrderTipo(firstLocator.section_tipo);
-	const prefetched = await fetchNodeInfo(locators as NodeLocator[], parentLocator);
+	// THE RECORD SCOPE (RC deep audit RCX-012): a node IS a record read, so the
+	// locators pass the one record-scope predicate before any is built — a
+	// record outside the caller's projects (or in a section it cannot read) is
+	// pruned, exactly as the list would not show it. buildNodeData refuses to
+	// emit an unadmitted record (security/scope_ledger.ts).
+	const addressed = nodeAddresses(locators);
+	const inScope = await scopeRecords(
+		principal,
+		addressed,
+		admittedSections === undefined ? {} : { admittedSections },
+	);
+	const prefetched = await fetchNodeInfo(inScope, parentLocator);
 
-	for (const locator of locators) {
-		if (typeof locator.section_tipo !== 'string') continue;
-		const sectionId = canonicalizeStoredSectionId(locator.section_id);
-		if (!isSectionId(sectionId)) continue;
-		const sectionTipo = locator.section_tipo;
+	for (const { section_tipo: sectionTipo, section_id: sectionId } of inScope) {
 		const tsOptions: TsOptions = { ...(tsObjectOptions ?? {}) };
 
 		const nodeInfo = prefetched.get(`${sectionTipo}_${sectionId}`) ?? null;
@@ -1277,6 +1408,8 @@ export async function getChildrenData(
 	tsObjectOptions: TsOptions | null,
 	pagination: Record<string, unknown> | null,
 	principal: Principal,
+	/** As {@link parseChildData}: sections the door admits without a grant. */
+	admittedSections?: ReadonlySet<string>,
 ): Promise<ChildrenDataResult> {
 	const model = await getModelByTipo(childrenTipo);
 	if (model !== 'component_relation_children') {
@@ -1325,6 +1458,7 @@ export async function getChildrenData(
 		tsObjectOptions,
 		{ section_tipo: sectionTipo, section_id: sectionId },
 		principal,
+		admittedSections,
 	);
 
 	return { ar_children_data: arChildrenData, pagination: currentPagination };

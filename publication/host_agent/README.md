@@ -9,7 +9,8 @@ apply, API release install and rollback) and nothing else.
 The definition is `engineering/PUBLICATION_HOST_SPEC.md`: §2 is the trust law, §3 the
 release layout and bundle grammar, and §6 the command → route table. This README does not
 restate them; it says how the package is built, provisioned and paired. The operator's
-manual page is `docs/install/publication_host.md`.
+manual is the page set under `docs/install/publication_host.md` (the hub; the manual steps are
+`docs/install/publication_host_manual.md`).
 
 It follows `publication/site_builder`'s shape: a strict three-layer config, the bearer
 checked before routing, an RFC 9457 problem envelope, an append-only audit, and a
@@ -53,7 +54,7 @@ provisioner:
 | Grant | Allows | Why it cannot be narrower |
 |---|---|---|
 | sudoers | `<configtest> -t`, exactly that argv: `apache2ctl` (Debian/Ubuntu) or `apachectl` (RHEL), or `nginx`; the provisioner picks the real file present from a closed list | a configtest must read root-only TLS keys |
-| polkit | `reload` of `WEB_UNIT`, `restart` of `V2_UNIT`, `start`/`stop` of the `<V2_UNIT>-scratch@<port>` template; on nginx with a provisioned map (`NGINX_MAP_MODE=conf_d`), `start` of `dedalo-pubhost-map.service`; on a fapolicyd host (`TRUST_UNIT`), `start` of `dedalo-pubhost-trust-<instance>.service`, root's trust oneshot (no argument: it derives the trust set from the declaration, `src/provision/fapolicyd_trust.ts`) | the same unit-scoped rule the site builder uses |
+| polkit | `reload` of `WEB_UNIT`, `restart` of `V2_UNIT`, `start`/`stop` of the `<V2_UNIT>-scratch@<port>` template; on nginx with a provisioned map (`NGINX_MAP_MODE=conf_d`), `start` of `dedalo-pubhost-map.service`; fapolicyd adds no pair (the releases run by the instance's rule file, by directory: `src/provision/fapolicyd_instance.ts`) | the same unit-scoped rule the site builder uses |
 
 Every child process goes through `src/exec.ts`, a closed set of named commands
 (`webConfigtest`, `webReload`, `v2Restart`, `phpLint`, `v2ScratchBoot`, `startHostMap`; the
@@ -65,7 +66,15 @@ Neither grant opens a path to root:
 
 - `rules.apply` checks the media include against a closed directive allowlist
   (`src/rules/directives.ts`) before root parses it at configtest. It refuses module loads,
-  includes, log or piped directives, and any path outside `MEDIA_ROOT`.
+  includes, log or piped directives, and any path outside `MEDIA_ROOT`. For nginx it is an
+  allowlist parser that fails closed: a token nginx's own tokenizer could cut differently
+  (a `${` that is not a whole `${name}`, a `\` before a separator, a quote inside a word, a
+  non-ASCII or control byte) is refused, and so is every statement that is not a listed
+  directive with that directive's arguments.
+- The provisioner runs as root and runs one program from a declared path, the pinned Bun
+  (`bunVersion`). The exec door spawns it only when the file and every directory above it
+  are root-owned, closed to group and other writes, and no symbolic link
+  (`src/provision/root_program.ts`).
 - `rules.map` (nginx, spec §9.7) never writes the file root's nginx loads. The agent
   validates the pushed http{} map against the closed map grammar (`parseNginxMap`, same
   module), writes only its own one-envelope contribution into the host's sticky
@@ -86,6 +95,7 @@ Neither grant opens a path to root:
   publication_api/v2/{releases/<id>/, shared/v2.env, current -> releases/<id>, staging/}
   rules/dedalo_media_publication.<apache|nginx>.conf    the include rules.apply writes
   audit/audit.jsonl                                     append-only NDJSON (chattr +a in production)
+  audit/segments/audit.<n>.jsonl.gz, audit/chain.head   root's sealed segments + hash chain (src/audit_chain.ts)
 
 /var/lib/dedalo_publication_host/_host/                 host-wide, shared by every instance
   locks/{provision.lock,web.lock}                       flock(2): apply's host items; every configtest+reload
@@ -94,7 +104,10 @@ Neither grant opens a path to root:
 ```
 
 The state root carries a `.dedalo_host_agent_instance` marker naming the instance, and
-the daemon refuses to boot against an unmarked root. A release id is `<version>_<digest7>`.
+the daemon refuses to boot against an unmarked root. A release id is `<version>_<digest7>`, or
+`<version>_<digest7>-unreleased` for an unreleased build (a bundle a work system with no verified
+release built from its own tree): the mark stays in the release directory name, in `/v1/status`
+and in the audit record.
 The v1 config files live in `v1/shared/` (`root:root 0711`) and are linked into each release
 after extraction (spec §3). `server_config_api.php` must be owned by the declared `v1.user` (the
 user of v1's OWN PHP-FPM pool, never the website's pool or the web server's user) and private to it, or the install is refused (`shared_config_exposed`). The agent never runs `bun install`: a v2 bundle carries its

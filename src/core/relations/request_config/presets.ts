@@ -35,6 +35,10 @@ import {
 } from '../../ontology/resolver.ts';
 import { readComponentItems } from '../../resolve/component_data.ts';
 import { composeContains, relationProbeGroups } from '../../search/containment.ts';
+import {
+	currentDerivedGenerations,
+	memoizeDerivedReadAt,
+} from '../../section_record/save_event.ts';
 import { currentPrincipal } from '../../security/request_context.ts';
 
 /** Section holding the presets (PHP DEDALO_REQUEST_CONFIG_PRESETS_SECTION_TIPO). */
@@ -120,6 +124,10 @@ function readRelationSectionId(record: MatrixRecord, tipo: string, model: string
 export async function getActiveRequestConfigPresets(): Promise<RequestConfigPreset[]> {
 	const cached = activePresetsCache.get(ACTIVE_PRESETS_KEY);
 	if (cached !== undefined) return cached;
+	// Captured before the first await (RCX-271): a dd1244 write — or an ontology
+	// write, which may move the tables/models read below — during the read
+	// leaves the answer served but NOT memoized; so does a read inside a tx.
+	const generations = currentDerivedGenerations();
 
 	const table = await getMatrixTableFromTipo(REQUEST_CONFIG_PRESETS_SECTION_TIPO);
 	if (table === null) return [];
@@ -228,7 +236,7 @@ export async function getActiveRequestConfigPresets(): Promise<RequestConfigPres
 		active.push({ tipo, sectionTipo, mode, userId, public: isPublic, data });
 	}
 
-	activePresetsCache.set(ACTIVE_PRESETS_KEY, active);
+	memoizeDerivedReadAt(activePresetsCache, ACTIVE_PRESETS_KEY, active, generations);
 	return active;
 }
 

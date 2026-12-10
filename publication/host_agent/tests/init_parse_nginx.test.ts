@@ -11,6 +11,8 @@ import {
   findMapDefinitions,
   findServers,
   globToRegExp,
+  includeSites,
+  mapConfigHash,
   matchServerNames,
   nginxRunUser,
   parseListen,
@@ -54,6 +56,50 @@ describe('the dump and the lexer', () => {
     ]);
     expect(tokenizeNginx('~^www\\d+\\.museum\\.org$ "~^\\d$"').map(token => token.value)).toEqual(['~^www\\d+\\.museum\\.org$', '~^\\d$']);
     expect(() => tokenizeNginx('"open')).toThrow('unterminated');
+  });
+
+  const values = (text: string) => tokenizeNginx(text).map(token => (token.kind === 'word' ? token.value : `<${token.kind}>`));
+
+  test('${name}: a brace right after `$` is the variable, never a block (C7 S3 — what Dédalo\'s own media rules write)', () => {
+    // The line init died on, twice: the work installer's media_protection.conf:50 and the agent's pushed rules:35.
+    const tree = parseNginx('location /m/ {\n\tif (-f /srv/media/.publication/pub/${dd_s}_${dd_i}) {\n\t\treturn 204;\n\t}\n}\n', '/x');
+    const condition = tree[0]?.block?.[0];
+    expect(condition).toMatchObject({ name: 'if', args: ['(-f', '/srv/media/.publication/pub/${dd_s}_${dd_i})'], line: 2, endLine: 4 });
+    expect(condition?.block?.[0]).toMatchObject({ name: 'return', args: ['204'] });
+    expect(values('set $a ${b}c${d}; x "${e}" \'${f}\';')).toEqual(['set', '$a', '${b}c${d}', '<;>', 'x', '${e}', '${f}', '<;>']);
+    // nginx's flag survives a run of braces after `$` and is cleared by any other character.
+    expect(values('a ${{b}} ;')).toEqual(['a', '${{b}}', '<;>']);
+    expect(values('a $b{ }')).toEqual(['a', '$b', '<{>', '<}>']);
+    // `\$` is not a variable start: the brace after it opens a block; `$\{` neither.
+    expect(values('a \\${ }')).toEqual(['a', '\\$', '<{>', '<}>']);
+    expect(values('a $\\{b ;')).toEqual(['a', '$\\{b', '<;>']);
+  });
+
+  test('a bare word ends at a separator, `;` or `{` only: `}`, `#` and quotes inside it are its characters', () => {
+    expect(values('a b}c d#e it\'s x"y" ;')).toEqual(['a', 'b}c', 'd#e', "it's", 'x"y"', '<;>']);
+    // A `}` or `#` that STARTS a token is the block end / a comment.
+    expect(values('a { b; } # c }\n}')).toEqual(['a', '<{>', 'b', '<;>', '<}>', '<}>']);
+    expect(values('a;#b\nc;')).toEqual(['a', '<;>', 'c', '<;>']);
+    // `;` and `{` end a bare word with no space; an escaped one is part of it.
+    expect(values('a b;c{d\\{e\\;f\\ g }')).toEqual(['a', 'b', '<;>', 'c', '<{>', 'd\\{e\\;f\\ g', '<}>']);
+  });
+
+  test('a regex with a quantifier: quoted it is one word; bare, nginx itself cuts it at the `{`', () => {
+    const tree = parseNginx('location ~ "^/x{2}/(?<h>[a-f0-9]{128})$" {\n\treturn 404;\n}\nlocation ~* \\.(png|jpe?g)$ { }\n', '/x');
+    expect(tree.map(directive => directive.args)).toEqual([['~', '^/x{2}/(?<h>[a-f0-9]{128})$'], ['~*', '\\.(png|jpe?g)$']]);
+    expect(values('location ~ ^/x{2} { }')).toEqual(['location', '~', '^/x', '<{>', '2}', '<{>', '<}>']);
+  });
+
+  test('separators are space, tab, CR and LF; lines are counted in strings and after a `\\`; what may follow a closing quote', () => {
+    expect(values('a\tb\r\nc\fd;')).toEqual(['a', 'b', 'c\fd', '<;>']);
+    const tokens = tokenizeNginx('a "x\ny"\nb \\\nc\nd;');
+    expect(tokens.map(token => [token.value, token.line])).toEqual([['a', 1], ['x\ny', 1], ['b', 3], ['\\\nc', 3], ['d', 5], [';', 5]]);
+    expect(values('if ($a = "b") { }')).toEqual(['if', '($a', '=', 'b', ')', '<{>', '<}>']);
+    expect(values('a "b";c "d"{ }')).toEqual(['a', 'b', '<;>', 'c', 'd', '<{>', '<}>']);
+    expect(() => tokenizeNginx('a "b"c;')).toThrow('unexpected "c" after the closing " at line 1');
+    expect(() => tokenizeNginx("a\n'b'}")).toThrow('unexpected "}" after the closing \' at line 2');
+    expect(() => tokenizeNginx("a 'open\\")).toThrow("unterminated ' string starting at line 1");
+    expect(values('a b\\')).toEqual(['a', 'b\\']);
   });
 
   test('parseNginx: blocks with end lines; unbalanced or unterminated input throws', () => {
@@ -130,6 +176,52 @@ describe('maps (web.nginx_manual_map)', () => {
     ]);
     expect(OUR_MAP_VARIABLES).toEqual(['$dedalo_auth_key', '$dedalo_svg_disposition', '$dedalo_svg_csp']);
     expect(findMapDefinitions(expandIncludes(splitNginxT(fixture('captured/rocky9/nginx_T.txt'))), OUR_MAP_VARIABLES)).toEqual([]);
+  });
+});
+
+describe('who loads a file (includeSites) and a generated map\'s hash', () => {
+  const dump = [
+    '# configuration file /etc/nginx/nginx.conf:',
+    'http {',
+    '    include /etc/nginx/conf.d/*.conf;',
+    '    include /etc/nginx/named.conf;',
+    '}',
+    '# configuration file /etc/nginx/conf.d/a.conf:',
+    'include /etc/nginx/maps/one.conf;',
+    'include /etc/nginx/maps/tw[o].conf;',
+    '# configuration file /etc/nginx/maps/one.conf:',
+    'map $uri $dedalo_svg_csp { default ""; }',
+    '# configuration file /etc/nginx/maps/two.conf:',
+    'map $uri $dedalo_svg_disposition { default ""; }',
+    '# configuration file /etc/nginx/named.conf:',
+    'server_tokens off;',
+    '',
+  ].join('\n');
+  const sites = includeSites(expandIncludes(splitNginxT(dump)));
+
+  test('each loaded file names the include that loads it DIRECTLY, with its place and whether it is a plain name', () => {
+    expect(sites.get('/etc/nginx/maps/one.conf')).toEqual([{ file: '/etc/nginx/conf.d/a.conf', line: 1, pattern: '/etc/nginx/maps/one.conf', literal: true }]);
+    expect(sites.get('/etc/nginx/maps/two.conf')).toEqual([{ file: '/etc/nginx/conf.d/a.conf', line: 2, pattern: '/etc/nginx/maps/tw[o].conf', literal: false }]);
+    expect(sites.get('/etc/nginx/conf.d/a.conf')).toEqual([{ file: '/etc/nginx/nginx.conf', line: 2, pattern: '/etc/nginx/conf.d/*.conf', literal: false }]);
+    expect(sites.get('/etc/nginx/named.conf')).toEqual([{ file: '/etc/nginx/nginx.conf', line: 3, pattern: '/etc/nginx/named.conf', literal: true }]);
+    // The main file is loaded by no include; a file is listed once per include, not per directive.
+    expect(sites.has('/etc/nginx/nginx.conf')).toBe(false);
+    expect([...sites.keys()].sort()).toEqual(['/etc/nginx/conf.d/a.conf', '/etc/nginx/maps/one.conf', '/etc/nginx/maps/two.conf', '/etc/nginx/named.conf']);
+  });
+
+  test('`?` and `*` are wildcards too; a file two includes load lists both', () => {
+    const twice = includeSites(
+      expandIncludes(splitNginxT('# configuration file /n/nginx.conf:\ninclude /n/m?.conf;\ninclude /n/m1.conf;\n# configuration file /n/m1.conf:\nserver_tokens off;\n')),
+    );
+    expect(twice.get('/n/m1.conf')?.map(site => [site.line, site.literal])).toEqual([[1, false], [2, true]]);
+  });
+
+  test('mapConfigHash: the generated map\'s own line, 64 hex, anywhere in its lead; else null', () => {
+    const hash = 'ab'.repeat(32);
+    expect(mapConfigHash(`# Dédalo media access control\n# config-hash: ${hash}\nmap $uri $x { }\n`)).toBe(hash);
+    expect(mapConfigHash('map $uri $x { }\n')).toBeNull();
+    expect(mapConfigHash(`# config-hash: ${hash.slice(2)}\n`)).toBeNull();
+    expect(mapConfigHash(`  # config-hash: ${hash}\n`)).toBeNull();
   });
 });
 

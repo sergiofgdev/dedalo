@@ -147,8 +147,6 @@ const EXEMPT_RESOLVERS: Record<string, string> = {
 		'Reads it ONLY to ask `mediaRootIsMarked` — the guard question itself, asked in the safe direction. Before the hourly sweeper reconciles markers it checks that this process is not holding a throwaway session store against an unmarked (i.e. production) root; a marked root is what makes the reconcile SAFE there, so calling the refusing guard would invert the test. It builds no path and writes nothing.',
 	'tools/tool_export/server/artifact_store.ts':
 		'Reads it ONLY as a path to stay AWAY from (`webServedTrees` — the placement rule refuses an export root that overlaps the web-served media tree). It never builds a path under it, never writes into it; its own writes go to the export root, which has its own marker guard (`assertExportArtifactsRoot`).',
-	'src/config/writable_roots.ts':
-		'THE BOOT CHECK of the writable roots (owner C32): reads every configured writer path — the media root among them — as a STRING to judge against the unit’s ReadWritePaths= manifest. It builds no path under it, reads no directory, writes nothing; a path outside the roots refuses the boot before any writer runs.',
 	'src/core/media/stem_rules.ts':
 		'Reads it only as `=== null` (no media root: no files can exist, the stem lock has nothing to judge); every location it then tests for existence is produced by `media/path.ts buildMediaLocation` from guarded options (resolveMediaPathOptions), and it never writes — the lock asks whether a file EXISTS, nothing more.',
 };
@@ -219,6 +217,49 @@ describe('test media root — RULE 1: the resolver inventory is derived', () => 
 			.filter(([, reason]) => reason.trim().length < 40)
 			.map(([file]) => file);
 		expect(thin, `An exemption reason must say what the file DOES: ${thin.join(', ')}`).toEqual([]);
+	});
+});
+
+/**
+ * RULE 1's token is the FROZEN field (`config.media.rootPath`); the root can also
+ * be read BY KEY (`readEnv('MEDIA_PATH')`, `optional('MEDIA_PATH')`), which that
+ * token never sees (W8b #5: the RCX-186 census read moved to that spelling). So
+ * every file naming the key literal is listed, each with what it DOES with it —
+ * a new by-key reader is a stray and goes red, whatever its reader is called.
+ */
+const MEDIA_KEY = 'MEDIA_PATH';
+const MEDIA_KEY_OWNERS: Record<string, string> = {
+	'src/config/config.ts':
+		'THE resolver (buildMediaConfig): the test seam outranks MEDIA_PATH, and every write door then guards config.media.rootPath (RULE 1).',
+	'src/core/install/runtime_paths.ts':
+		'The runtime-path census (media_root): mirrors buildMediaConfig, seam FIRST, as a pure string the boot check and the updater compare; it writes nothing.',
+	'src/config/catalog/media.ts':
+		'DEFINES the key: its catalog default is the legacy-aware directory (legacyAwareDefaultDir names the key for its warning only).',
+	'src/core/install/install_plan.ts':
+		'WRITES the key name + the operator-chosen value into the .env the installer composes; it resolves no root and touches no media file.',
+	'src/config/writable_roots.ts':
+		'NAMES the key in PLANNED_KEYS so a boot refusal can tell the operator which .env key to move; the path it judges comes from the census.',
+	'src/core/install/host/systemd/render.ts':
+		'PASSES the key NAME as --source-key to the backup unit (dedalo-tree-backup.sh reads it from the .env and only READS the tree it archives).',
+};
+
+describe('test media root — RULE 1b: MEDIA_PATH is read by key only by its known readers', () => {
+	const readers = scannedFiles().filter((file) =>
+		namesPathKey(stripComments(read(file)), MEDIA_KEY),
+	);
+
+	test('the scan finds the owners, and the classifier sees a by-key read (anti-vacuity)', () => {
+		for (const owner of Object.keys(MEDIA_KEY_OWNERS)) expect(readers).toContain(owner);
+		expect(namesPathKey(`const root = optional('${MEDIA_KEY}') ?? dflt;`, MEDIA_KEY)).toBe(true);
+		expect(namesPathKey(`log(\`set ${MEDIA_KEY} in .env\`);`, MEDIA_KEY)).toBe(false);
+	});
+
+	test('nothing else names the key', () => {
+		const strays = readers.filter((file) => MEDIA_KEY_OWNERS[file] === undefined);
+		expect(
+			strays,
+			`These files name '${MEDIA_KEY}' as a key. A by-key read skips the seam (only buildMediaConfig follows DEDALO_TEST_MEDIA_ROOT) — read config.media.rootPath through a guarded door instead, or add an owner stating what the file DOES with it: ${strays.join(', ')}`,
+		).toEqual([]);
 	});
 });
 
@@ -318,6 +359,44 @@ describe('test media root — RULE 2: every door refuses an unmarked root', () =
 			expect(existsSync(join(root, 'image'))).toBe(true);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	/**
+	 * The one tree entry OUTSIDE the root: an absolute DEDALO_TOOL_EXPORT_FOLDER_PATH
+	 * (the install's export volume, reached through ambient config). Only the root is
+	 * marker-checked, so the guard must refuse that entry itself — created only under a
+	 * marked root, otherwise named and NOT written (RCX-097 review 7 #4).
+	 */
+	test('provisionMediaTree refuses an EXTERNAL export folder under no marked root — a marked volume is the control', async () => {
+		const root = markMediaRoot(unmarkedRoot());
+		const volume = unmarkedRoot();
+		const target = join(volume, 'dedalo_bundles');
+		// The volume is judged WITHOUT a walk (no readdirSync — census_derivation opaque
+		// cap): any entry created or removed in it moves its directory mtime.
+		const volumeMtime = statSync(volume, { bigint: true }).mtimeNs;
+		const previous = process.env.DEDALO_TOOL_EXPORT_FOLDER_PATH;
+		process.env.DEDALO_TOOL_EXPORT_FOLDER_PATH = target;
+		try {
+			const { provisionMediaTree } = await import('../../src/core/install/media_tree.ts');
+			const refused = provisionMediaTree({ root, create: true });
+			const problem = refused.problems.find((p) => p.absolute === target);
+			expect(problem?.kind).toBe('refused');
+			expect(problem?.severity).toBe('error');
+			expect(refused.result).toBe(false);
+			expect(existsSync(target)).toBe(false);
+			expect(statSync(volume, { bigint: true }).mtimeNs).toBe(volumeMtime);
+			// The root's own tree is still provisioned: one refused entry hides nothing.
+			expect(existsSync(join(root, 'image'))).toBe(true);
+			markMediaRoot(volume);
+			const allowed = provisionMediaTree({ root, create: true });
+			expect(allowed.result).toBe(true);
+			expect(existsSync(target)).toBe(true);
+		} finally {
+			if (previous === undefined) delete process.env.DEDALO_TOOL_EXPORT_FOLDER_PATH;
+			else process.env.DEDALO_TOOL_EXPORT_FOLDER_PATH = previous;
+			rmSync(root, { recursive: true, force: true });
+			rmSync(volume, { recursive: true, force: true });
 		}
 	});
 
@@ -676,29 +755,60 @@ describe('test media root — RULE 6b: the tree pairs with the database, by deri
 
 const EXPORT_STORE_FILE = 'tools/tool_export/server/artifact_store.ts';
 
-/** The ONLY files that may name the configured key (the definition + the store). */
+/**
+ * Does this (comment-stripped) source READ a path key? Two spellings count,
+ * because a reader can take either door (W8b #5): the frozen config field, or the
+ * RAW key named as a quoted string — `readString('<KEY>')`, `optional('<KEY>')`,
+ * a key list. RCX-186 moved the census's read to the raw spelling and a
+ * field-only regex went blind to it; the key literal is what every by-key read
+ * must spell, whatever the reader function is called.
+ */
+function namesPathKey(source: string, key: string, field?: string): boolean {
+	if (field !== undefined && new RegExp(`\\b${field}\\b`).test(source)) return true;
+	return new RegExp(`['"\`]${key}['"\`]`).test(source);
+}
+
+const EXPORT_KEY = 'DEDALO_EXPORT_ARTIFACTS_DIR';
+const readsExportKey = (source: string): boolean =>
+	namesPathKey(source, EXPORT_KEY, 'exportArtifactsDir');
+
+/**
+ * The ONLY files that may read the configured key. Each reason says what the
+ * file DOES with the value — none may write under it except the store, whose
+ * root follows the seam.
+ */
 const EXPORT_ROOT_KEY_OWNERS: Record<string, string> = {
 	'src/config/config.ts': 'DEFINES the key (readString of DEDALO_EXPORT_ARTIFACTS_DIR).',
 	[EXPORT_STORE_FILE]:
 		'THE store: resolves the root through defaultExportArtifactsRoot(), which the seam redirects, and every write door asks assertExportArtifactsRoot.',
-	'src/config/writable_roots.ts':
-		'THE BOOT CHECK of the writable roots (owner C32): reads the configured value as a STRING to judge it against the unit’s ReadWritePaths= manifest (an explicit export dir outside the roots refuses the boot). It opens no store and writes nothing; the seam is irrelevant to a comparison.',
+	'src/core/install/runtime_paths.ts':
+		'The runtime-path census (export_artifacts_dir): a PURE string read the writable-roots boot check and the updater COMPARE against other paths; it mkdirs, writes and deletes nothing. It cannot consume config.ops (the census must see env mutations and stay off the frozen config — its module header), so it reads the key by name.',
+	'src/config/migration_map.ts':
+		'LISTS the key as new in v7 (a name in an array; nothing resolves it).',
 };
 
 describe('test media root — RULE 7a: one reader of the export-artifacts root key', () => {
-	const readers = scannedFiles().filter((file) =>
-		/\bexportArtifactsDir\b/.test(stripComments(read(file))),
-	);
+	const readers = scannedFiles().filter((file) => readsExportKey(stripComments(read(file))));
 
 	test('the scan finds the owners (anti-vacuity)', () => {
 		for (const owner of Object.keys(EXPORT_ROOT_KEY_OWNERS)) expect(readers).toContain(owner);
+	});
+
+	test('the classifier sees BOTH spellings of a read, and not prose (planted controls)', () => {
+		// The census's own spelling — the one a field-only regex missed.
+		expect(readsExportKey(`const root = readString('${EXPORT_KEY}');`)).toBe(true);
+		expect(readsExportKey(`const root = optional("${EXPORT_KEY}") ?? fallback;`)).toBe(true);
+		expect(readsExportKey('const root = config.ops.exportArtifactsDir;')).toBe(true);
+		// A message that merely MENTIONS the key inside a sentence is no read.
+		expect(readsExportKey(`throw new Error(\`set ${EXPORT_KEY} to a directory\`);`)).toBe(false);
+		expect(readsExportKey('const exportArtifactsDirMode = 0o700;')).toBe(false);
 	});
 
 	test('nothing else reads the key', () => {
 		const strays = readers.filter((file) => EXPORT_ROOT_KEY_OWNERS[file] === undefined);
 		expect(
 			strays,
-			`These files read config.ops.exportArtifactsDir directly. Under bun test that is the INSTALLATION's export tree (only defaultExportArtifactsRoot() follows the seam). Go through openArtifactStore() instead: ${strays.join(', ')}`,
+			`These files read the export-artifacts root (config.ops.exportArtifactsDir or the raw '${EXPORT_KEY}' key) directly. Under bun test that is the INSTALLATION's export tree (only defaultExportArtifactsRoot() follows the seam). Go through openArtifactStore() instead: ${strays.join(', ')}`,
 		).toEqual([]);
 	});
 });
@@ -952,6 +1062,7 @@ async function runProbeJob(): Promise<string> {
 	});
 	const record = manager.submit('tripwire_processes_probe', async () => 'ok', {
 		lane: 'maintenance',
+		userId: -1,
 		onTerminal: () => settle(),
 	});
 	await settled;
@@ -1039,6 +1150,7 @@ describe('test media root — RULE 8: the job registry never lands in the instal
 				expect(() =>
 					manager.submit(kind, async () => 'ok', {
 						lane: 'maintenance',
+						userId: -1,
 						target,
 						onTerminal: () => {
 							terminalCalls += 1;

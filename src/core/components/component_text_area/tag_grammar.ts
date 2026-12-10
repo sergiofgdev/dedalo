@@ -37,6 +37,14 @@
 import type { StoredSectionId } from '../../concepts/locator.ts';
 import { canonicalizeStoredSectionId } from '../../concepts/section_id.ts';
 import { stripTags } from '../../resolve/html_text.ts';
+import { type MarkShape, markShape, scanMarks } from '../../resolve/tr_mark_scan.ts';
+import {
+	DRAW_SHAPE,
+	GEO_SHAPE,
+	LANG_SHAPE,
+	NOTE_SHAPE,
+	SVG_SHAPE,
+} from '../../resolve/tr_marks.ts';
 
 /** Fixed <img> widths the client requests per type (tr.js). Height is always 15. */
 export const TAG_WIDTHS = {
@@ -139,13 +147,176 @@ function decodeLabel(value: string | undefined): string {
 // Per-type anchored patterns. Each accepts an OPTIONAL trailing `-data:…:data`
 // payload so the full in-text markup parses as well as the short `?id=` form.
 const RE_TC = /^\[TC_([0-9]{1,2}:[0-9]{1,2}:[0-9]{1,2}(?:\.[0-9]{1,3})?)_TC\]$/;
-const RE_INDEX = /^\[(\/?)index-([a-z])-([0-9]{1,6})(?:-([^-]{0,22}))?(?:-data:.*:data)?\]$/;
-const RE_GEO = /^\[geo-([a-z])-([0-9]{1,6})(?:-([^-]{0,22}))?(?:-data:.*:data)?\]$/;
-const RE_PAGE = /^\[page-([a-z])-([0-9]{1,6})(?:-([^-]{0,22}))?(?:-data:.*:data)?\]$/;
-const RE_PERSON = /^\[person-([a-z])-([0-9]{0,6})-([^-]{0,22})(?:-data:.*:data)?\]$/;
-const RE_NOTE = /^\[note-([a-z])-([0-9]{1,6})(?:-([^-]{0,22}))?(?:-data:.*:data)?\]$/;
-const RE_LANG = /^\[lang-([a-z])-([0-9]{1,6})-([^-]{0,22})(?:-data:.*:data)?\]$/;
-const RE_DRAW = /^\[draw-([a-z])-([0-9]{1,6})(?:-([^-]{0,22}))?(?:-data:.*:data)?\]$/;
+/**
+ * The other per-type patterns, as data for {@link matchMarkTag}. The retired
+ * regexes (kept verbatim as the oracles in
+ * test/unit/redos_timing_proofs_core_native.test.ts) were, with `<name>`, the
+ * slash and the id width varying:
+ *   `^\[(\/?)index-([a-z])-([0-9]{1,6})(?:-([^-]{0,22}))?(?:-data:.*:data)?\]$`
+ *   `^\[person-([a-z])-([0-9]{0,6})-([^-]{0,22})(?:-data:.*:data)?\]$` (label required)
+ * The ReDoS checker timed out on them (W3 lint, G2 class: the bounded
+ * `[^-]{0,22}` blows its automaton up) and the input is unauthenticated, so
+ * they are a hand parser now — every branch of the regex is one test below.
+ */
+interface MarkTagPattern {
+	readonly name: string;
+	/** `(\/?)` after the `[` (index only): a capture of '' or '/'. */
+	readonly slash: boolean;
+	/** The id is `[0-9]{minDigits,6}`. */
+	readonly minDigits: number;
+	/** `-([^-]{0,22})` mandatory (person, lang) or optional (the rest). */
+	readonly labelRequired: boolean;
+}
+
+const MARK_INDEX: MarkTagPattern = {
+	name: 'index',
+	slash: true,
+	minDigits: 1,
+	labelRequired: false,
+};
+const MARK_GEO: MarkTagPattern = { name: 'geo', slash: false, minDigits: 1, labelRequired: false };
+const MARK_PAGE: MarkTagPattern = {
+	name: 'page',
+	slash: false,
+	minDigits: 1,
+	labelRequired: false,
+};
+const MARK_PERSON: MarkTagPattern = {
+	name: 'person',
+	slash: false,
+	minDigits: 0,
+	labelRequired: true,
+};
+const MARK_NOTE: MarkTagPattern = {
+	name: 'note',
+	slash: false,
+	minDigits: 1,
+	labelRequired: false,
+};
+const MARK_LANG: MarkTagPattern = { name: 'lang', slash: false, minDigits: 1, labelRequired: true };
+const MARK_DRAW: MarkTagPattern = {
+	name: 'draw',
+	slash: false,
+	minDigits: 1,
+	labelRequired: false,
+};
+
+/** The longest label `[^-]{0,22}` admits. */
+const MARK_LABEL_MAX = 22;
+/** What a regex `.` does not match. */
+const LINE_TERMINATORS = '\n\r\u2028\u2029';
+
+/** End of the ASCII digit run of `text` at `from`. */
+function digitRunEnd(text: string, from: number): number {
+	let index = from;
+	while (index < text.length && text.charAt(index) >= '0' && text.charAt(index) <= '9') index += 1;
+	return index;
+}
+
+/**
+ * Does `tail` from `from` read `.*:data]` to its end? The `.` run holds no
+ * line terminator; `:data]` is the literal end.
+ */
+function isDataPayloadEnd(tail: string, from: number): boolean {
+	if (tail.length - from < 6 || !tail.endsWith(':data]')) return false;
+	for (let index = from; index < tail.length - 6; index += 1) {
+		if (LINE_TERMINATORS.includes(tail.charAt(index))) return false;
+	}
+	return true;
+}
+
+/**
+ * The label of `-([^-]{0,22})…]` when a label is present: it runs to the next
+ * `-` (it cannot hold one), so it is unique — either straight up to the closing
+ * `]`, or up to a `-data:` payload. Returns undefined when no label fits.
+ */
+function presentLabel(tail: string): string | undefined {
+	if (!tail.startsWith('-')) return undefined;
+	const dash = tail.indexOf('-', 1);
+	return dash === -1 ? labelUpToClose(tail) : labelBeforeData(tail, dash);
+}
+
+/** `-<label>]`: the label runs straight to the closing `]`. */
+function labelUpToClose(tail: string): string | undefined {
+	const ok = tail.length >= 2 && tail.endsWith(']') && tail.length - 2 <= MARK_LABEL_MAX;
+	return ok ? tail.slice(1, -1) : undefined;
+}
+
+/** `-<label>-data:…:data]`: the label runs to the `-` opening the payload at `dash`. */
+function labelBeforeData(tail: string, dash: number): string | undefined {
+	const ok =
+		dash - 1 <= MARK_LABEL_MAX &&
+		tail.startsWith('-data:', dash) &&
+		isDataPayloadEnd(tail, dash + 6);
+	return ok ? tail.slice(1, dash) : undefined;
+}
+
+/**
+ * The tail after the id: `(?:-([^-]{0,22}))?(?:-data:.*:data)?\]$` (or with the
+ * label group mandatory). The regex tries the label first, so a present label
+ * wins over a bare `-data:` payload. `{ label }` on a match, else null.
+ */
+function markTagTail(tail: string, labelRequired: boolean): { label: string | undefined } | null {
+	const label = presentLabel(tail);
+	if (label !== undefined) return { label };
+	if (labelRequired) return null;
+	const bare = tail === ']' || (tail.startsWith('-data:') && isDataPayloadEnd(tail, 6));
+	return bare ? { label: undefined } : null;
+}
+
+/** The optional `/` after `[` (closing marks), when the pattern allows one. */
+function headSlash(text: string, pattern: MarkTagPattern): string {
+	return pattern.slash && text.charAt(1) === '/' ? '/' : '';
+}
+
+/** One ASCII lowercase letter (`[a-z]`). */
+function isLowerAscii(char: string): boolean {
+	return char >= 'a' && char <= 'z';
+}
+
+/** `[<slash?><name>-<state>-` at the start of `text`: the captures so far and the id start, or null. */
+function markTagHead(
+	text: string,
+	pattern: MarkTagPattern,
+): { groups: string[]; at: number } | null {
+	const slash = headSlash(text, pattern);
+	const nameAt = 1 + slash.length;
+	const stateAt = nameAt + pattern.name.length + 1;
+	const state = text.charAt(stateAt);
+	const ok =
+		text.startsWith(`[${slash}${pattern.name}-`) &&
+		isLowerAscii(state) &&
+		text.charAt(stateAt + 1) === '-';
+	if (!ok) return null;
+	return { groups: pattern.slash ? [slash, state] : [state], at: stateAt + 2 };
+}
+
+/**
+ * `pattern`'s retired regex `.exec(text)`, as the same array (whole match, then
+ * the captures; undefined for a skipped label), or null.
+ */
+function matchMarkTag(text: string, pattern: MarkTagPattern): Array<string | undefined> | null {
+	const head = markTagHead(text, pattern);
+	if (head === null) return null;
+	const idEnd = digitRunEnd(text, head.at);
+	const idLength = idEnd - head.at;
+	if (idLength < pattern.minDigits || idLength > 6) return null;
+	const tail = markTagTail(text.slice(idEnd), pattern.labelRequired);
+	if (tail === null) return null;
+	return [text, ...head.groups, text.slice(head.at, idEnd), tail.label];
+}
+
+/** Test seam: the hand parser behind each retired per-type regex (differential gate). */
+export const MARK_TAG_PATTERNS_FOR_TEST = {
+	index: MARK_INDEX,
+	geo: MARK_GEO,
+	page: MARK_PAGE,
+	person: MARK_PERSON,
+	note: MARK_NOTE,
+	lang: MARK_LANG,
+	draw: MARK_DRAW,
+} as const;
+export { matchMarkTag as matchMarkTagForTest };
 
 /**
  * Parse a decoded `?id=` value into a typed tag. Returns `{kind:'invalid'}` for
@@ -201,7 +372,7 @@ export function parseTagId(raw: string): ParsedTag {
 	}
 
 	// INDEX — display the numeric id; leading `/` marks the closing (out) tag.
-	const index = RE_INDEX.exec(text);
+	const index = matchMarkTag(text, MARK_INDEX);
 	if (index) {
 		return {
 			kind: 'sprite',
@@ -214,13 +385,13 @@ export function parseTagId(raw: string): ParsedTag {
 	}
 
 	// DRAW — inline SVG pill; display the label.
-	const draw = RE_DRAW.exec(text);
+	const draw = matchMarkTag(text, MARK_DRAW);
 	if (draw) {
 		return { kind: 'draw', state: draw[1] ?? 'n', display: decodeLabel(draw[3]) };
 	}
 
 	// GEO — display the numeric id (PHP explodes and takes the id part).
-	const geo = RE_GEO.exec(text);
+	const geo = matchMarkTag(text, MARK_GEO);
 	if (geo) {
 		return {
 			kind: 'sprite',
@@ -233,7 +404,7 @@ export function parseTagId(raw: string): ParsedTag {
 	}
 
 	// PAGE — display the numeric id.
-	const page = RE_PAGE.exec(text);
+	const page = matchMarkTag(text, MARK_PAGE);
 	if (page) {
 		return {
 			kind: 'sprite',
@@ -246,7 +417,7 @@ export function parseTagId(raw: string): ParsedTag {
 	}
 
 	// PERSON — display the label (initials); fall back to '...'. States clamp to a/b.
-	const person = RE_PERSON.exec(text);
+	const person = matchMarkTag(text, MARK_PERSON);
 	if (person) {
 		const label = decodeLabel(person[3]) || '...';
 		const state = person[1] === 'a' || person[1] === 'b' ? person[1] : 'a';
@@ -261,7 +432,7 @@ export function parseTagId(raw: string): ParsedTag {
 	}
 
 	// NOTE — display the numeric id.
-	const note = RE_NOTE.exec(text);
+	const note = matchMarkTag(text, MARK_NOTE);
 	if (note) {
 		return {
 			kind: 'sprite',
@@ -274,7 +445,7 @@ export function parseTagId(raw: string): ParsedTag {
 	}
 
 	// LANG — display the label (language name).
-	const lang = RE_LANG.exec(text);
+	const lang = matchMarkTag(text, MARK_LANG);
 	if (lang) {
 		return {
 			kind: 'sprite',
@@ -311,15 +482,27 @@ export const LOCATOR_TAG_TYPES: readonly string[] = Object.freeze([
 ]);
 
 /**
- * Per-type data-bearing marker patterns — PHP TR::get_mark_pattern($type)
- * (standalone, no id, no state; shared/class.TR.php), reduced to the one
- * capture used: the payload. `page` requires its label when data is present
- * (PHP's `(-label-data:…:data)?` group); the others make the label optional.
+ * `page` WITH its payload: `\\[page-[a-z]-[0-9]{1,6}-[^-]{0,22}-data:(.*?):data\\]`
+ * — the label is required when data is present (PHP's `(-label-data:…:data)?`
+ * group, the payload capture made mandatory).
  */
-function dataMarkerPattern(type: string): RegExp {
-	const label = type === 'page' ? '-[^-]{0,22}' : '(?:-[^-]{0,22})?';
-	return new RegExp(`\\[${type}-[a-z]-[0-9]{1,6}${label}-data:(.*?):data\\]`, 'g');
-}
+const PAGE_PAYLOAD_SHAPE = markShape({ types: ['page'], slash: 'none', tail: 'labelRequired' });
+
+/**
+ * Per-type data-bearing marker shapes — PHP TR::get_mark_pattern($type)
+ * (standalone, no id, no state; shared/class.TR.php), reduced to the one
+ * capture used: the payload. `page` requires its label when data is present;
+ * the others make the label optional. Scanned linearly (tr_mark_scan.ts,
+ * RCD-02b: the lazy `-data:(.*?):data` regex was O(n²) on every save).
+ */
+const LOCATOR_MARK_SHAPES: Readonly<Record<string, MarkShape>> = Object.freeze({
+	svg: SVG_SHAPE,
+	draw: DRAW_SHAPE,
+	geo: GEO_SHAPE,
+	page: PAGE_PAYLOAD_SHAPE,
+	note: NOTE_SHAPE,
+	lang: LANG_SHAPE,
+});
 
 /** One locator read out of a tag payload: canonical address + its other keys. */
 export interface TagLocator {
@@ -354,25 +537,34 @@ function payloadIdentity(value: Record<string, unknown>): string {
 export function extractTagLocators(text: string, tags: readonly string[]): TagLocator[] {
 	if (text === '') return [];
 	const locators: TagLocator[] = [];
-	const seen: string[] = [];
+	// A Set, not an array scan (RCX-105): `seen.includes` made the dedup O(n²)
+	// — 80k distinct svg tags in one saved text blocked the event loop ~14 s.
+	const seen = new Set<string>();
 	for (const { payload } of tagPayloadHits(text, tags)) {
 		const locator = locatorOfPayload(payload);
 		if (locator === null) continue;
 		const identity = payloadIdentity(locator);
-		if (seen.includes(identity)) continue;
-		seen.push(identity);
+		if (seen.has(identity)) continue;
+		seen.add(identity);
 		locators.push(locator);
 	}
 	return locators;
 }
 
-/** Every data payload of the locator-bearing `tags` in `text`, in document order. */
-function tagPayloadHits(text: string, tags: readonly string[]): { at: number; payload: string }[] {
+/**
+ * Every data payload of the locator-bearing `tags` in `text`, in document order.
+ * Exported for its outcome gate (tr_mark_scan_native: the regex differential).
+ */
+export function tagPayloadHits(
+	text: string,
+	tags: readonly string[],
+): { at: number; payload: string }[] {
 	const hits: { at: number; payload: string }[] = [];
 	for (const type of tags) {
-		if (!LOCATOR_TAG_TYPES.includes(type)) continue;
-		for (const match of text.matchAll(dataMarkerPattern(type))) {
-			hits.push({ at: match.index ?? 0, payload: match[1] ?? '' });
+		const shape = LOCATOR_TAG_TYPES.includes(type) ? LOCATOR_MARK_SHAPES[type] : undefined;
+		if (shape === undefined) continue;
+		for (const match of scanMarks(text, shape)) {
+			hits.push({ at: match.start, payload: match.payload ?? '' });
 		}
 	}
 	return hits.sort((left, right) => left.at - right.at);

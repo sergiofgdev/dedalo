@@ -84,6 +84,7 @@ import {
 } from '../targets/mariadb/sql_generator.ts';
 import { currentOntologyRevision } from './cache.ts';
 import { KNOWN_FORMATS, TABLE_FORMATS } from './formats.ts';
+import { globalRowWriterErrors } from './global_row_writers.ts';
 import {
 	compileGlobalTables,
 	type GlobalTableCarrier,
@@ -96,6 +97,7 @@ import {
 	type RdfCompileContext,
 	rdfLinkErrors,
 } from './rdf_compile.ts';
+import { sourceTableOwnerErrors } from './source_table_owners.ts';
 import type {
 	ColumnDef,
 	FieldPlan,
@@ -1291,6 +1293,16 @@ export async function compileElementPlan(
 			if (violation !== null) diagnostics.errors.push(violation);
 		}
 		diagnostics.errors.push(...globalTableElementErrors(sections));
+		// RCD-13: one global row, one writer per database (plan/global_row_writers.ts).
+		if (target?.kind === 'table') {
+			diagnostics.errors.push(
+				...(await globalRowWriterErrors(tree, elementTipo, target.database, sections)),
+			);
+			// RCX-056: one owner section per source table (plan/source_table_owners.ts).
+			diagnostics.errors.push(
+				...sourceTableOwnerErrors(tree, elementTipo, target.database, sections),
+			);
+		}
 	}
 	const publicationSchema = sqlTarget
 		? buildPublicationSchema(elementNode.properties, sections, diagnostics)

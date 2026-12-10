@@ -12,10 +12,15 @@
  * generalized across the jsonb columns — schema-agnostic and faithful.
  */
 
-import { MATRIX_JSONB_COLUMNS, MATRIX_TABLE_ALLOWLIST } from '../../db/matrix.ts';
+import { BULK_WRITABLE_MATRIX_TABLES, MATRIX_JSONB_COLUMNS } from '../../db/matrix.ts';
 import { sql } from '../../db/postgres.ts';
 import { ensureRecordGenerationTable } from '../../db/record_generation.ts';
 import { requiredOntologyTld } from '../../ontology/tld.ts';
+import {
+	carryPendingTaskAddresses,
+	PENDING_TASK_TABLE,
+	type PendingTaskAddressMove,
+} from '../../section_record/pending_task_store.ts';
 import type { TipoMoveItem } from './definitions.ts';
 import type { TransformRecorder } from './report.ts';
 import { scalarCount } from './sql_util.ts';
@@ -24,7 +29,7 @@ const TIPO_RE = /^[a-z]+[0-9]+$/;
 
 /** Tables that carry section_tipo + jsonb columns to rewrite (counter/TM handled apart). */
 function rewritableTables(): string[] {
-	return MATRIX_TABLE_ALLOWLIST.filter(
+	return BULK_WRITABLE_MATRIX_TABLES.filter(
 		(table) => table !== 'matrix_counter' && table !== 'matrix_counter_dd',
 	);
 }
@@ -134,7 +139,31 @@ export async function executeChangesInTipos(
 		}
 		// TM payload column too.
 		await rewriteEmbeddedTipo('matrix_time_machine', 'data', oldTipo, newTipo, recorder);
+		// 4. the Pending tasks: their store carries them (the walk above cannot).
+		await carryPendingTasks({ kind: 'tipo', oldTipo, newTipo }, oldTipo, recorder);
 	}
+}
+
+/**
+ * CARRY the Pending tasks (dd1604) through a move of record addresses: the bulk
+ * walk above holds no capability and never sees `matrix_pending_task`, so its
+ * store moves them itself, in THIS transaction (pending_task_store.ts
+ * carryPendingTaskAddresses) — a replayable obligation keeps its record's NEW
+ * address, never the old one. Dry run: counted, nothing written.
+ */
+async function carryPendingTasks(
+	move: PendingTaskAddressMove,
+	label: string,
+	recorder: TransformRecorder,
+): Promise<void> {
+	const carried = await carryPendingTaskAddresses(move, !recorder.dryRun);
+	if (carried > 0)
+		recorder.record({
+			op: 'update',
+			table: PENDING_TASK_TABLE,
+			target: label,
+			detail: `pending tasks carried (${carried})`,
+		});
 }
 
 /** `UPDATE <table> SET <column> = new WHERE <column> = old` (structural columns). */

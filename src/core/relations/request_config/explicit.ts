@@ -39,12 +39,29 @@ import {
 	relationProbeGroups,
 } from '../../search/containment.ts';
 import { sectionButtonRows } from '../../section/buttons.ts';
-import { registerSectionDataListener } from '../../section_record/save_event.ts';
+import {
+	currentDerivedGenerations,
+	memoizeDerivedReadAt,
+	registerSectionDataListener,
+} from '../../section_record/save_event.ts';
 import {
 	partitionDeepSelfDdos,
 	SQO_SOURCES_WITHOUT_SECTION_VALUE,
 	splitSelfSectionTipoEntry,
 } from './self_depth.ts';
+
+/**
+ * THE ONE ddo-mode default (RC-1 stamp, WC-2026-11-27-implicit-section-ddo-own-mode):
+ * a ddo that declares no mode carries the SECTION owner's own mode, and 'list'
+ * under any other owner — v6 class.common.php:3876 `$current_mode =
+ * ($model!=='section') ? 'list' : $mode`. Shared by the explicit builder (step 7,
+ * mode-less ddos) and the implicit list-family builder, so the two never drift.
+ * 'tm' never reaches it: every section door aliases tm→list first
+ * (WC-2026-08-14-tm-ddo-mode-retired).
+ */
+export function ownerDefaultDdoMode(context: RequestConfigContext): string {
+	return context.ownerIsSection ? context.mode : 'list';
+}
 
 /** The parsing context: who owns the config and where it lives. */
 export interface RequestConfigContext {
@@ -56,6 +73,13 @@ export interface RequestConfigContext {
 	mode: string;
 	/** True when the OWNER is a section (affects ddo mode resolution). */
 	ownerIsSection: boolean;
+	/**
+	 * Skip the STAGE-2 dd1244 preset (a section owner only): the ONTOLOGY map
+	 * alone. The caller-chain verifier's section map (caller_chain.ts
+	 * sectionMapNode, RCX-272) — a preset-built list is not reproduced there,
+	 * fail-closed (WC-2026-11-04-rqo-source-callers).
+	 */
+	withoutPreset?: boolean;
 	/**
 	 * The calling RECORD id when the caller knows it (edit/get_data flows).
 	 * Required by fixed_filter 'component_data' resolution (PHP passes the
@@ -371,6 +395,8 @@ export async function resolveHierarchySectionsFromTypes(typeIds: number[]): Prom
 	const cached = hierarchySectionsCache.get(cacheKey);
 	if (cached !== undefined) return cached;
 	if (typeIds.length === 0) return [];
+	// ontology + record data, captured before the first await (RCD-45, RCX-271)
+	const generations = currentDerivedGenerations();
 
 	const { sql } = await import('../../db/postgres.ts');
 	// Both typed forms of every probed section_id
@@ -406,7 +432,7 @@ export async function resolveHierarchySectionsFromTypes(typeIds: number[]): Prom
 	const sections = rows
 		.map((row) => row.target)
 		.filter((target): target is string => typeof target === 'string' && target !== '');
-	hierarchySectionsCache.set(cacheKey, sections);
+	memoizeDerivedReadAt(hierarchySectionsCache, cacheKey, sections, generations);
 	return sections;
 }
 
@@ -439,6 +465,7 @@ registerSectionDataListener((sectionTipo) => {
 export async function resolveOntologySections(): Promise<string[]> {
 	const cached = ontologySectionsCache.get('all');
 	if (cached !== undefined) return cached;
+	const generations = currentDerivedGenerations(); // ontology + record data (RCX-271)
 	const rows = (await sql`
 		SELECT COALESCE(data->'hierarchy53', string->'hierarchy53')->0->>'value' AS target
 		FROM matrix_ontology_main
@@ -448,7 +475,7 @@ export async function resolveOntologySections(): Promise<string[]> {
 	const sections = rows
 		.map((row) => row.target)
 		.filter((target): target is string => typeof target === 'string' && target !== '');
-	ontologySectionsCache.set('all', sections);
+	memoizeDerivedReadAt(ontologySectionsCache, 'all', sections, generations);
 	return sections;
 }
 
@@ -777,7 +804,7 @@ async function processSingleDdo(
 	// gone with the display mode itself (WC-2026-08-14-tm-ddo-mode-retired): a
 	// Time Machine ddo now arrives as 'list' and takes the ordinary path.
 	const rawMode = rawDdo.mode as string | undefined;
-	const mode = rawMode ?? (context.ownerIsSection ? context.mode : 'list');
+	const mode = rawMode ?? ownerDefaultDdoMode(context);
 
 	// step 5: label enrichment when absent.
 	const label = (rawDdo.label as string | undefined) ?? (await contextLabelOf(tipo));

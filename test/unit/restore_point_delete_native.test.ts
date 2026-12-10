@@ -25,6 +25,7 @@ import { DedaloError } from '../../src/core/errors/index.ts';
 import { getServerState, setServerState } from '../../src/core/resolve/server_state.ts';
 import { type Principal, SUPERUSER_ID } from '../../src/core/security/permissions.ts';
 import { deleteRestorePoint } from '../../src/core/update/code_restore.ts';
+import { acquireRunLockOrRefuse } from '../../src/core/update/code_update.ts';
 
 let root = '';
 let treeRoot = '';
@@ -155,6 +156,66 @@ describe('the delete door applies its gates in the order that matters', () => {
 			targetRoot: treeRoot,
 		});
 		expect(existsSync(husk)).toBe(false);
+	});
+});
+
+describe('RCX-304: a delete never runs beside a restore or an update (the run lock)', () => {
+	test('refused while the code-update run lock is held — untouched — and done once it is released', async () => {
+		const old = plant('dedalo_old', { bootable: true });
+		plant('dedalo_rollback', { bootable: true });
+		const release = acquireRunLockOrRefuse(root, '7.0.1');
+		try {
+			let thrown: unknown = null;
+			try {
+				await call('dedalo_old');
+			} catch (error) {
+				thrown = error;
+			}
+			expect((thrown as DedaloError).code).toBe('update.refused');
+			expect(String((thrown as DedaloError).publicMessage)).toContain('already running');
+			expect(existsSync(old), 'a delete under a held lock removes nothing').toBe(true);
+		} finally {
+			release();
+		}
+		await call('dedalo_old');
+		expect(existsSync(old)).toBe(false);
+	});
+
+	test('the delete releases the lock however it ends (a refusal too)', async () => {
+		plant('dedalo_rollback', { bootable: true });
+		await expect(call('dedalo_rollback')).rejects.toThrow(DedaloError);
+		acquireRunLockOrRefuse(root, '7.0.2')();
+	});
+});
+
+describe('RCX-151: the live rollback is ordered by the SWAP, never by a directory mtime', () => {
+	/** A point whose name carries its swap stamp, its directory mtime set to `mtimeS`. */
+	function plantStamped(name: string, mtimeS: number): string {
+		const dir = plant(name, { bootable: true });
+		utimesSync(dir, mtimeS, mtimeS);
+		return dir;
+	}
+
+	test('restore-then-update on a tree without .git: the tree C replaced (A) is protected, not B', async () => {
+		// A built at T1, B at T2. Restore A over B → B a point (mtime ~T2). Update A to
+		// C → A a point (mtime ~T1). The swap stamps say A became a point LAST.
+		const b = plantStamped('dedalo_7.0.1_bbbbbbb_2026-11-01T10-00-00', PLANT_EPOCH_S + 2000);
+		const a = plantStamped('dedalo_7.0.0_aaaaaaa_2026-11-02T10-00-00', PLANT_EPOCH_S + 1000);
+		await expect(call('dedalo_7.0.0_aaaaaaa_2026-11-02T10-00-00')).rejects.toThrow(DedaloError);
+		expect(existsSync(a)).toBe(true);
+		await call('dedalo_7.0.1_bbbbbbb_2026-11-01T10-00-00');
+		expect(existsSync(b)).toBe(false);
+	});
+
+	test("the sentinel's own backupDir is protected whatever the stamps say", async () => {
+		const replaced = plantStamped('dedalo_7.0.0_ccccccc_2026-10-01T10-00-00', PLANT_EPOCH_S);
+		plantStamped('dedalo_7.0.2_ddddddd_2026-11-05T10-00-00', PLANT_EPOCH_S);
+		writeFileSync(
+			join(root, 'last_code_update.json'),
+			JSON.stringify({ status: 'confirmed', backupDir: replaced }),
+		);
+		await expect(call('dedalo_7.0.0_ccccccc_2026-10-01T10-00-00')).rejects.toThrow(DedaloError);
+		expect(existsSync(replaced)).toBe(true);
 	});
 });
 

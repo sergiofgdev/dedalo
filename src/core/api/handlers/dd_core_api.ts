@@ -37,6 +37,8 @@ import {
 	isLangSlicedModel,
 	saveComponentData,
 } from '../../section/record/save_component.ts';
+import { saveRequestLang } from '../../section/record/save_request_lang.ts';
+import { type NodeConfigStamp, recordConfigStamp } from '../../section_record/machine_name_save.ts';
 import {
 	canOpenAreaPage,
 	getPermissions,
@@ -44,7 +46,12 @@ import {
 	type Principal,
 	SUPERUSER_ID,
 } from '../../security/permissions.ts';
-import { sourceComponentLevel } from '../../security/write_door.ts';
+import { declareRecordless } from '../../security/scope_ledger.ts';
+import {
+	confineLocators,
+	directReadSourceLevel,
+	searchPickAdmission,
+} from '../../security/search_element_grant.ts';
 import type { TargetSearchScope } from '../../security/writer_chain_scope.ts';
 import { getTermByLocator } from '../../ts_object/term_resolver.ts';
 import {
@@ -56,6 +63,66 @@ import type { ApiResult } from '../response.ts';
 import { relationTargetsAction } from './relation_targets.ts';
 import { normalizeTermLocators } from './section_terms.ts';
 import { admitTermLocators } from './section_terms_access.ts';
+
+/**
+ * SCALAR save echo: dispatch the model's emit-hook decorateItem on the echoed
+ * item (registry facet, no model conditional — S2-24), the same decoration the
+ * edit read applies. Without it the echo REPLACES the client's data with an
+ * undecorated item and every per-model extra silently vanishes on save — found
+ * live 2026-07-29: component_text_area's tags_persons/related_sections feed
+ * disappeared after the first save, killing the person button (and tag
+ * insertion with it) until a full reload. Relation saves reuse the full
+ * get_data pipeline, hooks included. Best effort: a decoration hiccup never
+ * fails a durable save. Hooks see door:'save_echo' and may omit edit-READ-only
+ * payload the client already holds (security_access datalist,
+ * WC-2026-11-09-security-access-save-echo-no-datalist), and the caller's
+ * principal, so a cross-record hop is scoped exactly as on the read (RCD-03).
+ * Returns the notices the decoration owes the save envelope (a refused
+ * persons owner, WC-2026-11-28-text-area-emit-persons-scoped).
+ */
+async function decorateScalarSaveEcho(
+	item: DataItem,
+	echo: {
+		model: string;
+		source: { tipo: string; section_tipo: string };
+		sectionId: number;
+		lang: string;
+		principal: Principal;
+	},
+): Promise<ApiNotice[]> {
+	try {
+		const { getEmitHook } = await import('../../components/emit_hooks.ts');
+		const hook = getEmitHook(echo.model);
+		if (hook?.decorateItem === undefined) return [];
+		const { getMatrixTableFromTipo: tableFromTipo } = await import('../../ontology/resolver.ts');
+		const { readMatrixRecord } = await import('../../db/matrix.ts');
+		const { EmissionContext } = await import('../../resolve/component_data.ts');
+		const { source, sectionId, lang } = echo;
+		const table = await tableFromTipo(source.section_tipo);
+		const record =
+			table === null ? null : await readMatrixRecord(table, source.section_tipo, sectionId);
+		if (record === null) return [];
+		const emission = new EmissionContext([item]);
+		await hook.decorateItem(item, {
+			ddo: { tipo: source.tipo, section_tipo: source.section_tipo, mode: 'edit' } as never,
+			record,
+			row: { section_tipo: source.section_tipo, section_id: sectionId },
+			model: echo.model,
+			ddoMode: 'edit',
+			ddoLang: lang,
+			defaultMode: 'edit',
+			defaultLang: lang,
+			callerTipo: source.section_tipo,
+			emission,
+			door: 'save_echo',
+			principal: echo.principal,
+		});
+		return emission.nodes.notices();
+	} catch (error) {
+		console.error('[save] emit-hook decoration of the save echo failed (echo kept bare):', error);
+		return [];
+	}
+}
 
 /** PHP safe_tipo grammar (shared/core_functions.php:2296). */
 const SAFE_TIPO = /^[a-z]{2,}[0-9]+$/;
@@ -260,8 +327,14 @@ async function deepLinkRecordInScope(
 	sectionId: unknown,
 	principal: Principal,
 ): Promise<boolean> {
-	if (typeof sectionId !== 'number' || sectionId < 1) return true;
-	if (pageModel !== 'section' && !pageModel?.startsWith('component_')) return true;
+	if (
+		typeof sectionId !== 'number' ||
+		sectionId < 1 ||
+		(pageModel !== 'section' && !pageModel?.startsWith('component_'))
+	) {
+		declareRecordless('start: a page without a record deep link');
+		return true;
+	}
 	const { principalCanAccessRecord } = await import('../../security/record_scope.ts');
 	return principalCanAccessRecord(sectionTipo, sectionId, principal);
 }
@@ -332,11 +405,16 @@ async function deepLinkNavigationSqo(options: {
  * first (PHP resolve_component_read_permission): tool_user_admin reads the
  * actor's own name/email/password/image, which most profiles grant 0 on. A
  * FIXED dataframe slot source (dd560) is bound by its main, like its write
- * (write_door.ts sourceComponentLevel, T0-4).
+ * (write_door.ts sourceComponentLevel, T0-4). A recordless search-mode build
+ * is judged on the search panel's family grant (searchElementGrant).
  */
 async function gateReadSource(source: RqoSource | undefined, principal: Principal): Promise<void> {
 	if (source?.section_tipo === undefined || source.tipo === undefined) return;
-	const level = await sourceComponentLevel(
+	// A RECORDLESS SEARCH build (mode 'search', no record id) is admitted on the
+	// search panel's family grant — the same rule that offered the field
+	// (security/search_element_grant.ts, WC-2026-12-07-search-element-grant);
+	// every record read keeps the strict check.
+	const level = await directReadSourceLevel(
 		principal,
 		source as RqoSource & { section_tipo: string; tipo: string },
 		'read.gate_a',
@@ -522,7 +600,55 @@ async function countGatedRows(
 	return { status: 200, body: ok({ total }, { requestId: context.requestId }) };
 }
 
-/** dd_core_api action handlers, keyed by action (registered in dispatch.ts). */
+/**
+ * THE SAVE ANSWER'S `config_state` (staged machine-name config plan P2/P4,
+ * WC-2026-11-04-ontology-machine-names addenda 2026-12-07): the saved record's
+ * live machine-name configuration — the ONE stamp builder
+ * (section_record/machine_name_save.ts recordConfigStamp, the same answer the
+ * edit read's `sections` entry, the tree node and the record info carry):
+ * `{defects: [{kind, components}], held}` (a canonical record also lists the
+ * `model_unresolved` the projection would hold it for), `defects: []` = complete,
+ * `held` = defects AND the node's last good dd_ontology row exists. null (the wire
+ * OMITS the key) when the record is not an ontology node / override record, the
+ * rules are not armed, or the saver lacks a read grant on a component the stamp
+ * states facts about (machine_name_save.ts principalReadsStamp — the read-door
+ * component ACL applies to the answer too). Read AFTER saveComponentData, so it states what was
+ * committed — any component of an in-scope record answers it, not only the
+ * machine-name keys, which is how the editor learns the state of a record it did
+ * not just break.
+ */
+async function savedRecordConfigState(
+	sectionTipo: string,
+	sectionId: number,
+	principal: Principal,
+): Promise<NodeConfigStamp | null> {
+	return (await recordConfigStamp(sectionTipo, sectionId, principal))?.stamp ?? null;
+}
+
+/**
+ * The save answer's `config_state` as a spreadable key: `{}` when absent (the key is
+ * OMITTED, never null). NEVER THROWS: it is read AFTER the write committed, so a
+ * failing read (a pool timeout, a reset connection) must not turn a durable save into
+ * an error envelope nor skip its activity row — the failure is logged, the key omitted
+ * (the same rule as staged_config_notices.ts drainStagedConfigNotices; gated:
+ * ontology_node_staged_config_native G6 fail-soft leg).
+ */
+async function savedRecordConfigStateKey(
+	sectionTipo: string,
+	sectionId: number,
+	principal: Principal,
+): Promise<{ config_state?: NodeConfigStamp }> {
+	try {
+		const configState = await savedRecordConfigState(sectionTipo, sectionId, principal);
+		return configState === null ? {} : { config_state: configState };
+	} catch (error) {
+		console.warn(
+			`[machine_name] config_state read failed after the committed save of ${sectionTipo}/${sectionId} — key omitted: ${error instanceof Error ? error.message : String(error)}`,
+		);
+		return {};
+	}
+}
+
 /**
  * The save echo of an `html` render-class model, rebased like the read (TODO-067):
  * the client's post-save baseline must equal what the editor holds — stored media
@@ -540,6 +666,7 @@ async function servedRichTextEcho(model: string | null, items: unknown[]): Promi
 	return (await import('../../media/web_base_src.ts')).appServedMediaItems(items);
 }
 
+/** dd_core_api action handlers, keyed by action (registered in dispatch.ts). */
 export const coreApiActions: Record<string, ActionHandler> = {
 	read: async (rqo, context) => {
 		// Permission gates BEFORE any search/DB work (PHP build_json_rows
@@ -551,6 +678,7 @@ export const coreApiActions: Record<string, ActionHandler> = {
 		// its own fixed permission (level 2), so it is resolved BEFORE the
 		// section permission gates rather than through the dd774 matrix.
 		if ((rqo.source?.model ?? '') === 'menu') {
+			declareRecordless('read: the menu (navigation structure)');
 			return await readMenu(rqo, context, principal);
 		}
 
@@ -562,6 +690,10 @@ export const coreApiActions: Record<string, ActionHandler> = {
 		if (isAreaModel(rqo.source?.model ?? '')) {
 			const areaResult = await dispatchAreaRead(rqo, principal);
 			if (areaResult !== null) {
+				// An area answers structure: the tree boot's hierarchy roots are
+				// confined by the area's writer chain (owner decision (i)), the
+				// dashboard's counts and activity by the reader's section grants.
+				declareRecordless('read: an area (structure, grant-confined)');
 				await logReadActivity(rqo, principal, context, areaResult);
 				return areaResult;
 			}
@@ -743,11 +875,16 @@ export const coreApiActions: Record<string, ActionHandler> = {
 			});
 		}
 
+		// The lang this request speaks: source.lang, or — when it names none —
+		// the request's data lang for a translatable main, lg-nolan otherwise
+		// (B10 request-lang law, owner ruling 2026-11-27 — one value for the
+		// write, the activity row and the echo below).
+		const requestLang = await saveRequestLang(source.tipo, source.lang);
 		const outcome = await saveComponentData({
 			componentTipo: source.tipo,
 			sectionTipo: source.section_tipo,
 			sectionId,
-			lang: source.lang ?? 'lg-nolan',
+			lang: requestLang,
 			changedData: dataPayload.changed_data,
 			userId: principal.userId,
 			// The actor the relation-insert read-grant gate judges — explicit, so
@@ -774,6 +911,14 @@ export const coreApiActions: Record<string, ActionHandler> = {
 		// response data below (PHP observers_data merge — the client
 		// refreshes the info widget in place).
 		const observersData: unknown[] = outcome.observersData ?? [];
+		// The record's machine-name CONFIG STATE, read AFTER the write committed
+		// (staged machine-name config plan P2): present for an armed in-scope
+		// ontology record whatever key was written, absent otherwise.
+		const configStateKey = await savedRecordConfigStateKey(
+			source.section_tipo,
+			sectionId,
+			principal,
+		);
 		// Activity audit (PHP logger 'SAVE' code 5) — never fails the save.
 		{
 			const { logActivity, hostFromClientIp } = await import('./activity_log.ts');
@@ -786,7 +931,7 @@ export const coreApiActions: Record<string, ActionHandler> = {
 				host,
 				data: {
 					msg: 'Saved component data',
-					lang: source.lang ?? 'lg-nolan',
+					lang: requestLang,
 					tipo: source.tipo,
 					table: (await getMatrixTableFromTipo(source.section_tipo)) ?? 'matrix',
 					// int, repealing the String() minting: a record address is emitted
@@ -815,7 +960,7 @@ export const coreApiActions: Record<string, ActionHandler> = {
 		// term edit repainted "فهرس Inventari Katalog …" (2026-08-03). Same
 		// predicate + effective lang as the write engine itself (isLangSlicedModel
 		// / translatable-or-iri, PHP get_element_lang).
-		const savedLang = source.lang ?? 'lg-nolan';
+		const savedLang = requestLang;
 		// The lang the echo item is STAMPED with: the slice's own lang (the
 		// instance lang a read of this component would carry — a plain
 		// non-translatable is lg-nolan whatever the request said, a
@@ -1003,59 +1148,17 @@ export const coreApiActions: Record<string, ActionHandler> = {
 					principal,
 				));
 			}
-			// SCALAR saves: dispatch the model's emit-hook decorateItem on the
-			// echoed item (registry facet, no model conditional — S2-24), the
-			// same decoration the edit read applies. Without it the echo
-			// REPLACES the client's data with an undecorated item and every
-			// per-model extra silently vanishes on save — found live 2026-07-29:
-			// component_text_area's tags_persons/related_sections feed
-			// disappeared after the first save, killing the person button (and
-			// tag insertion with it) until a full reload. Relation saves above
-			// already reuse the full get_data pipeline, hooks included. Best
-			// effort: a decoration hiccup never fails a durable save. Hooks see
-			// door:'save_echo' and may omit edit-READ-only payload the client
-			// already holds (security_access datalist,
-			// WC-2026-11-09-security-access-save-echo-no-datalist).
-			if (!isRelationSave) {
-				try {
-					const { getEmitHook } = await import('../../components/emit_hooks.ts');
-					const hook = savedModel !== null ? getEmitHook(savedModel) : undefined;
-					if (hook?.decorateItem !== undefined) {
-						const { getMatrixTableFromTipo: tableFromTipo } = await import(
-							'../../ontology/resolver.ts'
-						);
-						const { readMatrixRecord } = await import('../../db/matrix.ts');
-						const { EmissionContext } = await import('../../resolve/component_data.ts');
-						const table = await tableFromTipo(source.section_tipo);
-						const record =
-							table === null ? null : await readMatrixRecord(table, source.section_tipo, sectionId);
-						if (record !== null) {
-							const lang = echoItemLang;
-							await hook.decorateItem(savedDataItem as never, {
-								ddo: {
-									tipo: source.tipo,
-									section_tipo: source.section_tipo,
-									mode: 'edit',
-								} as never,
-								record,
-								row: { section_tipo: source.section_tipo, section_id: sectionId },
-								model: savedModel as string,
-								ddoMode: 'edit',
-								ddoLang: lang,
-								defaultMode: 'edit',
-								defaultLang: lang,
-								callerTipo: source.section_tipo,
-								emission: new EmissionContext([savedDataItem as never]),
-								door: 'save_echo',
-							});
-						}
-					}
-				} catch (error) {
-					console.error(
-						'[save] emit-hook decoration of the save echo failed (echo kept bare):',
-						error,
-					);
-				}
+			// SCALAR saves: the edit read's emit-hook decoration on the echo
+			// (decorateScalarSaveEcho — why, and the save_echo door law).
+			if (!isRelationSave && savedModel !== null) {
+				const hookNotices = await decorateScalarSaveEcho(savedDataItem as DataItem, {
+					model: savedModel,
+					source: { tipo: source.tipo as string, section_tipo: source.section_tipo as string },
+					sectionId,
+					lang: echoItemLang,
+					principal,
+				});
+				if (hookNotices.length > 0) echoNotices = [...(echoNotices ?? []), ...hookNotices];
 			}
 		}
 		// PHP observers_data merge (:1503): the same-record recomputed observer
@@ -1076,6 +1179,7 @@ export const coreApiActions: Record<string, ActionHandler> = {
 					context: savedContext,
 					data: savedData,
 					...(createdSectionId !== undefined ? { created_section_id: createdSectionId } : {}),
+					...configStateKey,
 				},
 				{ requestId: context.requestId, notices: echoNotices },
 			),
@@ -1237,8 +1341,10 @@ export const coreApiActions: Record<string, ActionHandler> = {
 		// admin included — may duplicate a non-positive section_id. SEC-05's second
 		// consequence lived here: duplicating dd128/-1 copies the whole `string`
 		// column, minting a positive-id user record carrying ROOT's Argon2 hash and
-		// root's username, and duplicate bypasses saveComponentData so dd132's
-		// `unique` check never runs.
+		// root's username. (A dd128 duplicate no longer carries any account's
+		// dd132/dd133/dd134 — duplicate_record.ts step 1d, RCD-19 — and login
+		// fails closed on a username two records hold; this gate still refuses
+		// the non-positive source outright.)
 		{
 			const { authorizeSectionRecord } = await import('../../security/write_door.ts');
 			await authorizeSectionRecord(
@@ -1311,9 +1417,6 @@ export const coreApiActions: Record<string, ActionHandler> = {
 		// required by the door), an SQO multi-delete a section target.
 		const { authorizeSectionRecord, authorizeSectionTarget } = await import(
 			'../../security/write_door.ts'
-		);
-		const { deleteSectionRecord, deleteSectionData } = await import(
-			'../../section/record/delete_record.ts'
 		);
 		// Targets: the explicit section_id, or the SQO's matched records
 		// (PHP sections::delete runs the search then deletes each row).
@@ -1390,128 +1493,21 @@ export const coreApiActions: Record<string, ActionHandler> = {
 				.filter((row) => row.section_tipo === sectionTipo)
 				.map((row) => Number(row.section_id));
 		}
-		// Int addresses (WC-2026-08-10-section-id-int-canonical).
-		const deleted: number[] = [];
-		const { logActivity, hostFromClientIp } = await import('./activity_log.ts');
-		const { getMatrixTableFromTipo: tableOf } = await import('../../ontology/resolver.ts');
-		const activityHost = hostFromClientIp(context.clientIp);
-		// HIERARCHY/ONTOLOGY registry records cascade: deleting one
-		// uninstalls its whole TLD (dd_ontology nodes + main + node
-		// records — PHP ontology::delete_main, fired before the record
-		// delete). Global-admin only, matching the structural blast radius.
-		{
-			const { ONTOLOGY_MAIN_SECTIONS, assertRegistryCascadeAllowed, deleteOntologyMain } =
-				await import('../../ontology/ontology_delete.ts');
-			if (ONTOLOGY_MAIN_SECTIONS.has(sectionTipo) && deleteMode === 'delete_record') {
-				if (!principal.isGlobalAdmin) {
-					throw new DedaloError('perm.denied', {
-						message: 'delete: ontology-main cascade requires global admin',
-						coordinates: { section_tipo: sectionTipo, operation: 'delete_ontology_main' },
-					});
-				}
-				const { deleteSectionRecord: cascadeDelete } = await import(
-					'../../section/record/delete_record.ts'
-				);
-				// HIER-REBUILD: every target's cascade is admitted BEFORE the first
-				// one runs (a protected TLD, or a TLD another registry record still
-				// declares → ontology.teardown_refused), so a multi-delete refuses
-				// whole instead of half-uninstalling (WC-2026-11-10-hierarchy-rebuild-ownership).
-				for (const targetId of targets) {
-					await assertRegistryCascadeAllowed(sectionTipo, targetId);
-				}
-				// Int addresses, matching the plain-delete echo below
-				// (WC-2026-08-10-section-id-int-canonical — String() minting repealed).
-				const cascaded: number[] = [];
-				for (const targetId of targets) {
-					const cascade = await deleteOntologyMain(sectionTipo, targetId, (st, id) =>
-						cascadeDelete(st, id, principal.userId),
-					);
-					if (!cascade.ok) {
-						throw new DedaloError('record.delete_failed', {
-							message: `delete: ontology cascade failed (${cascade.errors.join('; ')})`,
-							coordinates: { section_tipo: sectionTipo, section_id: targetId },
-						});
-					}
-					cascaded.push(targetId);
-				}
-				return { status: 200, body: ok(cascaded, { requestId: context.requestId }) };
-			}
-		}
-		// Children-exist refusal (PHP sections::delete :535-593): a delete_record
-		// on a tree/thesaurus parent that still has children is SKIPPED so its
-		// subtree is never orphaned. Bypassed by options.delete_with_children;
-		// never applies in delete_data mode. Lives HERE (the orchestrator), not
-		// the engine — the ontology-main cascade above legitimately tears down
-		// whole trees through deleteSectionRecord. Resolve the section's
-		// component_relation_children tipo ONCE (PHP get_children_tipo).
-		let relationChildrenTipo: string | null = null;
-		if (!deleteWithChildren && deleteMode === 'delete_record') {
-			const { getChildrenTipo } = await import('../../relations/children.ts');
-			relationChildrenTipo = await getChildrenTipo(sectionTipo);
-		}
-		/** Parents kept because they still have children (the notice's `not_deleted`). */
-		const skippedIds: number[] = [];
-		for (const targetId of targets) {
-			if (relationChildrenTipo !== null) {
-				// PHP reads component_relation_children->get_data() — the COMPUTED
-				// inverse getChildren(), never a stored value (:574-593). The error
-				// enumerates the child ids like PHP; the record is skipped, not
-				// deleted and not audited.
-				const { getChildren } = await import('../../relations/children.ts');
-				const children = await getChildren(targetId, sectionTipo, relationChildrenTipo);
-				if (children.length > 0) {
-					const childIds = children.map((child) => child.section_id).join(',');
-					console.warn(
-						`[delete] skipped record deletion because it has children : ${targetId} [${childIds}]`,
-					);
-					skippedIds.push(targetId);
-					continue;
-				}
-			}
-			const outcome =
-				deleteMode === 'delete_record'
-					? await deleteSectionRecord(sectionTipo, targetId, principal.userId)
-					: await deleteSectionData(sectionTipo, targetId, principal.userId);
-			deleted.push(...outcome.deleted);
-			if (outcome.deleted.length > 0) {
-				// Activity audit (PHP 'DELETE' code 4). PHP QUIRK mirrored: the
-				// delete_data logger hardcodes delete_mode 'delete_record' too.
-				await logActivity({
-					what: 'DELETE',
-					tipo: sectionTipo,
-					userId: principal.userId,
-					host: activityHost,
-					data: {
-						msg:
-							deleteMode === 'delete_record'
-								? 'DEBUG INFO section_record::delete Deleted section record and its own references. Full deleted record'
-								: 'Empty section record and children data',
-						tipo: sectionTipo,
-						table: (await tableOf(sectionTipo)) ?? 'matrix',
-						section_id: targetId,
-						delete_mode: 'delete_record',
-						section_tipo: sectionTipo,
-					},
-				});
-			}
-		}
-		// Security-cache invalidation (SEC): deleting a user or profile record can
-		// change grants/assignments in ways a per-component save never sees. Drop
-		// the affected caches so access reflects the deletion on the next request.
-		if (deleted.length > 0) {
-			const { invalidateSecurityCachesForSection } = await import('../../security/permissions.ts');
-			invalidateSecurityCachesForSection(sectionTipo);
-			// THE REVOCATION SEAM (P1-4, SEC-08). Dropping the caches is not
-			// revocation: deleting a user left the session row and its media marker
-			// untouched, so the token kept resolving and the cookie kept reading the
-			// whole media tree. `delete_data` counts too — it empties dd133, which is
-			// the same "this account is over" transition without the row removal.
-			// A no-op for every non-users section.
-			const { revokeDeletedAccountAccess } = await import('../../security/revocation.ts');
-			for (const deletedId of deleted) {
-				revokeDeletedAccountAccess(sectionTipo, deletedId, `${sectionTipo} record delete`);
-			}
-		}
+		// THE RECORD-DELETE DOOR (RCD-05, WC-2026-11-28-record-delete-one-door):
+		// the registry cascade (global admin), the children-exist refusal, the
+		// engine, the Activity row, cache invalidation and revocation — ONE
+		// orchestration shared with the MCP / agent delete tool. Int addresses
+		// (WC-2026-08-10-section-id-int-canonical).
+		const { deleteRecordsThroughDoor } = await import('../../section/record/delete_door.ts');
+		const { deleted, notDeleted: skippedIds } = await deleteRecordsThroughDoor({
+			principal,
+			sectionTipo,
+			targets,
+			mode: deleteMode,
+			deleteWithChildren,
+			clientIp: context.clientIp,
+			revocationReason: `${sectionTipo} record delete`,
+		});
 		// PHP keeps msg 'OK. Request done' even when records were skipped (its
 		// :681 errors check tests an undefined local — always false); the skip
 		// reasons travel in `errors` (PHP response->errors passthrough).
@@ -1646,6 +1642,7 @@ export const coreApiActions: Record<string, ActionHandler> = {
 				if (menuCtx !== null) toolStartContext.push(menuCtx);
 			}
 			if (toolElementContext !== null) toolStartContext.push(toolElementContext);
+			declareRecordless('start: a tool page');
 			return {
 				status: 200,
 				body: ok(
@@ -1682,6 +1679,7 @@ export const coreApiActions: Record<string, ActionHandler> = {
 				addRequestConfig: false,
 			});
 			if (menuCtx !== null) homeContext.push(menuCtx);
+			declareRecordless('start: the home menu');
 			return {
 				status: 200,
 				body: ok(
@@ -2232,7 +2230,7 @@ export const coreApiActions: Record<string, ActionHandler> = {
 		if ((await getPermissions(principal, areaTipo, areaTipo)) < 1) {
 			throw new DedaloError('perm.denied', { coordinates: { section_tipo: areaTipo } });
 		}
-		const data = await getAreaActivityMetric(areaTipo, rangeDays);
+		const data = await getAreaActivityMetric(principal, areaTipo, rangeDays);
 		return { status: 200, body: ok(data, { requestId: context.requestId }) };
 	},
 	get_ip_country: async (rqo, context) => {
@@ -2313,12 +2311,16 @@ async function resolveNonRecordSave(
 	);
 	const searchModel = await modelOf(source.tipo as string);
 	if (searchModel !== null && columnOf(searchModel) === 'relation') {
-		const searchLevel = await getPermissions(
+		// The strict (section, component) grant — or, for a pick on a recordless
+		// search build, the search panel's FAMILY grant, confined to the targets
+		// the same build's resolve_data serves (security/search_element_grant.ts
+		// searchPickAdmission, WC-2026-12-07-search-element-grant).
+		const admission = await searchPickAdmission(
 			principal,
-			source.section_tipo as string,
-			source.tipo as string,
+			source as RqoSource & { section_tipo: string; tipo: string },
+			'save.search_pick',
 		);
-		if (searchLevel < 1) {
+		if (!admission.admitted) {
 			throw new DedaloError('perm.denied', {
 				coordinates: { section_tipo: source.section_tipo ?? '', tipo: source.tipo ?? '' },
 			});
@@ -2326,10 +2328,14 @@ async function resolveNonRecordSave(
 		const { currentChipsFromPayload, mergeRelationChips, resolveRelationEcho } = await import(
 			'../../section/record/resolve_echo.ts'
 		);
-		const picked = mergeRelationChips(
+		const merged = mergeRelationChips(
 			currentChipsFromPayload((rqo.data ?? {}) as { entries?: unknown; value?: unknown }),
 			dataPayload.changed_data as Parameters<typeof mergeRelationChips>[1],
 		);
+		const picked =
+			admission.allowed === null
+				? merged
+				: (confineLocators(merged, admission.allowed) as typeof merged);
 		return await resolveRelationEcho({ rqo, principal, picked, mode: 'search' });
 	}
 	throw new DedaloError('section_id.not_an_address', {

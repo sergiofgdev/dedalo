@@ -51,10 +51,10 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
-  chmodSync,
   closeSync,
   constants as FS,
   existsSync,
+  fchmodSync,
   fstatSync,
   lstatSync,
   mkdirSync,
@@ -76,6 +76,7 @@ import { type AgentLedger, ledgerAllOrdinals, ledgerOrdinals, parseAgentLedger }
 import { INSTANCE_MARKER, type InstanceLayout, type InstanceManifest } from './layout';
 import { renderAll } from './render';
 import { SHIM_RELATIVE } from './render/agent_units';
+import { inPinnedDirectory, inPinnedParent, isUnsupportedDirectoryFlush, mkdirPinned, type PinOptions, renamePinned, syncOf } from './pinned_path';
 import { retiredName } from './remove';
 import {
   changesTheHost,
@@ -160,8 +161,13 @@ export interface ProvisionIo {
   /** `chown -h`: sets the LINK's ownership, never the target's. */
   chown(path: string, owner: string, group: string): void;
   chmod(path: string, mode: number): void;
-  /** Run a command. The argv comes from the plan; it never carries a credential VALUE. */
-  exec(argv: readonly string[]): ExecResult;
+  /**
+   * Run a command. The argv comes from the plan; it never carries a credential VALUE — and never
+   * a path under a declared tree (`assertPlanIsCoherent`, law 5): a command that works over one
+   * names it `.` and is run IN it (`inDir`), the directory reached pinned (RCX-113). A directory
+   * that cannot be reached that way is a failed command (126), never a run somewhere else.
+   */
+  exec(argv: readonly string[], inDir?: string): ExecResult;
   /**
    * Rename a tree aside (LEAD-1b: the retired agent HOME, a removed site's agent state). The
    * one way this io moves bytes; nothing is ever copied or deleted through it.
@@ -235,6 +241,8 @@ export interface CheckReport {
   readonly writes: readonly { readonly path: string; readonly disposition: string }[];
   /** Commands that would run, verbatim. An operator must read the exact argv beforehand. */
   readonly execs: readonly (readonly string[])[];
+  /** Per entry of `execs`: the directory the command runs IN (its `.`), or null. Absent = all null. */
+  readonly execDirs?: readonly (string | null)[];
   /** Files only an operator can supply. A non-empty list is a run that will not finish. */
   readonly awaiting: readonly string[];
 }
@@ -307,7 +315,12 @@ function reconcileAccess(
 }
 
 /** Run one command and turn it into an outcome. The argv is reported verbatim. */
-function runCommand(io: ProvisionIo, argv: readonly string[], succeedsOn: readonly number[] = [0]): { ok: boolean; detail: string } {
+function runCommand(
+  io: ProvisionIo,
+  argv: readonly string[],
+  succeedsOn: readonly number[] = [0],
+  inDir?: string,
+): { ok: boolean; detail: string } {
   if (!Array.isArray(argv) || argv.length === 0 || argv.some(part => typeof part !== 'string')) {
     return {
       ok: false,
@@ -316,8 +329,8 @@ function runCommand(io: ProvisionIo, argv: readonly string[], succeedsOn: readon
         'the plan, so that an operator reads the exact argv in --check before it runs as root.',
     };
   }
-  const result = io.exec(argv);
-  const spelled = argv.join(' ');
+  const result = inDir === undefined ? io.exec(argv) : io.exec(argv, inDir);
+  const spelled = inDir === undefined ? argv.join(' ') : `${argv.join(' ')} (in ${inDir})`;
   if (succeedsOn.includes(result.code)) return { ok: true, detail: spelled };
   const output = firstLines(`${result.stderr}\n${result.stdout}`);
   return { ok: false, detail: `\`${spelled}\` exited ${result.code}${output ? `: ${output}` : ''}` };
@@ -500,7 +513,7 @@ function executeOne(action: Action, io: ProvisionIo, state: RunState): ActionOut
     // on: `web_configtest` stands immediately before `web_reload`, so halting here is the
     // mechanism that makes reloading a broken configuration impossible.
     case 'exec': {
-      const result = runCommand(io, action.argv, action.succeedsOn);
+      const result = runCommand(io, action.argv, action.succeedsOn, action.in);
       if (result.ok) return { action, status: 'done', detail: result.detail };
       // A failure over a path that does not exist (a declared site's workspace the museum
       // has not created yet) is a skip, and says so; any other failure halts the run.
@@ -929,6 +942,7 @@ export function check(actions: readonly Action[]): CheckReport {
   const byKind: Record<string, number> = {};
   const writes: { path: string; disposition: string }[] = [];
   const execs: (readonly string[])[] = [];
+  const execDirs: (string | null)[] = [];
   const awaiting: string[] = [];
 
   for (const action of actions) {
@@ -946,10 +960,12 @@ export function check(actions: readonly Action[]): CheckReport {
         break;
       case 'exec':
         execs.push(action.argv);
+        execDirs.push(action.in ?? null);
         break;
       case 'group':
       case 'user':
         execs.push(action.argv);
+        execDirs.push(null);
         break;
       case 'archive':
         writes.push({ path: action.from, disposition: `archive -> ${archiveTarget(action)}` });
@@ -974,6 +990,7 @@ export function check(actions: readonly Action[]): CheckReport {
     byKind: Object.freeze(byKind),
     writes: Object.freeze(writes.map(entry => Object.freeze(entry))),
     execs: Object.freeze(execs),
+    execDirs: Object.freeze(execDirs),
     awaiting: Object.freeze(awaiting),
   });
 }
@@ -1044,13 +1061,135 @@ export function readRegularFile(path: string): string | null {
   }
 }
 
-/** Everything here is the boring implementation; the decisions are all in `apply`. */
-export function hostIo(): ProvisionIo {
+/**
+ * THE TEMPORARY BESIDE `path` (RCX-113): 128 random bits, never the pid. The provisioner is
+ * root and three of the directories it writes into are not root's (the workspaces root, every
+ * webspace: the daemon's, and the agent identities can write the first). A name their owner can
+ * compute — the pid is a small range, and readable in /proc — is a name they plant a link at.
+ */
+export function temporaryNameFor(path: string): string {
+  return join(dirname(path), `.${basename(path)}.dedalo-provision.${randomBytes(16).toString('hex')}.tmp`);
+}
+
+/**
+ * WRITE SOMEWHERE ELSE, THEN RENAME — THROUGH NOTHING THE DIRECTORY'S OWNER PLANTED (RCX-113).
+ *
+ * The temporary is opened `O_CREAT|O_EXCL|O_NOFOLLOW`: the name must not exist. A file, a link
+ * or a dangling link standing there is `EEXIST` and is never opened, never truncated, never
+ * removed (it is not ours). The old writer was `writeFileSync` (`O_CREAT|O_TRUNC`, links
+ * followed) plus `chmod` on the PATH: a link planted at the predictable name made root truncate
+ * and re-mode whatever it pointed at — /etc/shadow, a sudoers file. The mode is set on the
+ * HANDLE (`fchmod`: creation honours the umask), the bytes go through the handle, and only then
+ * is the name renamed over `path` — after an fsync of the handle, and followed by one of the
+ * directory, so neither an empty file nor a missing entry survives a power cut (a directory
+ * `mkdir` or `rename` just changed is flushed by those doors: pinned_path.ts). What the owner of the directory can still do after the
+ * exclusive create — unlink or swap OUR temporary — moves names inside a directory that is
+ * theirs anyway; no byte and no mode of root's ever lands outside the inode root created.
+ */
+export function writeFileAtomic(
+  path: string,
+  body: string,
+  mode: number,
+  temporary: string = temporaryNameFor(path),
+  sync: (fd: number) => void = syncOf(),
+): void {
+  const fd = openSync(temporary, FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL | FS.O_NOFOLLOW, mode);
+  try {
+    try {
+      fchmodSync(fd, mode);
+      writeFileSync(fd, body, { encoding: 'utf8' });
+      // The bytes reach the disk BEFORE the name does: a rename journalled ahead of its data
+      // is, after a power cut, the final name over an empty file — a vhost or a unit that is
+      // a syntax error at the next boot. A failed fsync fails the write (the temp is removed).
+      sync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temporary, path);
+  } catch (error) {
+    try {
+      unlinkSync(temporary);
+    } catch {
+      // Already gone. Nothing to clean up, and nothing to say.
+    }
+    throw error;
+  }
+  syncDirectoryOf(path, sync);
+}
+
+/**
+ * fsync the DIRECTORY a rename just changed, so the new entry survives a power cut with the
+ * bytes the file's own fsync forced. A directory that cannot be opened (`O_NOFOLLOW`: never
+ * through a link) or a filesystem that does not flush a directory handle is skipped; any other
+ * flush error (EIO) is thrown — the file is in place, but not reported durable. Under `hostIo` the path is a
+ * bare name and `.` is the PINNED parent.
+ */
+function syncDirectoryOf(path: string, sync: (fd: number) => void): void {
+  let fd: number;
+  try {
+    fd = openSync(dirname(path), FS.O_RDONLY | FS.O_DIRECTORY | FS.O_NOFOLLOW);
+  } catch {
+    return;
+  }
+  try {
+    sync(fd);
+  } catch (error) {
+    // Only "this filesystem does not flush a directory handle" is skipped; EIO is the write's failure.
+    if (!isUnsupportedDirectoryFlush(error)) throw error;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * `chmod` THAT NEVER FOLLOWS A LINK (RCX-113). `chmodSync(path)` follows one, and every caller
+ * looks first (`stat` says "a directory", "not a symlink") and sets the mode after: a directory
+ * its owner swaps for a link in between had root re-mode the link's target. So the path is
+ * OPENED `O_NOFOLLOW` (a link is ELOOP: a refusal), proved a regular file or a directory ON THE
+ * HANDLE, and the mode is set on that handle. `O_NONBLOCK`: a FIFO planted there opens at once
+ * and is then refused, instead of hanging the root CLI.
+ */
+export function chmodNoFollow(path: string, mode: number, shown: string = path): void {
+  let fd: number;
+  try {
+    fd = openSync(path, FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? 'error';
+    // ELOOP is what O_NOFOLLOW answers for a link (EMLINK on some BSDs). Anything else — a path
+    // that is gone, a table of handles that is full, a permission — is said as what it is.
+    if (code === 'ELOOP' || code === 'EMLINK') {
+      throw new Error(
+        `apply: chmod '${shown}' refused (${code}): it is a symlink. ` +
+          'A mode is only ever set on the file or directory that is really there.',
+      );
+    }
+    throw new Error(`apply: chmod '${shown}' failed (${code}): it could not be opened.`);
+  }
+  try {
+    const entry = fstatSync(fd);
+    if (!entry.isFile() && !entry.isDirectory()) {
+      throw new Error(`apply: chmod '${shown}' refused: it is neither a regular file nor a directory.`);
+    }
+    fchmodSync(fd, mode);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Everything here is the boring implementation; the decisions are all in `apply`.
+ *
+ * EVERY MUTATING DOOR REACHES ITS DIRECTORY PINNED (./pinned_path.ts, RCX-113): the parent is
+ * walked from `/` one real directory at a time and the operation uses the bare name inside it —
+ * a link the owner of an intermediate directory plants or swaps in is a refusal, never a detour.
+ * `pin` is for gates (PinOptions); production passes nothing.
+ */
+export function hostIo(pin: PinOptions = {}): ProvisionIo {
   return {
     stat: factsOf,
     readFile: readRegularFile,
     mkdir(path: string): void {
-      mkdirSync(path, { recursive: true });
+      mkdirPinned(path, pin);
     },
     /**
      * WRITE SOMEWHERE ELSE, THEN RENAME. A vhost is read by a running web server and a unit
@@ -1060,57 +1199,71 @@ export function hostIo(): ProvisionIo {
      * never readable through a wider mode than §3 allows, not even briefly.
      */
     writeFile(path: string, body: string, mode: number): void {
-      const temporary = join(dirname(path), `.${basename(path)}.dedalo-provision.${process.pid}.tmp`);
-      try {
-        writeFileSync(temporary, body, { encoding: 'utf8', mode });
-        // `writeFileSync` honours the umask on creation, so the mode is asserted explicitly.
-        chmodSync(temporary, mode);
-        renameSync(temporary, path);
-      } catch (error) {
-        try {
-          unlinkSync(temporary);
-        } catch {
-          // It may never have been created. Nothing to clean up, and nothing to say.
-        }
-        throw error;
-      }
+      inPinnedParent(path, name => writeFileAtomic(name, body, mode, undefined, syncOf(pin)), pin);
     },
     symlink(path: string, target: string): void {
-      symlinkSync(target, path);
+      inPinnedParent(path, name => symlinkSync(target, name), pin, true);
     },
     chown(path: string, owner: string, group: string): void {
       // Through `chown -h`, with the NAMES: the action carries 'www-data', and resolving
       // that to a number here would be a second place in the subsystem deciding what a group
-      // name means. `-h` keeps a served link's ownership off the release it points at.
-      const result = spawnSync('chown', ['-h', `${owner}:${group}`, path], { encoding: 'utf8' });
-      if (result.status !== 0) {
-        throw new Error(
-          `apply: chown -h ${owner}:${group} '${path}' failed (${result.status ?? 'not run'}): ` +
-            `${firstLines(result.stderr ?? '')}`,
-        );
-      }
+      // name means. `-h` keeps a served link's ownership off the release it points at. The
+      // child inherits the PINNED working directory and is handed the bare name (`./`: a name
+      // is never read as an option).
+      inPinnedParent(
+        path,
+        name => {
+          const result = spawnSync('chown', ['-h', `${owner}:${group}`, `./${name}`], { encoding: 'utf8' });
+          if (result.status !== 0) {
+            throw new Error(
+              `apply: chown -h ${owner}:${group} '${path}' failed (${result.status ?? 'not run'}): ` +
+                `${firstLines(result.stderr ?? '')}`,
+            );
+          }
+        },
+        pin,
+      );
     },
     chmod(path: string, mode: number): void {
-      chmodSync(path, mode);
+      inPinnedParent(path, name => chmodNoFollow(name, mode, path), pin);
     },
     rename(from: string, to: string): void {
-      renameSync(from, to);
+      renamePinned(from, to, pin);
     },
     unlink(path: string): void {
       // lstat first: never through a link (the plan names a file this provisioner wrote).
-      if (lstatSync(path).isSymbolicLink()) throw new Error(`apply: '${path}' is a symlink; refusing to unlink through it`);
-      unlinkSync(path);
+      inPinnedParent(
+        path,
+        name => {
+          if (lstatSync(name).isSymbolicLink()) throw new Error(`apply: '${path}' is a symlink; refusing to unlink through it`);
+          unlinkSync(name);
+        },
+        pin,
+        true,
+      );
     },
-    exec(argv: readonly string[]): ExecResult {
+    exec(argv: readonly string[], inDir?: string): ExecResult {
       const [command, ...args] = argv;
-      const result = spawnSync(command as string, args, { encoding: 'utf8' });
-      return Object.freeze({
-        // A command that could not be spawned at all reports no status; 127 is the shell's
-        // own "not found", which is what an operator will recognise in the report.
-        code: result.status ?? 127,
-        stdout: result.stdout ?? '',
-        stderr: result.stderr ?? (result.error ? String(result.error.message) : ''),
-      });
+      const run = (): ExecResult => {
+        const result = spawnSync(command as string, args, { encoding: 'utf8' });
+        return Object.freeze({
+          // A command that could not be spawned at all reports no status; 127 is the shell's
+          // own "not found", which is what an operator will recognise in the report.
+          code: result.status ?? 127,
+          stdout: result.stdout ?? '',
+          stderr: result.stderr ?? (result.error ? String(result.error.message) : ''),
+        });
+      };
+      if (inDir === undefined) return run();
+      // IN a directory: reached pinned, and the child inherits that working directory — the
+      // command's `.` is the inode walked to, whatever its path names by now. A directory that
+      // cannot be reached that way (a link on the way, absent) is a command that did not run:
+      // 126, the shell's "found but cannot be run", with the refusal as its message.
+      try {
+        return inPinnedDirectory(inDir, run, pin);
+      } catch (error) {
+        return Object.freeze({ code: 126, stdout: '', stderr: error instanceof Error ? error.message : String(error) });
+      }
     },
     mintToken(bytes: number, encoding: 'base64url'): string {
       return randomBytes(bytes).toString(encoding);

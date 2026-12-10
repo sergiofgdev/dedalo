@@ -6,6 +6,7 @@
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { trimEndChars } from '../../core/concepts/linear_text.ts';
 import type { CatalogEntry, CatalogGet } from '../catalog_types.ts';
 import { privateDir, projectRoot, readEnv } from '../env.ts';
 
@@ -225,7 +226,7 @@ export function parseMediaWebBase(raw: string): string {
 		if (value.split('/').some((segment) => segment === '..' || segment === '.')) {
 			return refuse('holds a "." or ".." path segment');
 		}
-		const path = value.replace(/\/+$/, '');
+		const path = trimEndChars(value, '/');
 		return path === '' ? refuse('is the bare root') : path;
 	}
 	if (!/^https?:\/\//i.test(value)) {
@@ -248,7 +249,7 @@ export function parseMediaWebBase(raw: string): string {
 	) {
 		return refuse('holds a "." or ".." path segment');
 	}
-	return value.replace(/\/+$/, '');
+	return trimEndChars(value, '/');
 }
 
 export const MEDIA_KEYS = {
@@ -487,11 +488,14 @@ DEDALO_AV_FOLDER="/av"
 		type: 'string',
 		scope: 'operator',
 		default: 'jpg',
+		choices: ['jpg', 'jpeg', 'png', 'webp'],
 		heading: 'Audiovisual',
 		typeLabel: 'string',
 		doc: `This parameter defines the type of the image file used to create the posterframe of the audiovisual files.
 
 The posterframe is the image that will show before load the audiovisual files and identify it. This parameter define the type of this image. By default Dédalo use jpg standard to create the posterframe.
+
+Allowed values: \`jpg\`, \`jpeg\`, \`png\`, \`webp\` (case-insensitive) — raster images a browser shows as an inert picture, never a document. Any other value stops the server at start, naming this key.
 
 \`\`\`bash
 DEDALO_AV_POSTERFRAME_EXTENSION="jpg"
@@ -632,20 +636,6 @@ same region, so the map opens already framed on it.
 
 \`\`\`bash
 DEDALO_GEO_DEFAULT_ZOOM="2"
-\`\`\``,
-	},
-	DEDALO_GEO_PROVIDER: {
-		type: 'string',
-		scope: 'operator',
-		default: 'VARIOUS',
-		heading: 'Georeferencing variables',
-		typeLabel: 'string',
-		doc: `This parameter defines the tile maps provider to be used.
-
-The param can be change the provider to specific configurations, for ex, if you want to use the ancient roman map and the actual OSM map you can use the "NUMISDATA" provider that include both maps. values supported: OSM | ARCGIS | GOOGLE | VARIOUS | ARCGIS | NUMISDATA
-
-\`\`\`bash
-DEDALO_GEO_PROVIDER="VARIOUS"
 \`\`\``,
 	},
 	DEDALO_HTML_FILES_FOLDER: {
@@ -1576,7 +1566,7 @@ The limit is enforced at three points, and it is a ceiling on the FILE, not on o
 
 A transfer refused for size is QUARANTINED, never deleted: the parts already received stay on disk under a rejection marker, and are released by cancelling the upload or by the ordinary 24 h sweep of staged files.
 
-By default the limit is 2 GB (\`2147483648\`). Raise it for collections of long, high-resolution video — and remember that the web server in front of Dédalo has a limit of its own (\`client_max_body_size\` in nginx, \`LimitRequestBody\` in Apache) which must be at least as large, or the upload dies before it reaches the engine. Splitting the file into chunks (DEDALO_UPLOAD_SERVICE_CHUNK_FILES) is what keeps a single request small; it does not raise this ceiling.
+By default the limit is 2 GB (\`2147483648\`). Raise it for collections of long, high-resolution video. The web server in front of Dédalo limits each upload REQUEST, not the file: the client sends a file in chunks (DEDALO_UPLOAD_SERVICE_CHUNK_FILES), and the shipped sites allow one chunk up to \`SERVER_MAX_BODY_BYTES\` plus headroom. Chunking is what keeps a single request small; it does not raise this ceiling.
 
 \`\`\`bash
 DEDALO_UPLOAD_MAX_SIZE_BYTES=2147483648

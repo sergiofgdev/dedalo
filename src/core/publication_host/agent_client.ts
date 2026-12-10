@@ -42,8 +42,10 @@
  * registry, secrets, the live proof) leaves it unread.
  */
 
+import { config } from '../../config/config.ts';
 import type { DedaloError } from '../errors/index.ts';
 import type { PublicationHostServer } from '../media/publication_host_rules.ts';
+import { pairCommand } from './pair_command.ts';
 import { publicationHostFingerprint, publicationHostFingerprintMatches } from './pairing.ts';
 import {
 	getHost,
@@ -52,6 +54,7 @@ import {
 	RESERVED_HOST_PREFIX,
 	RegistryError,
 } from './registry.ts';
+import { ANY_RELEASE_ID } from './release_id.ts';
 import { readHostToken, SecretError } from './secrets.ts';
 import {
 	AGENT_QUERY_GRAMMAR,
@@ -105,14 +108,29 @@ export interface MediaProbe {
 	read_only: boolean | null;
 	pub_readable: boolean | null;
 	/**
-	 * Every directory from the media root down to `.publication/pub` grants o+x, so the web
-	 * server's own user can stat a marker (Rule B) and traverse to a file. `false`: a dir is
-	 * dark to the web server and EVERY published file 404s (the agent adds a problems[] line
-	 * naming it); `null`: not measured (mode `none`, root absent). Required: no compat with an
-	 * agent that predates it (PUBLICATION_HOST_SPEC §6, the `served_apis` precedent).
+	 * The web server's account (`web_account`) may SEARCH every directory from `/` down to
+	 * `.publication/pub`, so it can stat a marker (Rule B) and traverse to a file — the kernel's
+	 * discretionary answer computed by the agent from each level's owner, group, mode and access
+	 * list and the account's groups (host_agent `src/media/web_access.ts`; C10). `false`: a level
+	 * refuses it and EVERY published file 404s (the agent adds a problems[] line naming the level
+	 * and the setfacl that grants it); `null`: not measured (mode `none`, root absent, or a fact
+	 * could not be read — said in problems[]). Required: no compat with an agent that predates it
+	 * (PUBLICATION_HOST_SPEC §6, the `served_apis` precedent).
 	 */
 	web_traversable: boolean | null;
+	/** The account `web_traversable` was judged for (www-data, apache, nginx); `null`: not measured. Required. */
+	web_account: string | null;
 	pub_markers: number | null;
+	/**
+	 * `<root>/.publication` is a directory, and the root is on another device than its parent
+	 * directory (a filesystem is mounted there). The two facts host_status.ts tells "nothing was
+	 * published yet" from "the shared export is not mounted / media.root is wrong" by: zero
+	 * markers is what both answer, and only the work system knows whether it has published
+	 * (WC-2026-11-30-publication-host-markers-expected). `null`: not measured. Required, as
+	 * `web_traversable` is: no compat with an agent that predates them.
+	 */
+	publication_dir: boolean | null;
+	own_filesystem: boolean | null;
 	problems: string[];
 }
 
@@ -189,8 +207,11 @@ export interface RulesMapApplied {
 	reloaded: true;
 }
 
-/** A release id `<version>_<digest7>` (spec §3); host_status shapes agent-reported ids by it. */
-export const AGENT_RELEASE_ID = /^\d+(\.\d+){1,3}_[0-9a-f]{7}$/;
+/**
+ * A release id of EITHER kind (release_id.ts: a verified `<version>_<digest7>`, or the marked
+ * `<version>_<digest7>-unreleased`); host_status shapes agent-reported ids by it.
+ */
+export const AGENT_RELEASE_ID = ANY_RELEASE_ID;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 /**
  * The agent's actor rule (1-200, no control characters) narrowed to what an HTTP header
@@ -285,7 +306,11 @@ function assertInstallRequest(
 	assertApi(name, 'release.install', api);
 	assertActor(name, 'release.install', actor);
 	if (!AGENT_RELEASE_ID.test(releaseId)) {
-		throw refuse(name, 'release.install', 'the release id must be <version>_<digest7>');
+		throw refuse(
+			name,
+			'release.install',
+			'the release id must be <version>_<digest7> or <version>_<digest7>-unreleased',
+		);
 	}
 	if (!SHA256_HEX.test(sha256))
 		throw refuse(name, 'release.install', 'the bundle sha256 must be 64 lowercase hex');
@@ -349,15 +374,11 @@ function readToken(host: PublicationHostRecord): string | null {
 	}
 }
 
-/** The operator's pair command, as documented (docs/install/publication_host.md): run as the
- * owner of <private>, never root — the CLI refuses any other uid. */
-const REPAIR_COMMAND = 'sudo -u <engine user> bun run dedalo:pair-publication-host';
-
 function requireToken(host: PublicationHostRecord): string {
 	const token = readToken(host);
 	if (token === null) {
 		console.error(
-			`[publication_host] host '${host.name}' has no token file; re-pair it, as the user that runs Dédalo (never root): ${REPAIR_COMMAND} replace ${host.name} …`,
+			`[publication_host] host '${host.name}' has no token file; re-pair it, as the user that runs Dédalo (never root): ${pairCommand()} replace ${host.name} …`,
 		);
 		throw hostError('publication_host.unconfigured', host.name, {
 			message: `publication host '${host.name}' has no token`,
@@ -375,7 +396,7 @@ function pairingRefused(host: PublicationHostRecord, why: string, local = false)
 	// registered host to `replace`, so the line says what to do with the artifacts instead.
 	const repair = host.name.startsWith(RESERVED_HOST_PREFIX)
 		? "This was the proof of a NEW pairing (nothing was registered): carry the agent's current artifacts (or a new sealed package) and pair again."
-		: `Re-pair the host from the agent artifacts, as the user that runs Dédalo (never root): ${REPAIR_COMMAND} replace ${host.name} …`;
+		: `Re-pair the host from the agent artifacts, as the user that runs Dédalo (never root): ${pairCommand()} replace ${host.name} …`;
 	console.error(
 		`[publication_host] PAIRING REFUSED for host '${host.name}': ${why}. Nothing carrying the bearer was sent on this proof. ${repair}`,
 	);
@@ -563,17 +584,24 @@ function isProbeHead(value: Record<string, unknown>): boolean {
 	);
 }
 
+/** The tree facts: read-only, `pub/` readable, the marker count. */
 function isProbeTail(value: Record<string, unknown>): boolean {
 	return (
 		isNullableBoolean(value.read_only) &&
 		isNullableBoolean(value.pub_readable) &&
-		isNullableBoolean(value.web_traversable) &&
+		isNullableBoolean(value.publication_dir) &&
+		isNullableBoolean(value.own_filesystem) &&
 		isNullableCount(value.pub_markers)
 	);
 }
 
+/** The web server's access: whether its account passes, and which account. */
+function isProbeWebAccess(value: Record<string, unknown>): boolean {
+	return isNullableBoolean(value.web_traversable) && isNullableString(value.web_account);
+}
+
 export function isMediaProbe(value: unknown): value is MediaProbe {
-	return isRecord(value) && isProbeHead(value) && isProbeTail(value);
+	return isRecord(value) && isProbeHead(value) && isProbeTail(value) && isProbeWebAccess(value);
 }
 
 function isApiSlot(value: unknown): boolean {
@@ -1064,25 +1092,125 @@ export function parseMediaManifestPage(
 	};
 }
 
-/** Follows `next` to the end. A repeated cursor is refused: a looping agent never hangs a reconcile. */
+/**
+ * The ceilings of one manifest walk (RCX-077). The manifest is held in the WORK server's
+ * heap and an agent is not trusted to end it (PUBLICATION_HOST_SPEC §2.6: a compromised
+ * publication host must not compromise the work host) — so the walk stops, typed, past any
+ * of: `maxEntries` entries + irregular paths, `maxChars` path + checksum characters in all,
+ * or `maxPages` pages (an agent paging empty pages with fresh cursors holds no entries but
+ * never ends). An honest agent's non-last page lists exactly the asked limit, so
+ * pages ≤ ⌈entries / limit⌉ + 1.
+ */
+export interface MediaManifestBounds {
+	readonly maxEntries: number;
+	readonly maxChars: number;
+	readonly maxPages: number;
+}
+
+/** The operator ceilings a walk's bounds derive from (the `config.ops` keys). */
+export interface MediaManifestCeilings {
+	readonly mediaManifestMaxEntries: number;
+	readonly mediaManifestMaxChars: number;
+}
+
+/**
+ * The operator's ceilings (DEDALO_PUBLICATION_MEDIA_MANIFEST_MAX_ENTRIES / _MAX_CHARS) as
+ * walk bounds. `ceilings` defaults to `config.ops`; a gate passes its own so it proves the
+ * derivation without reading the host's settings.
+ */
+export function mediaManifestBounds(
+	ceilings: MediaManifestCeilings = config.ops,
+): MediaManifestBounds {
+	const maxEntries = ceilings.mediaManifestMaxEntries;
+	return {
+		maxEntries,
+		maxChars: ceilings.mediaManifestMaxChars,
+		maxPages: Math.ceil(maxEntries / MEDIA_MANIFEST_PAGE_LIMIT) + 1,
+	};
+}
+
+interface ManifestTally {
+	pages: number;
+	entries: number;
+	chars: number;
+}
+
+/** The first ceiling the tally is past, or null. */
+function overBound(tally: ManifestTally, bounds: MediaManifestBounds): string | null {
+	if (tally.pages > bounds.maxPages) return `more than ${bounds.maxPages} pages`;
+	if (tally.entries > bounds.maxEntries) return `more than ${bounds.maxEntries} entries`;
+	if (tally.chars > bounds.maxChars) return `more than ${bounds.maxChars} path characters`;
+	return null;
+}
+
+/** Count one page in; past a ceiling → publication_host.failed naming the bound. */
+function tallyPage(
+	tally: ManifestTally,
+	page: MediaManifestPage,
+	bounds: MediaManifestBounds,
+	hostName: string,
+): void {
+	tally.pages += 1;
+	tally.entries += page.entries.length + page.irregular.length;
+	for (const entry of page.entries) tally.chars += entry.path.length + entry.sha256.length;
+	for (const path of page.irregular) tally.chars += path.length;
+	const over = overBound(tally, bounds);
+	if (over !== null)
+		throw manifestFailure(hostName, `the manifest holds ${over} — not read further`);
+}
+
+/**
+ * Walks the pages, handing each to `onPage` (true = stop here). A repeated cursor is
+ * refused (a looping agent never hangs a reconcile), and so is a walk past its bounds.
+ */
+export async function walkMediaManifest(
+	fetchPage: (cursor: string | null) => Promise<MediaManifestPage>,
+	onPage: (page: MediaManifestPage) => boolean,
+	hostName: string = UNNAMED_HOST,
+	bounds: MediaManifestBounds = mediaManifestBounds(),
+): Promise<void> {
+	const tally: ManifestTally = { pages: 0, entries: 0, chars: 0 };
+	const seen = new Set<string>();
+	let page = await fetchPage(null);
+	tallyPage(tally, page, bounds, hostName);
+	while (!onPage(page) && page.next !== null) {
+		if (seen.has(page.next))
+			throw manifestFailure(hostName, `cursor ${JSON.stringify(page.next)} repeated`);
+		seen.add(page.next);
+		page = await fetchPage(page.next);
+		tallyPage(tally, page, bounds, hostName);
+	}
+}
+
+/** Appends `items` to `into` element by element (no spread — see collectMediaManifest). */
+function appendAll<T>(into: T[], items: readonly T[]): void {
+	for (const item of items) into.push(item);
+}
+
+/** Follows `next` to the end, within the walk's bounds; markers from the first page. */
 export async function collectMediaManifest(
 	fetchPage: (cursor: string | null) => Promise<MediaManifestPage>,
 	hostName: string = UNNAMED_HOST,
+	bounds: MediaManifestBounds = mediaManifestBounds(),
 ): Promise<MediaManifest> {
-	const first = await fetchPage(null);
-	const entries = [...first.entries];
-	const irregular = [...first.irregular];
-	const seen = new Set<string>();
-	let next = first.next;
-	while (next !== null) {
-		if (seen.has(next)) throw manifestFailure(hostName, `cursor ${JSON.stringify(next)} repeated`);
-		seen.add(next);
-		const page = await fetchPage(next);
-		entries.push(...page.entries);
-		irregular.push(...page.irregular);
-		next = page.next;
-	}
-	return { entries, irregular, markers: first.markers };
+	const manifest: MediaManifest = { entries: [], irregular: [], markers: [] };
+	let first = true;
+	await walkMediaManifest(
+		fetchPage,
+		(page) => {
+			if (first) manifest.markers = page.markers;
+			first = false;
+			// a LOOP, never push(...page.x): a spread is one call argument per element,
+			// and a page within an operator's raised bounds can pass Bun's argument
+			// limit (~1M) — a RangeError instead of the walk's typed refusal
+			appendAll(manifest.entries, page.entries);
+			appendAll(manifest.irregular, page.irregular);
+			return false;
+		},
+		hostName,
+		bounds,
+	);
+	return manifest;
 }
 
 function manifestCommand(cursor: string | null, limit = MEDIA_MANIFEST_PAGE_LIMIT): Command {
@@ -1108,10 +1236,38 @@ export async function hostMediaMarkers(name: string): Promise<string[]> {
 	return parseMediaManifestPage(answer.body, true, host.name).markers;
 }
 
-export async function hostMediaManifest(name: string): Promise<MediaManifest> {
-	const host = requireHost(name);
-	return collectMediaManifest(async (cursor) => {
+function manifestPages(host: ReturnType<typeof requireHost>) {
+	return async (cursor: string | null): Promise<MediaManifestPage> => {
 		const answer = await readCall(host, manifestCommand(cursor));
 		return parseMediaManifestPage(answer.body, cursor === null, host.name);
-	}, host.name);
+	};
+}
+
+export async function hostMediaManifest(name: string): Promise<MediaManifest> {
+	const host = requireHost(name);
+	return collectMediaManifest(manifestPages(host), host.name);
+}
+
+/**
+ * Whether the agent's manifest lists `path` — paged only until it is found (RCX-077: the
+ * panel probe asked this of the WHOLE manifest, held in memory, to test one path).
+ * `bounds` defaults to the operator's; a gate narrows them to reach a bound in a few pages.
+ */
+export async function hostMediaManifestHolds(
+	name: string,
+	path: string,
+	bounds: MediaManifestBounds = mediaManifestBounds(),
+): Promise<boolean> {
+	const host = requireHost(name);
+	let held = false;
+	await walkMediaManifest(
+		manifestPages(host),
+		(page) => {
+			held = page.entries.some((entry) => entry.path === path);
+			return held;
+		},
+		host.name,
+		bounds,
+	);
+	return held;
 }

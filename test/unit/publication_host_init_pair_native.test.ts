@@ -23,6 +23,8 @@ import { tmpdir, userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
 	initExec,
+	PAIR_RUNUSER,
+	PAIR_SETSID,
 	provisionSpawner,
 	type SyncSpawner,
 } from '../../publication/host_agent/src/exec.ts';
@@ -54,9 +56,9 @@ const hits: string[] = [];
 const spawner: SyncSpawner = {
 	run(argv, options) {
 		expect(argv.slice(0, RUNUSER_PREFIX)).toEqual([
-			'setsid',
+			PAIR_SETSID,
 			'--wait',
-			'runuser',
+			PAIR_RUNUSER,
 			'-u',
 			userInfo().username,
 			'--',
@@ -199,8 +201,24 @@ describe('init B5 against the real pairing command', () => {
 		for (const hit of agentHits) expect(hit).toBe('GET /publication/host_agent/health nobearer');
 	});
 
-	test('a second add is the replace decision; replace then succeeds', () => {
+	test('a second add of THIS agent is "paired" — nothing to do, nothing written (a host paired by hand, re-run)', () => {
+		// Measured, C5 baseline (Ubuntu 24.04 F7, Debian 13 F8): init planned the pairing again on a
+		// host already paired and failed. The work system now says it holds this very agent.
 		expect(pairOneMachine(invocation(NAME), layout, ports()).kind).toBe('done');
+		const before = readFileSync(join(privateRoot, 'publication_hosts.json'), 'utf8');
+		const again = pairOneMachine(invocation(NAME), layout, ports());
+		expect(again.kind, JSON.stringify(again)).toBe('paired');
+		expectNoToken(again);
+		expect(readFileSync(join(privateRoot, 'publication_hosts.json'), 'utf8')).toBe(before);
+	});
+
+	test('a second add of a name ANOTHER agent holds is the replace decision; replace then succeeds', () => {
+		expect(pairOneMachine(invocation(NAME), layout, ports()).kind).toBe('done');
+		// The name now belongs to another agent: same name, another fingerprint.
+		const path = join(privateRoot, 'publication_hosts.json');
+		const held = JSON.parse(readFileSync(path, 'utf8')) as { hosts: { fingerprint: string }[] };
+		(held.hosts[0] as { fingerprint: string }).fingerprint = 'e'.repeat(64);
+		writeFileSync(path, JSON.stringify(held));
 		const again = pairOneMachine(invocation(NAME), layout, ports());
 		expect(again.kind === 'decision' ? again.id : again.kind, JSON.stringify(again)).toBe(
 			'replace',

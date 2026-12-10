@@ -15,10 +15,10 @@
  *   - text fragments read `[page-n-X]` markers, and so can say WHICH PAGE a hit
  *     falls on. The column is a parameter, because a publication decides which
  *     column holds its long text.
- *   - AV fragments read `[tc-in-out]` timecode markers, and so can turn a hit
- *     into a MEDIA WINDOW (`…/video.mp4?vbegin=…&vend=…`). There is deliberately
- *     no `column` parameter: the source column and the media table it joins are
- *     server config (the AV_* keys), not a client's to choose.
+ *   - AV fragments read `[TC_…_TC]` timecode marks (utils/timecode.ts), and so can
+ *     turn a hit's excerpt into a MEDIA WINDOW (`…/video.mp4?vbegin=…&vend=…`). There is deliberately
+ *     no `column` parameter: the transcription and media columns, and the interview →
+ *     tape relation, are server config (the AV_* keys), not a client's to choose.
  *
  * Neither route paginates — every extracted fragment is returned inline. What
  * bounds them instead is extraction itself: max terms, max term length, and a

@@ -44,10 +44,12 @@ import {
 	unlinkSync,
 	writeFileSync,
 } from 'node:fs';
+import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { config } from '../../config/config.ts';
 import { privateDir, readEnv } from '../../config/env.ts';
 import { readString } from '../../config/readers.ts';
+import { trimChars, trimEndChars } from '../concepts/linear_text.ts';
 import { getServerState } from '../resolve/server_state.ts';
 import {
 	imageEnvelopePcre,
@@ -242,6 +244,38 @@ export function mediaTreeUnreachableReason(): string | null {
 }
 
 /**
+ * THIS work system's marker store, as facts for the publication hosts panel (review
+ * febefad040 F3): is `<media>/.publication` there, and how many records are published (the
+ * regular files of `pub/`, which media_index.ts owns — READ here, never written). A shared
+ * publication host reads this very store through its mount, so these are what it must be
+ * seeing: a host that counts no marker while this counts some has no export mounted (or the
+ * wrong media root), which the host alone cannot tell from "nothing was published yet"
+ * (publication_host/host_status.ts emptyStoreCheck).
+ *
+ * `markers`: 0 when `pub/` is not there (its one writer makes it with the first marker); null
+ * when it is there and cannot be listed — "nothing published" is then not ours to say. An unset
+ * media root has no store and no markers. The RAW root, as mediaTreeUnreachableReason reads it:
+ * a read-only probe, answerable while the test-media guard is armed.
+ */
+export async function markerStoreFacts(): Promise<{ present: boolean; markers: number | null }> {
+	const root =
+		pathOverridesForTests !== null ? pathOverridesForTests.mediaRoot : config.media.rootPath;
+	if (root === null) return { present: false, markers: 0 };
+	const base = join(root, '.publication');
+	const present = await stat(base).then(
+		(found) => found.isDirectory(),
+		() => false,
+	);
+	try {
+		const entries = await readdir(join(base, 'pub'), { withFileTypes: true });
+		return { present, markers: entries.filter((entry) => entry.isFile()).length };
+	} catch (error) {
+		const absent = ABSENT_ROOT_ERRNOS.has((error as NodeJS.ErrnoException).code ?? '');
+		return { present, markers: absent ? 0 : null };
+	}
+}
+
+/**
  * The errnos that mean THERE IS NOTHING AT THAT PATH — see the closed-list paragraph in
  * `mediaTreeUnreachableReason`. Anything not listed is a root that may exist and be
  * served, and must reach the throwing path.
@@ -396,7 +430,7 @@ export function resolveModeSource(): string {
  */
 export function getDefaultPublicQualities(): string[] {
 	const media = config.media;
-	const folder = (value: string): string => value.replace(/^\/+|\/+$/g, '');
+	const folder = (value: string): string => trimChars(value, '/');
 	const webFolder = folder(readString('DEDALO_IMAGE_WEB_FOLDER'));
 	return [
 		`${folder(media.av.folder)}/${media.av.defaultQuality}`,
@@ -473,7 +507,7 @@ function masterQualitiesFolded(): ReadonlySet<string> {
 
 /** Whether a BARE quality tier name is an archival master (any letter case). */
 export function isMasterQuality(quality: string): boolean {
-	return masterQualitiesFolded().has(quality.replace(/^\/+|\/+$/g, '').toLowerCase());
+	return masterQualitiesFolded().has(trimChars(quality, '/').toLowerCase());
 }
 
 /**
@@ -486,7 +520,7 @@ export function filterPublicQualities(configured: readonly string[]): string[] {
 
 	const qualities: string[] = [];
 	for (const raw of configured) {
-		const quality = String(raw).replace(/^\/+|\/+$/g, '');
+		const quality = trimChars(String(raw), '/');
 		if (quality === '' || quality.includes('..') || !QUALITY_REGEX.test(quality)) {
 			console.error(`[media_protection] refused invalid public media quality: ${String(raw)}`);
 			continue;
@@ -736,7 +770,7 @@ export function buildHtaccess(
 	qualities: string[] = [],
 	addons: string[] = [],
 ): string {
-	const root = (mediaRoot() ?? '').replace(/\/+$/, '');
+	const root = trimEndChars(mediaRoot() ?? '', '/');
 	const hash = getConfigHash(mode, qualities, addons);
 
 	const lines: string[] = [
@@ -805,7 +839,7 @@ export function buildHtaccess(
  * and rule A fails closed for everyone.
  */
 export function buildNginxConf(mode: RuleMode, qualities: string[] = []): string {
-	const root = (mediaRoot() ?? '').replace(/\/+$/, '');
+	const root = trimEndChars(mediaRoot() ?? '', '/');
 	const url = `/dedalo/${config.mediaDir}`;
 	const hash = getConfigHash(mode, qualities, []);
 
@@ -1128,6 +1162,19 @@ function writeRuleArtifacts(
 		}
 		writeFileSync(artifact.path, artifact.text);
 	}
+}
+
+/**
+ * The config-hash each nginx artifact must carry for the CURRENT config — the
+ * server-scope rules (null with the gate off: no expected content) and the map.
+ * The served-copy check (served_rule_copies.ts, RCX-087) judges the root-owned
+ * copies nginx includes by these, as getRulesStatus judges the engine's own files.
+ */
+export function expectedNginxRuleHashes(): { server: string | null; map: string } {
+	const mode = resolveMediaAccessMode();
+	if (mode === false) return { server: null, map: nginxMapConfigHash() };
+	const qualities = mode === 'publication' ? getPublicQualities() : [];
+	return { server: getConfigHash(mode, qualities, []), map: nginxMapConfigHash() };
 }
 
 /** Read-only inspection of the generated files against the current config, for the

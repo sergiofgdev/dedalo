@@ -29,17 +29,18 @@
  * reads before choosing arguments.
  */
 
-import { z } from 'zod';
-import { dbNames } from '../config';
+import { ZodError, z } from 'zod';
+import { dbNames, isDevelopment } from '../config';
 import { assertKnownDb } from '../db/pool';
 import { listRecords, getRecord } from '../services/records.service';
+import { servedNotices } from '../services/resolve.service';
 import { fulltextSearch, textFragments, avFragments } from '../services/search.service';
 import { listTables, getTable } from '../services/schema.service';
 import { getAvIndexationFragment } from '../services/av-indexation.service';
 import { parseSort } from '../utils/query-params';
 import type { FilterCondition } from '../utils/query-params';
-import { ValidationError } from '../errors';
-import { DEFAULT_TABLE, DEFAULT_COLUMN, DEFAULT_LIMIT, DEFAULT_MAX_CHARACTERS, DEFAULT_MAX_OCCURRENCES, VALID_OPERATORS_HINT } from '../constants';
+import { ApiError, ValidationError, causeText } from '../errors';
+import { DEFAULT_TABLE, DEFAULT_LIMIT, DEFAULT_MAX_CHARACTERS, DEFAULT_MAX_OCCURRENCES, VALID_OPERATORS_HINT } from '../constants';
 import { mcpBounded } from '../validators';
 
 /**
@@ -71,8 +72,41 @@ function textContent(data: unknown): { content: Array<{ type: 'text'; text: stri
 // that is told "Unknown column: titel" can fix its own call and retry, whereas a transport
 // exception just ends the conversation. This is why there is no RFC 9457 problem body on
 // this surface — a model does not need a machine-readable error type, it needs a sentence.
+//
+// The SAME disclosure rule as middleware/error-handler.ts (RCX-270): only a deliberate
+// answer — an ApiError, whose throw site chose a detail it is willing to show a stranger —
+// is echoed. Anything else is a bug or a driver/runtime failure whose message can carry SQL
+// text, schema names or connection details: the operator gets it in the log, the caller a
+// constant sentence (the message itself only in development, as on the REST door).
 function errorContent(error: unknown): { content: Array<{ type: 'text'; text: string }> } {
-  return { content: [{ type: 'text', text: `Error: ${error instanceof Error ? error.message : 'Unknown error'}` }] };
+  return { content: [{ type: 'text', text: `Error: ${disclosableMessage(error)}` }] };
+}
+
+function disclosableMessage(error: unknown): string {
+  if (error instanceof ApiError) {
+    // Same operator log as the HTTP door (middleware/error-handler.ts): a 5xx and its cause.
+    if (error.status >= 500) {
+      console.error(`[mcp] ${error.name}:`, error.detail);
+      if (error.cause !== undefined) console.error('  caused by:', causeText(error.cause));
+    }
+    return error.message;
+  }
+  if (error instanceof ZodError) return zodIssuesText(error);
+  return unexpectedText(error);
+}
+
+function zodIssuesText(error: ZodError): string {
+  return error.issues.map(issue => `${issue.path.join('.') || '(argument)'}: ${issue.message}`).join('; ');
+}
+
+/** Logged in full for the operator; the caller gets the message only in development. */
+function unexpectedText(error: unknown): string {
+  if (!(error instanceof Error)) {
+    console.error('[mcp] unhandled tool error:', error);
+    return 'An unexpected error occurred';
+  }
+  console.error('[mcp] unhandled tool error:', error.stack ?? error.message);
+  return isDevelopment ? error.message : 'An unexpected error occurred';
 }
 
 const dbParam = z.string().optional().describe(`Database name (default: ${dbNames[0]}). Use list_databases to discover available databases.`);
@@ -193,7 +227,7 @@ export const tools: ToolDefinition[] = [
     },
     handler: async (args) => {
       const db = resolveDb(args);
-      const { rows, total } = await listRecords(db, args.table as string, {
+      const { rows, total, notices } = await listRecords(db, args.table as string, {
         fields: parseFieldList(args.fields),
         conditions: toConditions(args.filters),
         order: args.sort ? parseSort(args.sort as string) : [],
@@ -204,7 +238,7 @@ export const tools: ToolDefinition[] = [
         resolve_relations: args.resolve_relations as string | undefined,
         resolve_inverse_relations: args.resolve_inverse_relations as string | undefined,
       });
-      return textContent({ data: rows, ...(total !== undefined ? { total } : {}) });
+      return textContent({ data: rows, ...(total !== undefined ? { total } : {}), ...servedNotices(notices) });
     },
   },
   {
@@ -221,13 +255,13 @@ export const tools: ToolDefinition[] = [
     },
     handler: async (args) => {
       const db = resolveDb(args);
-      const { rows, languages, hasLang } = await getRecord(db, args.table as string, args.section_id as number, {
+      const { rows, languages, hasLang, notices } = await getRecord(db, args.table as string, args.section_id as number, {
         fields: parseFieldList(args.fields),
         lang: args.lang as string | undefined,
         resolve_relations: args.resolve_relations as string | undefined,
         resolve_inverse_relations: args.resolve_inverse_relations as string | undefined,
       });
-      return textContent({ data: rows, ...(hasLang ? { languages } : {}) });
+      return textContent({ data: rows, ...(hasLang ? { languages } : {}), ...servedNotices(notices) });
     },
   },
   {
@@ -239,7 +273,7 @@ export const tools: ToolDefinition[] = [
       filters: filtersParam,
       lang: z.string().optional().describe('Language filter (e.g., lg-eng, lg-spa)'),
       q: mcpBounded.q.optional().describe('Fulltext search query to count matching rows instead of filters (max 512 characters)'),
-      column: z.string().optional().describe(`Column for fulltext count (default: ${DEFAULT_COLUMN})`),
+      column: z.string().optional().describe('Column for fulltext count (default: the table\'s transcription or sole FULLTEXT-indexed column; see get_schema `fulltext`)'),
     },
     // Counting is not a third query path: it is the ordinary search with `limit: 0`, which
     // both services read as "skip the data query, run only the COUNT". `q` and `filters`
@@ -250,7 +284,7 @@ export const tools: ToolDefinition[] = [
       if (args.q) {
         const { total } = await fulltextSearch(db, args.table as string, {
           q: args.q as string,
-          column: (args.column ?? DEFAULT_COLUMN) as string,
+          column: args.column as string | undefined,
           lang: args.lang as string | undefined,
           limit: 0,
           offset: 0,
@@ -275,7 +309,7 @@ export const tools: ToolDefinition[] = [
       db: dbParam,
       table: z.string().describe('Target table name'),
       q: mcpBounded.q,
-      column: z.string().optional().describe(`Column to search in (default: ${DEFAULT_COLUMN})`),
+      column: z.string().optional().describe('FULLTEXT-indexed column to search (default: the table\'s transcription or sole FULLTEXT-indexed column; see get_schema `fulltext`)'),
       lang: z.string().optional().describe('Language filter (e.g., lg-eng, lg-spa); without it a hit is returned once per language'),
       limit: mcpBounded.limit,
       offset: mcpBounded.offset,
@@ -285,9 +319,9 @@ export const tools: ToolDefinition[] = [
     },
     handler: async (args) => {
       const db = resolveDb(args);
-      const { rows, total } = await fulltextSearch(db, args.table as string, {
+      const { rows, total, notices } = await fulltextSearch(db, args.table as string, {
         q: args.q as string,
-        column: (args.column ?? DEFAULT_COLUMN) as string,
+        column: args.column as string | undefined,
         lang: args.lang as string | undefined,
         limit: (args.limit ?? DEFAULT_LIMIT) as number,
         offset: (args.offset ?? 0) as number,
@@ -295,7 +329,7 @@ export const tools: ToolDefinition[] = [
         resolve_relations: args.resolve_relations as string | undefined,
         resolve_inverse_relations: args.resolve_inverse_relations as string | undefined,
       });
-      return textContent({ data: rows, ...(total !== undefined ? { total } : {}) });
+      return textContent({ data: rows, ...(total !== undefined ? { total } : {}), ...servedNotices(notices) });
     },
   },
   {
@@ -306,7 +340,7 @@ export const tools: ToolDefinition[] = [
       table: z.string().describe('Table containing the text (e.g., publications)'),
       section_id: mcpBounded.section_id,
       terms: mcpBounded.terms,
-      column: z.string().optional().describe(`Column containing the text (default: ${DEFAULT_COLUMN})`),
+      column: z.string().optional().describe('Column containing the text (default: the table\'s transcription or sole FULLTEXT-indexed column)'),
       lang: z.string().optional().describe('Language variant to read (e.g., lg-eng)'),
       max_characters: mcpBounded.max_characters,
       max_occurrences: mcpBounded.max_occurrences,
@@ -315,7 +349,7 @@ export const tools: ToolDefinition[] = [
       const db = resolveDb(args);
       const fragments = await textFragments(db, args.table as string, args.section_id as number, {
         terms: args.terms as string,
-        column: (args.column ?? DEFAULT_COLUMN) as string,
+        column: args.column as string | undefined,
         lang: args.lang as string | undefined,
         max_characters: (args.max_characters ?? DEFAULT_MAX_CHARACTERS) as number,
         max_occurrences: (args.max_occurrences ?? DEFAULT_MAX_OCCURRENCES) as number,
@@ -325,7 +359,7 @@ export const tools: ToolDefinition[] = [
   },
   {
     name: 'get_av_fragment',
-    description: 'Extract audiovisual interview fragments. Returns transcription excerpts with video timecodes, media URLs, and speaker information.',
+    description: 'Extract audiovisual fragments matching words. Pass the audiovisual table (its own transcription) or the interview table (searched through every tape it relates to). Returns transcription excerpts with timecodes and, per fragment, the media URLs of its tape (video clip, posterframe, subtitles).',
     inputSchema: {
       db: dbParam,
       table: z.string().optional().describe(`Table name (default: ${DEFAULT_TABLE})`),
@@ -335,8 +369,8 @@ export const tools: ToolDefinition[] = [
       max_characters: mcpBounded.max_characters,
       max_occurrences: mcpBounded.max_occurrences,
     },
-    // The only tool with a default TABLE: the AV path is tied to the interview shape
-    // anyway (see the AV_* config), so making an agent name the table would be ceremony.
+    // The only tool with a default TABLE (the interview, which reaches every tape): the AV
+    // path is tied to the configured shape anyway (AV_*), so naming it would be ceremony.
     handler: async (args) => {
       const db = resolveDb(args);
       const fragments = await avFragments(db, (args.table as string) || DEFAULT_TABLE, args.section_id as number, {
@@ -350,7 +384,7 @@ export const tools: ToolDefinition[] = [
   },
   {
     name: 'get_av_indexation_fragment',
-    description: 'Resolve an indexation locator (from thesaurus) to an audiovisual fragment. Returns video clip with timecodes, transcription, and associated thesaurus terms.',
+    description: 'Resolve an indexation locator (from thesaurus) to an audiovisual fragment. section_id is the AUDIOVISUAL record (section_tipo rsc167). Without tc_in/tc_out the tag_id passage is cut between its index marks. Returns transcription, video clip, posterframe and subtitles URLs with timecodes, speakers, and associated thesaurus terms.',
     inputSchema: {
       db: dbParam,
       section_id: mcpBounded.section_id,
@@ -359,6 +393,7 @@ export const tools: ToolDefinition[] = [
       tag_id: z.number().optional().describe('Tag ID from indexation'),
       tc_in: z.number().optional().describe('Timecode in (seconds)'),
       tc_out: z.number().optional().describe('Timecode out (seconds)'),
+      lang: z.string().optional().describe('Language variant to read (e.g., lg-eng)'),
     },
     handler: async (args) => {
       const db = resolveDb(args);
@@ -369,7 +404,7 @@ export const tools: ToolDefinition[] = [
         tag_id: args.tag_id as number | undefined,
         tc_in: args.tc_in as number | undefined,
         tc_out: args.tc_out as number | undefined,
-      });
+      }, args.lang as string | undefined);
       return textContent({ data: result });
     },
   },
@@ -385,7 +420,7 @@ export const toolsByName = new Map(tools.map(t => [t.name, t]));
 export async function handleToolCall(name: string, args: Record<string, unknown>): Promise<{ content: Array<{ type: 'text'; text: string }> }> {
   const tool = toolsByName.get(name);
   if (!tool) {
-    return errorContent(new Error(`Unknown tool: ${name}`));
+    return errorContent(new ValidationError(`Unknown tool: ${name}`));
   }
 
   try {

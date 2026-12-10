@@ -11,20 +11,24 @@
  * one row and no language metadata.
  *
  * Both functions assert the table exists before building any SQL (schema.service), and
- * both apply relation resolution as a final decoration step over the rows they fetched.
+ * both apply relation resolution as a final post-pass over the rows they fetched (a failed
+ * resolution read fails the request — resolve.service.ts contract, TODO-109).
  */
 
 import { executeQuery } from '../db/query-builder';
 import { NotFoundError, ValidationError } from '../errors';
 import { COLUMNS } from '../constants';
-import { assertTableExists, tableHasColumn } from './schema.service';
+import { assertTableExists, tableColumnNames, tableHasColumn, withTableProjection } from './schema.service';
 import { resolveRelations, resolveInverseRelations, normalizeResolveRelations, normalizeResolveInverseRelations } from './resolve.service';
+import type { ResolveNotice } from './resolve.service';
 import { condition } from '../utils/query-params';
 import type { FilterCondition, OrderClause } from '../utils/query-params';
 
 export interface ResolveOptions {
   resolve_relations?: string;
   resolve_inverse_relations?: string;
+  /** Also narrows every resolved relation to this language variant (TODO-101). */
+  lang?: string;
 }
 
 export interface ListRecordsOptions extends ResolveOptions {
@@ -33,13 +37,11 @@ export interface ListRecordsOptions extends ResolveOptions {
   order?: OrderClause[];
   limit: number;
   offset: number;
-  lang?: string;
   withTotal?: boolean;
 }
 
 export interface GetRecordOptions extends ResolveOptions {
   fields?: string[];
-  lang?: string;
 }
 
 /**
@@ -55,6 +57,7 @@ async function applyResolvers(
   db: string,
   rows: Record<string, unknown>[],
   options: ResolveOptions,
+  notices: ResolveNotice[],
 ): Promise<Record<string, unknown>[]> {
   let resolved = rows;
 
@@ -62,10 +65,10 @@ async function applyResolvers(
   const invMap = normalizeResolveInverseRelations(options.resolve_inverse_relations);
 
   if (relMap) {
-    resolved = await resolveRelations(db, resolved, relMap);
+    resolved = await resolveRelations(db, resolved, relMap, notices, options.lang);
   }
   if (invMap) {
-    resolved = await resolveInverseRelations(db, resolved, invMap);
+    resolved = await resolveInverseRelations(db, resolved, invMap, options.lang);
   }
 
   return resolved;
@@ -94,11 +97,31 @@ async function assertColumnsExist(
     ...(options.order ?? []).map(o => o.field),
   ];
 
-  for (const column of named) {
-    if (!(await tableHasColumn(db, table, column))) {
-      throw new ValidationError(`Unknown column "${column}" in table "${table}"`);
-    }
+  // ALL unknown names at once, with the real list (TODO-111): a stale client column list is
+  // fixed in one round trip, not one name per 400.
+  const valid = await tableColumnNames(db, table);
+  const unknown = [...new Set(named.filter(column => !valid.includes(column)))];
+  if (unknown.length > 0) {
+    throw new ValidationError(
+      `Unknown column(s) ${unknown.map(column => `"${column}"`).join(', ')} in table "${table}"`,
+      { unknown_columns: unknown, valid_columns: valid },
+    );
   }
+}
+
+/**
+ * Whether the table carries `lang`, refusing a `lang` argument when it does not (RCX-270).
+ * Asking a table without the column to filter by language is a client mistake, not an empty
+ * result — hence the 400 rather than a query that fails in the driver (a logged 500 on REST,
+ * the raw MariaDB text on MCP). ONE guard for every records door: the list, the count (the
+ * MCP `count_records` tool is a limit-0 list) and the single record.
+ */
+async function assertLangSupported(db: string, table: string, lang: string | undefined): Promise<boolean> {
+  const hasLang = await tableHasColumn(db, table, COLUMNS.LANG);
+  if (lang && !hasLang) {
+    throw new ValidationError(`Table "${table}" has no "${COLUMNS.LANG}" column; the lang parameter is not supported`);
+  }
+  return hasLang;
 }
 
 /**
@@ -110,9 +133,10 @@ export async function listRecords(
   db: string,
   table: string,
   options: ListRecordsOptions,
-): Promise<{ rows: Record<string, unknown>[]; total?: number }> {
+): Promise<{ rows: Record<string, unknown>[]; total?: number; notices: ResolveNotice[] }> {
   await assertTableExists(db, table);
   await assertColumnsExist(db, table, options);
+  await assertLangSupported(db, table, options.lang);
 
   // `lang` is just another equality filter — it is a real column, not a dimension of the
   // query language. Copy the caller's conditions rather than pushing into them: the array
@@ -122,26 +146,33 @@ export async function listRecords(
     conditions.push(condition(COLUMNS.LANG, 'eq', [options.lang]));
   }
 
-  const { rows, total } = await executeQuery({
-    db,
-    table,
-    fields: options.fields,
-    conditions,
-    order: options.order,
-    limit: options.limit,
-    offset: options.offset,
-    withTotal: options.withTotal,
-  });
+  const { rows, total } = await withTableProjection(db, table, (tableColumns, temporalColumns) =>
+    executeQuery({
+      db,
+      table,
+      fields: options.fields,
+      conditions,
+      order: options.order,
+      limit: options.limit,
+      offset: options.offset,
+      withTotal: options.withTotal,
+      tableColumns,
+      temporalColumns,
+    }),
+  );
 
-  const resolved = await applyResolvers(db, rows as Record<string, unknown>[], options);
+  const notices: ResolveNotice[] = [];
+  const resolved = await applyResolvers(db, rows as Record<string, unknown>[], options, notices);
 
-  return { rows: resolved, total };
+  return { rows: resolved, total, notices };
 }
 
 export interface RecordResult {
   rows: Record<string, unknown>[];
   languages: string[];
   hasLang: boolean;
+  /** The alerts relation resolution raised (resolve.service ResolveNotice). */
+  notices: ResolveNotice[];
 }
 
 // A record is identified by section_id; its language variants are separate
@@ -162,11 +193,7 @@ export async function getRecord(
   // Same guard as the listing: a typo in `fields` is a 400, not a 500 from the driver.
   await assertColumnsExist(db, table, { fields: options.fields });
 
-  const hasLang = await tableHasColumn(db, table, COLUMNS.LANG);
-
-  if (options.lang && !hasLang) {
-    throw new ValidationError(`Table "${table}" has no "${COLUMNS.LANG}" column; the lang parameter is not supported`);
-  }
+  const hasLang = await assertLangSupported(db, table, options.lang);
 
   // Keep lang in the selection so language variants stay identifiable.
   // Without this, `fields=title` on a multilingual record returns N indistinguishable
@@ -185,7 +212,9 @@ export async function getRecord(
   // storage engine happens to return is not a contract, and clients index into this.
   const order: OrderClause[] = hasLang ? [{ field: COLUMNS.LANG, direction: 'ASC' }] : [];
 
-  const { rows } = await executeQuery({ db, table, fields, conditions, order });
+  const { rows } = await withTableProjection(db, table, (tableColumns, temporalColumns) =>
+    executeQuery({ db, table, fields, conditions, order, tableColumns, temporalColumns }),
+  );
 
   // No rows at all means the section_id does not exist (or not in that language) — the
   // 404 lives here rather than in the route, because only this layer knows the keying.
@@ -200,7 +229,8 @@ export async function getRecord(
     ? [...new Set((rows as Record<string, unknown>[]).map(row => row[COLUMNS.LANG]).filter((v): v is string => typeof v === 'string'))]
     : [];
 
-  const resolved = await applyResolvers(db, rows as Record<string, unknown>[], options);
+  const notices: ResolveNotice[] = [];
+  const resolved = await applyResolvers(db, rows as Record<string, unknown>[], options, notices);
 
-  return { rows: resolved, languages, hasLang };
+  return { rows: resolved, languages, hasLang, notices };
 }

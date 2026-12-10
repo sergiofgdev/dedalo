@@ -49,6 +49,8 @@ import {
 import { readString } from '../../config/readers.ts';
 import { suitePoolRefusal } from '../../config/suite_database.ts';
 import { DedaloError } from '../../core/errors/index.ts';
+import { currentDataLang } from '../../core/resolve/request_lang.ts';
+import { boundedRowLimit } from '../bounds.ts';
 import { assertTestRagDatabase, testRagDatabaseName } from './test_rag_db.ts';
 import type { Candidate, EmbeddingRow, RecordLocator } from './types.ts';
 
@@ -211,6 +213,93 @@ export async function deleteRecordChunks(sectionTipo: string, sectionId: number)
 	]);
 }
 
+/** The halfvec threshold rag_create_model_partition uses (install/db/rag_embeddings.sql). */
+const HALFVEC_ABOVE_DIMENSION = 2000;
+
+/**
+ * The cosine-distance expression the partition's HNSW index is built ON
+ * (RCX-158). The index is an EXPRESSION index — `(embedding::vector(D))`, or
+ * `halfvec(D)` above 2000 dims — and the planner uses it only when the query
+ * spells that same expression; a bare `embedding <=> $1::vector` is a full
+ * scan + sort of the partition. D is the query vector's own length (an
+ * integer, checked), so the cast both matches the index and refuses a vector
+ * of the wrong size.
+ */
+export function cosineDistanceSql(dimension: number): string {
+	if (!Number.isInteger(dimension) || dimension < 1) {
+		throw new DedaloError('request.invalid', {
+			publicMessage: 'a query vector needs at least one dimension',
+		});
+	}
+	const type = dimension > HALFVEC_ABOVE_DIMENSION ? 'halfvec' : 'vector';
+	return `(embedding::${type}(${dimension}) <=> $1::${type}(${dimension}))`;
+}
+
+/** A parameterised statement (the dense queries are built, then run or EXPLAINed). */
+export interface BuiltQuery {
+	text: string;
+	params: (string | number | null)[];
+	/** The LIMIT the statement asks for (sizes the index scan). */
+	limit: number;
+}
+
+/** pgvector's default (and floor here) for the HNSW candidate list. */
+const HNSW_EF_SEARCH_FLOOR = 40;
+
+/**
+ * Run a dense statement the way the HNSW index can answer it WHOLE: an index
+ * scan returns at most `hnsw.ef_search` candidates and filters (scope, modality,
+ * max distance) AFTER that — a scoped query whose section is a minority came back
+ * false-empty. So, per transaction: `ef_search` covers the LIMIT (the row ceiling
+ * is 1000, pgvector's own maximum), and `iterative_scan = strict_order`
+ * (pgvector ≥ 0.8) keeps scanning until the LIMIT is met in exact distance order.
+ */
+export async function runDense<T>(query: BuiltQuery): Promise<T[]> {
+	return ragSql.begin(async (transaction) => {
+		await applyDenseScanSettings(transaction, query.limit);
+		return (await transaction.unsafe(query.text, query.params)) as T[];
+	});
+}
+
+/**
+ * pgvector's first release with `hnsw.iterative_scan` — the setting that keeps a
+ * scoped dense query's recall (a minority scope came back empty without it).
+ * Below it the vector store is UNSUPPORTED, refused loudly: an older pgvector
+ * would answer every scoped search short, silently. The predicate is SQL over
+ * the installed `extversion`, compared numerically (0.10 > 0.8); exported for
+ * its gate.
+ */
+export const PGVECTOR_MIN_VERSION = '0.8';
+export const PGVECTOR_ITERATIVE_SCAN_SQL = "string_to_array(extversion, '.')::int[] >= ARRAY[0, 8]";
+
+/**
+ * The transaction-local HNSW scan settings runDense applies (exported for its
+ * gate). ONE round trip: the version check rides the same statement, and the
+ * iterative scan is set only when the installed pgvector knows it; otherwise
+ * nothing is queried and the store is refused (rag.store_unsupported).
+ */
+export async function applyDenseScanSettings(
+	transaction: { unsafe(text: string, params?: unknown[]): Promise<unknown> },
+	limit: number,
+): Promise<void> {
+	const efSearch = String(Math.max(HNSW_EF_SEARCH_FLOOR, Math.trunc(limit)));
+	const rows = (await transaction.unsafe(
+		`SELECT extversion,
+			set_config('hnsw.ef_search', $1, true) AS ef_search,
+			CASE WHEN ${PGVECTOR_ITERATIVE_SCAN_SQL}
+				THEN set_config('hnsw.iterative_scan', 'strict_order', true) END AS iterative_scan
+		FROM pg_extension WHERE extname = 'vector'`,
+		[efSearch],
+	)) as { extversion: string; iterative_scan: string | null }[];
+	const installed = rows[0];
+	if (installed?.iterative_scan !== 'strict_order') {
+		throw new DedaloError('rag.store_unsupported', {
+			message: `pgvector ${installed?.extversion ?? '(not installed)'} in the vector database is older than ${PGVECTOR_MIN_VERSION}: upgrade it (ALTER EXTENSION vector UPDATE)`,
+			coordinates: { extversion: installed?.extversion ?? 'not installed' },
+		});
+	}
+}
+
 /** DENSE search: cosine distance KNN for one model. Score = 1 - distance.
  * `componentTipo` narrows to one stored key (the `rag:<group>` facet filter);
  * `sectionTipos` is the SCOPE PUSHDOWN (2026-07-22) — without it scope was a
@@ -223,6 +312,20 @@ export async function denseSearch(
 	componentTipo?: string,
 	sectionTipos?: readonly string[],
 ): Promise<RagHit[]> {
+	const query = buildDenseSearch(model, queryEmbedding, limit, componentTipo, sectionTipos);
+	const rows = await runDense<RagHit>(query);
+	return rows.map((row) => ({ ...row, score: Number(row.score) }));
+}
+
+/** denseSearch's statement (exported for the index-use gate). */
+export function buildDenseSearch(
+	model: string,
+	queryEmbedding: number[],
+	limit: number,
+	componentTipo?: string,
+	sectionTipos?: readonly string[],
+): BuiltQuery {
+	const distance = cosineDistanceSql(queryEmbedding.length);
 	const params: (string | number)[] = [JSON.stringify(queryEmbedding), model];
 	let where = 'model = $2';
 	if (componentTipo !== undefined) {
@@ -235,17 +338,18 @@ export async function denseSearch(
 		params.push(...sectionTipos);
 		where += ` AND section_tipo IN (${placeholders})`;
 	}
-	params.push(limit);
-	const rows = (await ragSql.unsafe(
-		`SELECT section_tipo, section_id, component_tipo, lang, chunk_index, source_text, chunk_meta,
-			1 - (embedding <=> $1::vector) AS score
+	const rowLimit = boundedRowLimit(limit);
+	params.push(rowLimit);
+	return {
+		limit: rowLimit,
+		text: `SELECT section_tipo, section_id, component_tipo, lang, chunk_index, source_text, chunk_meta,
+			1 - ${distance} AS score
 		 FROM rag_embeddings
 		 WHERE ${where}
-		 ORDER BY embedding <=> $1::vector
+		 ORDER BY ${distance}
 		 LIMIT $${params.length}`,
 		params,
-	)) as RagHit[];
-	return rows.map((row) => ({ ...row, score: Number(row.score) }));
+	};
 }
 
 /** LEXICAL search over source_text (simple + unaccent, the installed GIN index).
@@ -270,7 +374,7 @@ export async function lexicalSearch(
 		params.push(...sectionTipos);
 		where += ` AND section_tipo IN (${placeholders})`;
 	}
-	params.push(limit);
+	params.push(boundedRowLimit(limit));
 	const rows = (await ragSql.unsafe(
 		`SELECT section_tipo, section_id, component_tipo, lang, chunk_index, source_text, chunk_meta,
 			ts_rank(
@@ -476,6 +580,11 @@ export async function deleteRecord(locator: RecordLocator): Promise<void> {
 /** One stored raw vector of a record (used by similar_to / object retrieval). */
 export interface StoredRecordVector {
 	chunkIndex: number;
+	/** The chunk's component (`rag:<group>` for a group chunk) — the seed gate
+	 * (retrieval.ts gateSeedVectors) authorizes each seed chunk on it. */
+	componentTipo: string;
+	/** Parsed chunk_meta (group contributors, image view) — read by the same gate. */
+	chunkMeta: Record<string, unknown> | null;
 	view: string | null;
 	sourceText: string;
 	embedding: number[];
@@ -483,30 +592,63 @@ export interface StoredRecordVector {
 
 /**
  * A record's stored raw vectors for a model + modality — used by similar_to and
- * object retrieval to find neighbours WITHOUT re-embedding the seed. Ordered by
- * chunk_index; carries the chunk_meta.view + source_text (image context summary).
- * `componentTipo` narrows the SEED to one facet (`rag:<group>`).
+ * object retrieval to find neighbours WITHOUT re-embedding the seed. Carries the
+ * chunk_meta.view + source_text (image context summary). `componentTipo`
+ * narrows the SEED to one facet (`rag:<group>`); `view` keeps only the image
+ * vectors of that view, filtered BEFORE the limit (a filter after it would
+ * judge only the first `limit` vectors and miss a view stored later).
+ *
+ * BOUNDED (RCX-033): every seed is one dense scan downstream, and a long
+ * transcription indexed in several langs holds hundreds of chunks. The CALLER
+ * names its bound (`limit`, clamped to the row ceiling) — similar_to passes
+ * `similarSeedLimit()`. The rows come back: the request's data lang first, then the
+ * FIRST chunk of every stored text before any second chunk (round-robin over
+ * component x lang by chunk_index), so the seeds cover the record rather than
+ * the head of its longest field.
  */
+export interface RecordVectorQuery {
+	/** Default 'text'. */
+	modality?: string;
+	componentTipo?: string;
+	/** Image view (`chunk_meta.view`), applied before the limit. */
+	view?: string;
+	/** The caller's seed bound; clamped to VECTOR_QUERY_ROW_CEILING. */
+	limit: number;
+}
+
 export async function getRecordVectors(
 	locator: RecordLocator,
 	model: string,
-	modality = 'text',
-	componentTipo?: string,
+	query: RecordVectorQuery,
 ): Promise<StoredRecordVector[]> {
+	const modality = query.modality ?? 'text';
 	const params: (string | number)[] = [locator.sectionTipo, locator.sectionId, model, modality];
 	let where = 'section_tipo = $1 AND section_id = $2 AND model = $3 AND modality = $4';
-	if (componentTipo !== undefined) {
-		params.push(componentTipo);
+	if (query.componentTipo !== undefined) {
+		params.push(query.componentTipo);
 		where += ` AND component_tipo = $${params.length}`;
 	}
+	if (query.view !== undefined) {
+		params.push(query.view);
+		where += ` AND chunk_meta->>'view' = $${params.length}`;
+	}
+	params.push(currentDataLang());
+	const langParam = params.length;
+	params.push(boundedRowLimit(query.limit));
 	const rows = (await ragSql.unsafe(
-		`SELECT chunk_index, chunk_meta, source_text, embedding::text AS emb
-		 FROM rag_embeddings
-		 WHERE ${where}
-		 ORDER BY chunk_index`,
+		`SELECT chunk_index, component_tipo, chunk_meta, source_text, emb FROM (
+			SELECT chunk_index, component_tipo, chunk_meta, source_text, embedding::text AS emb,
+				(lang IS DISTINCT FROM $${langParam}) AS other_lang,
+				ROW_NUMBER() OVER (PARTITION BY component_tipo, lang ORDER BY chunk_index) AS nth
+			FROM rag_embeddings
+			WHERE ${where}
+		 ) seeds
+		 ORDER BY other_lang, nth, component_tipo, chunk_index
+		 LIMIT $${params.length}`,
 		params,
 	)) as {
 		chunk_index: number | string;
+		component_tipo: string;
 		chunk_meta: unknown;
 		source_text: string | null;
 		emb: string | null;
@@ -515,6 +657,8 @@ export async function getRecordVectors(
 		const meta = parseChunkMeta(row.chunk_meta);
 		return {
 			chunkIndex: Number(row.chunk_index),
+			componentTipo: row.component_tipo,
+			chunkMeta: meta,
 			view: meta && typeof meta.view === 'string' ? meta.view : null,
 			sourceText: row.source_text ?? '',
 			embedding: parseVectorText(row.emb ?? ''),
@@ -546,8 +690,28 @@ export async function queryDense(
 	model: string,
 	queryVector: number[],
 	limit: number,
-	filters: { sectionTipos?: string[]; modality?: string; maxDistance?: number | null } = {},
+	filters: DenseFilters = {},
 ): Promise<Candidate[]> {
+	const query = buildQueryDense(model, queryVector, limit, filters);
+	const rows = await runDense<RawCandidateRow>(query);
+	return rows.map(toCandidate);
+}
+
+/** queryDense's filters. */
+export interface DenseFilters {
+	sectionTipos?: string[];
+	modality?: string;
+	maxDistance?: number | null;
+}
+
+/** queryDense's statement (exported for the index-use gate). */
+export function buildQueryDense(
+	model: string,
+	queryVector: number[],
+	limit: number,
+	filters: DenseFilters = {},
+): BuiltQuery {
+	const distance = cosineDistanceSql(queryVector.length);
 	const params: (string | number | null)[] = [JSON.stringify(queryVector), model];
 	let where = 'model = $2';
 	let next = 3;
@@ -563,22 +727,23 @@ export async function queryDense(
 	}
 	let having = '';
 	if (filters.maxDistance !== undefined && filters.maxDistance !== null) {
-		having = ` AND (embedding <=> $1::vector) <= $${next}`;
+		having = ` AND ${distance} <= $${next}`;
 		params.push(filters.maxDistance);
 		next++;
 	}
-	params.push(Math.max(1, limit));
-	const rows = (await ragSql.unsafe(
-		`SELECT section_tipo, section_id, component_tipo, lang, chunk_index,
+	const rowLimit = boundedRowLimit(limit);
+	params.push(rowLimit);
+	return {
+		limit: rowLimit,
+		text: `SELECT section_tipo, section_id, component_tipo, lang, chunk_index,
 			source_text, source_kind, modality, egress_class, parent_key, chunk_meta,
-			(embedding <=> $1::vector) AS distance
+			${distance} AS distance
 		 FROM rag_embeddings
 		 WHERE ${where}${having}
-		 ORDER BY embedding <=> $1::vector
+		 ORDER BY ${distance}
 		 LIMIT $${next}`,
 		params,
-	)) as RawCandidateRow[];
-	return rows.map(toCandidate);
+	};
 }
 
 /** Lexical FTS over source_text returning rich Candidates, filterable by section/modality. */
@@ -601,7 +766,7 @@ export async function lexicalQuery(
 		params.push(...filters.sectionTipos);
 		next += filters.sectionTipos.length;
 	}
-	params.push(Math.max(1, limit));
+	params.push(boundedRowLimit(limit));
 	const rows = (await ragSql.unsafe(
 		`SELECT section_tipo, section_id, component_tipo, lang, chunk_index,
 			source_text, source_kind, modality, egress_class, parent_key, chunk_meta,

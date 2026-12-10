@@ -37,8 +37,14 @@ import {
 import type { ImportConformId } from '../components/types.ts';
 import { hasCoordinate, isCoordinateInRange, toCoordinate } from '../concepts/geo_coordinate.ts';
 import { trimMatchText } from '../concepts/match_text.ts';
-import { canonicalizeStoredSectionId, classifyWireSectionId } from '../concepts/section_id.ts';
+import {
+	canonicalizeStoredSectionId,
+	classifyWireSectionId,
+	INT4_MAX,
+	INT4_MIN,
+} from '../concepts/section_id.ts';
 import { isErrorInDomain } from '../errors/dedalo_error.ts';
+import { ERROR_REGISTRY, type ErrorCode } from '../errors/index.ts';
 import {
 	type EntrySiblings,
 	hasEntrySiblings,
@@ -93,16 +99,107 @@ const ok = (result: unknown, warnings: ConformFailure[] = []): ConformResult => 
 	msg: 'OK',
 });
 
-function issue(ctx: ImportConformContext, msg: string, data: unknown): ConformFailure {
-	return { section_id: ctx.sectionId, data, component_tipo: ctx.componentTipo, msg };
+/** A TYPED cell refusal: its registry code and the label's details, beside the sentence. */
+interface TypedRefusal {
+	code: ErrorCode;
+	details: Record<string, unknown>;
 }
 
-const fail = (ctx: ImportConformContext, msg: string, data: unknown): ConformResult => ({
+function issue(
+	ctx: ImportConformContext,
+	msg: string,
+	data: unknown,
+	typed?: TypedRefusal,
+): ConformFailure {
+	const failure: ConformFailure = {
+		section_id: ctx.sectionId,
+		data,
+		component_tipo: ctx.componentTipo,
+		msg,
+	};
+	if (typed === undefined) return failure;
+	// The label the client renders (in the reader's language, filled with details).
+	return { ...failure, ...typed, label_key: ERROR_REGISTRY[typed.code].label_key };
+}
+
+const fail = (
+	ctx: ImportConformContext,
+	msg: string,
+	data: unknown,
+	typed?: TypedRefusal,
+): ConformResult => ({
 	result: null,
-	errors: [issue(ctx, msg, data)],
+	errors: [issue(ctx, msg, data, typed)],
 	warnings: [],
 	msg: 'Error. Request failed',
 });
+
+/** A record id outside the record range: the sentence and its typed code. */
+interface RangeRefusal {
+	msg: string;
+	typed: TypedRefusal;
+}
+
+/**
+ * THE record-range bound of an id INSIDE an import cell (CSV-cell, owner ruling
+ * 2026-11-27): a decimal integer `digits` beyond int4 — the range the record
+ * store's `section_id` holds — is refused HERE, at conform (plan time, so
+ * `validate_import` lists it too), under `section_id.out_of_record_range`;
+ * never passed on to die in Postgres as "out of range for type integer". The
+ * magnitude, never the digit count ('0002147483647' is in range). `subject`
+ * opens the sentence ("the section_id '…' in this cell", "label_id '…'").
+ * Null = inside the range. The wire classifier is NOT bounded here: the read
+ * path shares it.
+ */
+function outsideRecordRange(digits: string, subject: string): RangeRefusal | null {
+	const value = BigInt(digits);
+	const above = value > BigInt(INT4_MAX);
+	if (!above && value >= BigInt(INT4_MIN)) return null;
+	const limit = above ? INT4_MAX : INT4_MIN;
+	const where = above ? 'above the highest' : 'below the lowest';
+	return {
+		msg: `IGNORED: ${subject} is ${where} record number (${limit})`,
+		typed: { code: 'section_id.out_of_record_range', details: { value: digits, limit } },
+	};
+}
+
+/**
+ * {@link outsideRecordRange} for a relation locator's section_id — asked only of
+ * an id that is STORED AS A RECORD ADDRESS (an int). A value kept verbatim (an
+ * external service's remote id such as '001338683', a padded text) is not a
+ * record number and is never bounded here.
+ */
+function relationIdOutsideRange(stored: unknown): RangeRefusal | null {
+	if (typeof stored !== 'number') return null;
+	const digits = String(stored);
+	return outsideRecordRange(digits, `the section_id '${digits}' in this cell`);
+}
+
+/** An UNPADDED digit run: what a record number is written as (no leading zero). */
+const UNPADDED_DIGITS = /^-?[1-9][0-9]*$/;
+
+/**
+ * {@link outsideRecordRange} for a relation cell's SCALAR id (`'1,2,3'`), on
+ * what the cell will store. An int → bounded ({@link relationIdOutsideRange}).
+ * A string kept verbatim is bounded too when it is an UNPADDED digit run past
+ * the safe-integer range (`'99999999999999999999'` — a record number by every
+ * sign but its size, so outside the range by magnitude) and the target is NOT
+ * an external-reference section: the locator form's classifier refuses it there
+ * as numeric-shaped, and stored it is a pointer no record answers (U08 review).
+ * On an external section it is the remote service's id — verbatim, unbounded,
+ * as in the locator form. A padded id ('007') is never bounded.
+ */
+async function scalarIdOutsideRange(
+	stored: unknown,
+	targetSectionTipo: string,
+): Promise<RangeRefusal | null> {
+	if (typeof stored === 'number') return relationIdOutsideRange(stored);
+	if (typeof stored !== 'string' || !UNPADDED_DIGITS.test(stored)) return null;
+	// facade import (S3-02 boundary-seam rule: core→external goes through external/api/)
+	const { isExternalReferenceSection } = await import('../../external/api/index.ts');
+	if (await isExternalReferenceSection(targetSectionTipo)) return null;
+	return outsideRecordRange(stored, `the section_id '${stored}' in this cell`);
+}
 
 function isObject(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -909,6 +1006,82 @@ const SAFE_SECTION_ID = /^-?[0-9]+$/;
 /** PHP safe_tipo. */
 const SAFE_TIPO = /^[a-z]{2,}[0-9]+$/;
 
+/**
+ * conformRelation's SCALAR form: a list of section_ids, '273,418'. The target
+ * section comes from the column-name suffix ('rsc85_rsc197' → rsc197) — the CSV
+ * is otherwise ambiguous whenever a component can point at more than one section.
+ */
+async function conformScalarRelation(
+	decoded: string | number,
+	value: string,
+	relationType: string,
+	ctx: ImportConformContext,
+): Promise<ConformResult> {
+	const target = await scalarTargetSectionTipo(value, ctx);
+	if (typeof target !== 'string') return target;
+	const locators: Record<string, unknown>[] = [];
+	for (const rawId of String(decoded).split(',')) {
+		const built = await scalarRelationLocator(rawId, target, value, relationType, ctx);
+		if ('refusal' in built) return built.refusal;
+		locators.push(built.locator);
+	}
+	return ok(locators);
+}
+
+/**
+ * The scalar form's target section: the column-name suffix, else the
+ * component's ONE target section (several = ambiguous, refused; an unsafe tipo
+ * refused). A string is the target; a ConformResult is the refusal.
+ */
+async function scalarTargetSectionTipo(
+	value: string,
+	ctx: ImportConformContext,
+): Promise<string | ConformResult> {
+	const suffix = ctx.columnName.split('_')[1] ?? '';
+	if (suffix !== '') return suffix;
+	const { getElementTargetSectionTipos } = await import('../relations/request_config/build.ts');
+	const targets = await getElementTargetSectionTipos(ctx.componentTipo, ctx.sectionTipo);
+	if (targets.length > 1) {
+		return fail(
+			ctx,
+			'IGNORED: Trying to import multiple section_tipo without clear target ',
+			value,
+		);
+	}
+	const targetSectionTipo = targets[0] ?? '';
+	if (!SAFE_TIPO.test(targetSectionTipo)) {
+		return fail(ctx, 'IGNORED: Trying to import invalid target_section_tipo', value);
+	}
+	return targetSectionTipo;
+}
+
+/** One scalar id's locator, or the refusal (unsafe id, id outside the target's range). */
+async function scalarRelationLocator(
+	rawId: string,
+	targetSectionTipo: string,
+	value: string,
+	relationType: string,
+	ctx: ImportConformContext,
+): Promise<{ locator: Record<string, unknown> } | { refusal: ConformResult }> {
+	if (!SAFE_SECTION_ID.test(rawId)) {
+		return { refusal: fail(ctx, 'IGNORED: Trying to import invalid section_id', value) };
+	}
+	// WC-2026-08-10-section-id-int-canonical: the CSV cell is text, the
+	// stored address is an int. A padded id ('007') is NOT convertible and
+	// stays verbatim rather than being silently renumbered.
+	const sectionId = canonicalizeStoredSectionId(rawId);
+	const outside = await scalarIdOutsideRange(sectionId, targetSectionTipo);
+	if (outside !== null) return { refusal: fail(ctx, outside.msg, value, outside.typed) };
+	const locator: Record<string, unknown> = {
+		section_tipo: targetSectionTipo,
+		section_id: sectionId,
+		from_component_tipo: ctx.componentTipo,
+	};
+	// component_relation_parent carries no type.
+	if (relationType !== '') locator.type = relationType;
+	return { locator };
+}
+
 const conformRelation: ImportConformFn = async (value, json, ctx) => {
 	const decoded = json.isJson ? json.decoded : value;
 
@@ -928,42 +1101,7 @@ const conformRelation: ImportConformFn = async (value, json, ctx) => {
 	// from the column-name suffix ('rsc85_rsc197' → rsc197) — the CSV is otherwise
 	// ambiguous whenever a component can point at more than one section.
 	if (typeof decoded === 'string' || typeof decoded === 'number') {
-		const suffix = ctx.columnName.split('_')[1];
-		let targetSectionTipo = suffix ?? '';
-		if (targetSectionTipo === '') {
-			const { getElementTargetSectionTipos } = await import('../relations/request_config/build.ts');
-			const targets = await getElementTargetSectionTipos(ctx.componentTipo, ctx.sectionTipo);
-			if (targets.length > 1) {
-				return fail(
-					ctx,
-					'IGNORED: Trying to import multiple section_tipo without clear target ',
-					value,
-				);
-			}
-			targetSectionTipo = targets[0] ?? '';
-			if (!SAFE_TIPO.test(targetSectionTipo)) {
-				return fail(ctx, 'IGNORED: Trying to import invalid target_section_tipo', value);
-			}
-		}
-
-		const locators: Record<string, unknown>[] = [];
-		for (const rawId of String(decoded).split(',')) {
-			if (!SAFE_SECTION_ID.test(rawId)) {
-				return fail(ctx, 'IGNORED: Trying to import invalid section_id', value);
-			}
-			const locator: Record<string, unknown> = {
-				section_tipo: targetSectionTipo,
-				// WC-2026-08-10-section-id-int-canonical: the CSV cell is text, the
-				// stored address is an int. A padded id ('007') is NOT convertible and
-				// stays verbatim rather than being silently renumbered.
-				section_id: canonicalizeStoredSectionId(rawId),
-				from_component_tipo: ctx.componentTipo,
-			};
-			// component_relation_parent carries no type.
-			if (relationType !== '') locator.type = relationType;
-			locators.push(locator);
-		}
-		return ok(locators);
+		return conformScalarRelation(decoded, value, relationType, ctx);
 	}
 
 	// The LOCATOR form: the exported dato.
@@ -1005,6 +1143,8 @@ const conformRelation: ImportConformFn = async (value, json, ctx) => {
 		if (classified === null || classified.kind === 'synthetic' || classified.kind === 'absent') {
 			return fail(ctx, 'IGNORED: Trying to import invalid section_id in locator', value);
 		}
+		const outside = classified.kind === 'record' ? relationIdOutsideRange(classified.id) : null;
+		if (outside !== null) return fail(ctx, outside.msg, value, outside.typed);
 		locator.section_id = classified.kind === 'record' ? classified.id : classified.remoteId;
 		if (locator.type === undefined && relationType !== '') locator.type = relationType;
 		if (locator.from_component_tipo === undefined) locator.from_component_tipo = ctx.componentTipo;
@@ -1100,17 +1240,29 @@ interface ConformedIriItem {
 	item: Record<string, unknown> | null;
 	label: IriLabelTarget | null;
 	error: string | null;
+	/** The refusal's registry code, when it is a typed one (a label_id out of range). */
+	typed?: TypedRefusal;
 }
 
 /**
- * A label token as a dd1706 record id: a run of decimal digits naming a safe
- * integer >= 1 (the record-id grammar), else null.
+ * A label token as a dd1706 record id — TRI-STATE: a run of decimal digits
+ * naming an integer from 1 to the highest record number is the id; digits
+ * beyond it are a REFUSAL (CSV-cell, ruling 2026-11-27 — never reinterpreted as
+ * label TEXT, never passed on to Postgres); anything else is null (not an id).
  */
-function labelRecordId(token: unknown): number | null {
-	const text = typeof token === 'number' ? String(token) : token;
+function labelRecordId(token: unknown): number | RangeRefusal | null {
+	const text = typeof token === 'number' ? toPlainDigits(token) : token;
 	if (typeof text !== 'string' || !/^[0-9]+$/.test(text.trim())) return null;
-	const id = Number(text.trim());
-	return Number.isSafeInteger(id) && id >= 1 ? id : null;
+	const digits = text.trim();
+	const outside = outsideRecordRange(digits, `label_id '${digits}'`);
+	if (outside !== null) return outside;
+	const id = Number(digits);
+	return id >= 1 ? id : null;
+}
+
+/** A JSON number as its integer digits ('1e+21' → the digits), or its text when not an integer. */
+function toPlainDigits(value: number): string {
+	return Number.isInteger(value) && value >= 0 ? BigInt(value).toString() : String(value);
 }
 
 /**
@@ -1141,6 +1293,9 @@ function conformIriRecord(record: string, fieldsSeparator: string): ConformedIri
 		item.iri = first;
 	} else if (first !== '') {
 		const sectionId = labelRecordId(first);
+		if (sectionId !== null && typeof sectionId === 'object') {
+			return refusedIriItem(sectionId.msg, sectionId.typed);
+		}
 		label = sectionId !== null ? { section_id: sectionId } : { label: first };
 	}
 	const second = fields[1] ?? '';
@@ -1162,9 +1317,11 @@ function conformIriRecord(record: string, fieldsSeparator: string): ConformedIri
  */
 const IRI_ITEM_KEYS: ReadonlySet<string> = new Set(['iri', 'id', 'title', 'lang', 'label_id']);
 
-/** A refused item: no item, no label, the reason. */
-function refusedIriItem(error: string): ConformedIriItem {
-	return { item: null, label: null, error };
+/** A refused item: no item, no label, the reason (and its code, when typed). */
+function refusedIriItem(error: string, typed?: TypedRefusal): ConformedIriItem {
+	return typed === undefined
+		? { item: null, label: null, error }
+		: { item: null, label: null, error, typed };
 }
 
 /** One whitelisted field read: its conformed value (undefined = absent) or why it was refused. */
@@ -1265,6 +1422,7 @@ function withJsonLabel(
 	if (sectionId === null) {
 		return refusedIriItem(`IGNORED: label_id ${asText(labelId)} is not a label record id (dd1706)`);
 	}
+	if (typeof sectionId === 'object') return refusedIriItem(sectionId.msg, sectionId.typed);
 	if (hasNothingToLabel(item)) return refusedIriItem(LABEL_NEEDS_IRI);
 	return { item, label: { section_id: sectionId }, error: null };
 }
@@ -1334,7 +1492,7 @@ function conformIriLangKeyed(
 		const collector = new IriItemCollector(lang);
 		for (const item of Array.isArray(langValue) ? langValue : [langValue]) {
 			const conformed = conformJsonIriItem(item, value, fieldsSeparator);
-			if (conformed.error !== null) return fail(ctx, conformed.error, value);
+			if (conformed.error !== null) return fail(ctx, conformed.error, value, conformed.typed);
 			collector.add(conformed);
 		}
 		out[lang] = collector.items;
@@ -1360,7 +1518,7 @@ function conformIriFlatJson(
 	const collector = new IriItemCollector(null);
 	for (const item of Array.isArray(decoded) ? decoded : [decoded]) {
 		const conformed = conformJsonIriItem(item, value, fieldsSeparator);
-		if (conformed.error !== null) return fail(ctx, conformed.error, value);
+		if (conformed.error !== null) return fail(ctx, conformed.error, value, conformed.typed);
 		collector.add(conformed);
 	}
 	if (collector.items.length === 0) {
@@ -1399,7 +1557,7 @@ function conformIriPlain(
 	const collector = new IriItemCollector(null);
 	for (const record of value.split(recordsSeparator)) {
 		const conformed = conformIriRecord(record.trim(), fieldsSeparator);
-		if (conformed.error !== null) return fail(ctx, conformed.error, value);
+		if (conformed.error !== null) return fail(ctx, conformed.error, value, conformed.typed);
 		collector.add(conformed);
 	}
 	return okWithLabels(collector.items, collector.intents);

@@ -35,7 +35,9 @@ import { basename, join } from 'node:path';
 import { config } from '../../config/config.ts';
 import { projectRoot } from '../../config/env.ts';
 import type { BackupVerdict } from '../area_maintenance/backup.ts';
+import { isRegexWhitespace } from '../concepts/linear_text.ts';
 import { runtimePathsInsideTree } from '../install/runtime_paths.ts';
+import { isLineTerminator, spacedRestStart } from '../install/text_scan.ts';
 import { getServerState } from '../resolve/server_state.ts';
 import { type Principal, SUPERUSER_ID } from '../security/permissions.ts';
 import { isLoopbackHost } from '../security/ssrf_guard.ts';
@@ -104,7 +106,13 @@ import {
 	PANEL_WAIT_MS,
 } from './preconditions.ts';
 import type { ReleaseKind } from './release_identity.ts';
-import { type DeleteBlockReason, deletabilityOf, RESTORE_POINT_PREFIX } from './restore_points.ts';
+import {
+	type DeleteBlockReason,
+	deletabilityOf,
+	RESTORE_POINT_PREFIX,
+	swapStampOf,
+} from './restore_points.ts';
+import { runDoorBlock, updateRunsRoot } from './run/journal.ts';
 import { isSupervised } from './supervision.ts';
 import { releaseIdentityOfTree } from './tree_identity.ts';
 import { DEDALO_DATA_VERSION, formatVersion } from './version.ts';
@@ -618,7 +626,9 @@ async function readRestorePoint(
 	const verdict = restorabilityOf(facts);
 	return {
 		name,
-		stamp: statSync(dir).mtimeMs,
+		// RCX-151: when it became a restore point (the swap stamp in its name);
+		// the directory's mtime only for a name the swap never minted.
+		stamp: swapStampOf(name) ?? statSync(dir).mtimeMs,
 		...facts,
 		data_version: declaredVersionOf(dir),
 		digest: installedDigestOf(dir),
@@ -639,6 +649,7 @@ export async function readRestorePoints(backupRoot: string): Promise<RestorePoin
 		const points = (
 			await Promise.all(names.map((name) => readRestorePoint(backupRoot, name)))
 		).sort((a, b) => b.stamp - a.stamp);
+		const sentinelBackup = await sentinelBackupNameIn(backupRoot);
 		// DELETABILITY IS A PROPERTY OF THE SET, not of one directory: the point
 		// that must survive is the newest BOOTABLE one, which cannot be known
 		// while mapping a single entry. Same shape as `restorable` — the panel
@@ -646,11 +657,26 @@ export async function readRestorePoints(backupRoot: string): Promise<RestorePoin
 		return points.map((point) => ({
 			...point,
 			...(({ deletable, reason }) => ({ deletable, deletable_reason: reason }))(
-				deletabilityOf(point, points),
+				deletabilityOf(point, points, sentinelBackup),
 			),
 		}));
 	} catch {
 		return [];
+	}
+}
+
+/**
+ * The basename of the backupDir the sentinel in `backupRoot` names (the tree the
+ * last swap replaced), or null — absent, torn, or naming no dir (RCX-151).
+ */
+async function sentinelBackupNameIn(backupRoot: string): Promise<string | null> {
+	try {
+		const sentinel = (await Bun.file(
+			join(backupRoot, 'last_code_update.json'),
+		).json()) as Partial<CodeUpdateSentinel>;
+		return typeof sentinel.backupDir === 'string' ? basename(sentinel.backupDir) || null : null;
+	} catch {
+		return null;
 	}
 }
 
@@ -684,6 +710,28 @@ export async function dataVersionCheck(seams: ConsumerStatusSeams = {}): Promise
 	});
 }
 
+/**
+ * `update_run` (RCX-302): the run door's OWN refusal (journal.ts runDoorBlock —
+ * executor.ts refuses a new run on exactly this), so the panel never says ready
+ * while a run is in flight, a journal is torn, or a NEEDS_DB_RESTORE run waits for
+ * a human. Detail: `<reason>/<run_id>/<state>`, or `journal_unreadable//<file>`.
+ * A runs root that cannot be listed is BLOCKED, not unknown: the door cannot
+ * prove no run is in flight there either, and `unknown` would leave the panel ready.
+ */
+export async function updateRunCheck(runsRoot: string = updateRunsRoot()): Promise<StatusCheck> {
+	try {
+		const block = await runDoorBlock(runsRoot);
+		if (block === null) return check('update_run', 'ok');
+		const tail =
+			block.reason === 'journal_unreadable'
+				? `/${block.file ?? ''}`
+				: `${block.run_id}/${block.state}`;
+		return check('update_run', 'blocked', `${block.reason}/${tail}`);
+	} catch {
+		return check('update_run', 'blocked', `journal_unreadable//${runsRoot}`);
+	}
+}
+
 /** Test seams of `consumerStatus` — production passes none (the configured backup dir). */
 export interface ConsumerStatusSeams {
 	/** The installed data version the `data_version` line judges (default: the strict DB read). */
@@ -702,6 +750,8 @@ export interface ConsumerStatusSeams {
 	space?: SpaceSeams;
 	/** The tree `disk_space` measures (default: the live tree). */
 	treeRoot?: string;
+	/** The run journals the `update_run` line reads (default: the production root). */
+	runsRoot?: string;
 }
 
 /** The consumer half of the panel: readiness + provenance + rollback state. */
@@ -713,15 +763,17 @@ export async function consumerStatus(
 	const livePin = readLiveBunPin();
 	const rootEntries = rootEntriesCheck();
 	// the two bounded waits run TOGETHER: the panel pays the longer, not the sum
-	const [backupFresh, diskSpace, dataVersion] = await Promise.all([
+	const [backupFresh, diskSpace, dataVersion, updateRun] = await Promise.all([
 		backupFreshnessCheck(principal, seams),
 		diskSpaceCheck(principal, backupRoot, seams),
 		dataVersionCheck(seams),
+		updateRunCheck(seams.runsRoot),
 	]);
 	const checks: StatusCheck[] = [
 		supervisorCheck(),
 		channelCheck(seams),
 		...operatorChecks(principal),
+		updateRun,
 		dataVersion,
 		backupFresh,
 		backupLocationCheck(backupRoot),
@@ -980,8 +1032,40 @@ export function archiveSymlinkNames(listing: string): string[] {
 function symlinkNameOf(line: string): string {
 	const linkHalf = (line.split(' -> ')[0] ?? '').trimEnd();
 	// `<mode> <size> <owner> <group> <size> <month> <day> <HH:MM|year> <name>`
-	const named = /\s(?:\d{2}:\d{2}|\d{4})\s+(.+)$/.exec(linkHalf);
-	return named?.[1] ?? linkHalf.split(/\s+/).pop() ?? '';
+	return nameAfterTime(linkHalf) ?? linkHalf.split(/\s+/).pop() ?? '';
+}
+
+/** `HH:MM` or a 4-digit year, right at `at` — its end index, or -1. */
+function timeColumnEnd(text: string, at: number): number {
+	const window = text.slice(at, at + 5);
+	if (/^\d{2}:\d{2}/.test(window)) return at + 5;
+	return /^\d{4}/.test(window) ? at + 4 : -1;
+}
+
+/**
+ * The group of the retired `/\s(?:\d{2}:\d{2}|\d{4})\s+(.+)$/` — the rest of the
+ * line after the FIRST `<space><time><spaces>` that is followed by a one-line
+ * rest (spacedRestStart), read in one pass (W3 ReDoS lint: the regex's `\s+` and
+ * `.+` overlapped, from every whitespace). Whether `.` can read the rest is one
+ * bound — the last line break — for every candidate.
+ */
+export function nameAfterTime(linkHalf: string): string | null {
+	const lastBreak = lastLineTerminator(linkHalf);
+	for (let index = 0; index < linkHalf.length; index += 1) {
+		const timeEnd = isRegexWhitespace(linkHalf.charAt(index))
+			? timeColumnEnd(linkHalf, index + 1)
+			: -1;
+		const restStart = timeEnd === -1 ? -1 : spacedRestStart(linkHalf, timeEnd);
+		if (restStart !== -1 && restStart > lastBreak) return linkHalf.slice(restStart);
+	}
+	return null;
+}
+
+/** Index of the last line terminator of `text`, or -1. */
+function lastLineTerminator(text: string): number {
+	let index = text.length - 1;
+	while (index >= 0 && !isLineTerminator(text.charAt(index))) index -= 1;
+	return index;
 }
 
 /** The `.bun-version` pin of a source checkout — absent is an ANSWER, not an error. */

@@ -168,8 +168,11 @@ describe('tool_tc change_all_timecodes validation', () => {
 	});
 
 	test('an unknown component / missing record fails cleanly (no save)', async () => {
-		// An unknown component is an invalid TIPO; a missing record is not-found —
-		// two different registered codes where the legacy body had two sentences.
+		// An unknown component is refused by the write door's membership step 4b
+		// (a tipo with no node is no component of the section: request.invalid_data,
+		// WC-2026-11-30-write-door-membership — the door answers before tool_tc's own
+		// invalid_tipo check); a missing record is not-found — two different
+		// registered codes where the legacy body had two sentences.
 		const unknownTipo = await refusalOf(
 			Promise.resolve(
 				drive({
@@ -180,7 +183,7 @@ describe('tool_tc change_all_timecodes validation', () => {
 				}),
 			),
 		);
-		expect(unknownTipo.code).toBe('request.invalid_tipo');
+		expect(unknownTipo.code).toBe('request.invalid_data');
 		const missingRecord = await refusalOf(
 			Promise.resolve(
 				drive({
@@ -216,9 +219,11 @@ describe('tool_tc change_all_timecodes validation', () => {
  * pass by coincidence.
  */
 describe('tool_tc change_all_timecodes — the write', () => {
-	const SECTION_TIPO = 'test2';
+	const SECTION_TIPO = 'test3';
 	const TABLE = 'matrix_test';
-	const COMPONENT_TIPO = 'dd1005'; // component_text_area, ontology-translatable, string column
+	// component_text_area of test3, ontology-translatable, string column — a key the
+	// section STORES (the save door refuses a foreign one, WC-2026-11-28-save-section-membership)
+	const COMPONENT_TIPO = 'test17';
 	const SECTION_ID = 906101;
 	const principal: Principal = { userId: -1, isGlobalAdmin: true, isDeveloper: true };
 

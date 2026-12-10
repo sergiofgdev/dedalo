@@ -31,6 +31,14 @@
  */
 
 import {
+	API_PATH_PATTERN,
+	NGINX_UPLOAD_LOCATION,
+	nginxUploadLocationLines,
+	nginxUploadSplitLines,
+	type ProxyBodyLimits,
+	proxyBodyLimits,
+} from './body_limits.ts';
+import {
 	ENGINE_PREFIXES,
 	httpsOrigin,
 	mediaGated,
@@ -58,6 +66,21 @@ function proxied(name: string, path: string, extra: readonly string[] = []): str
 	];
 }
 
+/**
+ * THE SYMLINK POLICY (RCX-085), server scope so every location inherits it — the
+ * included media gate's, the client alias, the challenge root. The web user is in
+ * EVERY instance's group, and the media and client-publish trees are the instance
+ * user's: without it, a link ded_A plants in its own media
+ * (`x.jpg -> /srv/dedalo/B/…/original/…` or B's TLS key, 0640 root:<web user>) is
+ * followed and served under A's gate. `if_not_owner` (not `on`): a link is followed
+ * only when it and its target have ONE owner, so the engine's own client release
+ * link (`<publish>/dedalo -> releases/<id>/dedalo`, client_publish.ts) still
+ * resolves, and no `from=` either — the alias root of the client location IS that
+ * link, which `from=$document_root` would exempt from the check. Gate:
+ * test/unit/web_symlink_plant_drill.test.ts (a real nginx serving the rendered site).
+ */
+export const NGINX_SYMLINK_POLICY = 'disable_symlinks if_not_owner;';
+
 /** The plain-HTTP server: the challenge root (Let's Encrypt) and the redirect. */
 function httpServer(input: SiteInput): string[] {
 	const { answers, paths } = input;
@@ -75,6 +98,7 @@ function httpServer(input: SiteInput): string[] {
 		`\tlisten [::]:${answers.http_port};`,
 		`\tserver_name ${siteNames(answers).join(' ')};`,
 		'\tserver_tokens off;',
+		`\t${NGINX_SYMLINK_POLICY}`,
 		...acme,
 		`\tlocation / { return 301 https://$host${httpsOrigin(answers)}$request_uri; }`,
 		'}',
@@ -82,23 +106,42 @@ function httpServer(input: SiteInput): string[] {
 	];
 }
 
-/** The API door: rate-limited, long timeouts, streaming. */
-function apiLocation(name: string): string[] {
-	return proxied(name, '~ ^/(api/v1/|dedalo/core/api/)', [
+/** The API door's proxy settings: rate-limited, long timeouts, streaming. */
+function apiProxyLines(name: string): string[] {
+	return [
 		`limit_req zone=dedalo_${name}_api burst=40 nodelay;`,
+		`limit_req zone=dedalo_${name}_upload burst=100 nodelay;`,
 		'proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
 		'proxy_set_header X-Forwarded-Proto $scheme;',
 		'proxy_read_timeout 300s;',
 		'proxy_send_timeout 300s;',
 		'proxy_buffering off;',
+	];
+}
+
+/** The API door (its body limit is the server's: body_limits.ts nginxUploadSplitLines). */
+function apiLocation(name: string): string[] {
+	return proxied(name, `~ ${API_PATH_PATTERN}`, apiProxyLines(name));
+}
+
+/**
+ * The upload door: an API multipart request, moved here at server scope
+ * (nginxUploadSplitLines), proxied back under its original path with the
+ * upload limit. `internal`: unreachable from outside.
+ */
+function uploadLocation(name: string, limits: ProxyBodyLimits): string[] {
+	return proxied(name, `^~ ${NGINX_UPLOAD_LOCATION}`, [
+		...nginxUploadLocationLines(limits),
+		...apiProxyLines(name),
 	]);
 }
 
 /** The engine's own routes and the entry redirects. */
-function engineLocations(name: string): string[] {
+function engineLocations(name: string, limits: ProxyBodyLimits): string[] {
 	return [
 		...proxied(name, '= /health'),
 		...apiLocation(name),
+		...uploadLocation(name, limits),
 		...ENGINE_PREFIXES.flatMap((prefix) => proxied(name, prefix)),
 		...proxied(name, '= /dedalo/core/component_text_area/tag/'),
 		...proxied(name, '/dedalo/export/artifact/', ['proxy_buffering off;']),
@@ -186,11 +229,12 @@ function httpsServer(input: SiteInput, cert: { fullchain: string; key: string })
 		`\terror_log  ${input.logDir}/dedalo-${name}.error.log;`,
 		'\t# THE ROOT RULE: root + /dedalo/<media dir>/… == MEDIA_PATH/…',
 		`\troot ${paths.webRoot};`,
-		'\tclient_max_body_size 300m;',
+		`\t${NGINX_SYMLINK_POLICY}`,
+		...nginxUploadSplitLines('\t', proxyBodyLimits(input.bodyCaps)),
 		...headerLines('\t'),
 		...mediaLines(input),
 		'\topen_file_cache off;',
-		...engineLocations(name),
+		...engineLocations(name, proxyBodyLimits(input.bodyCaps)),
 		...clientLocation(input),
 		'\tlocation = / { return 302 /dedalo/core/page/; }',
 		'\tlocation   / { return 404; }',
@@ -204,7 +248,13 @@ export function renderNginxSite(input: SiteInput): string {
 	const name = input.paths.instance;
 	return [
 		...siteHeader(input),
-		`limit_req_zone $binary_remote_addr zone=dedalo_${name}_api:10m rate=20r/s;`,
+		// Upload chunks (the only requests with Content-Range) get their own, larger
+		// allowance: 50 concurrent chunks against the API's burst of 40 refused parts
+		// of large uploads with 503. An empty key is not counted by its zone.
+		`map $http_content_range $dedalo_${name}_api_key { "" $binary_remote_addr; default ""; }`,
+		`map $http_content_range $dedalo_${name}_upload_key { "" ""; default $binary_remote_addr; }`,
+		`limit_req_zone $dedalo_${name}_api_key zone=dedalo_${name}_api:10m rate=20r/s;`,
+		`limit_req_zone $dedalo_${name}_upload_key zone=dedalo_${name}_upload:10m rate=100r/s;`,
 		`upstream dedalo_${name} { server unix:${input.paths.socket}; }`,
 		'',
 		...httpServer(input),
@@ -225,6 +275,18 @@ export function mapInclude(instance: string): string {
 		`include ${nginxRuleCopies(instance).map};`,
 		'',
 	].join('\n');
+}
+
+/**
+ * Two generated maps serve the same rules: equal text once the `# config-hash:`
+ * line is set aside (RCX-248). The hash is a comment the instance writes — a
+ * hash compare let two different maps pass as one, and refused two identical
+ * ones whose TEMPLATE_VERSION alone differed. A missing map (null) is never the same.
+ */
+export function sameMapRules(theirs: string | null, ours: string | null): boolean {
+	if (theirs === null || ours === null) return false;
+	const rules = (text: string) => text.replace(/^# config-hash: .*$/m, '');
+	return rules(theirs) === rules(ours);
 }
 
 /** The `# config-hash:` of a generated map text, or null. */

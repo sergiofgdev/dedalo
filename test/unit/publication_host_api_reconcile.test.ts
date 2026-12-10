@@ -32,6 +32,10 @@ import {
 import { BundleWriteError } from '../../src/core/publication_host/bundle_writer.ts';
 import { loadPanelRuntime } from '../../src/core/publication_host/panel_runtime.ts';
 import { type HostRuntime, RuntimeStateError } from '../../src/core/publication_host/runtime.ts';
+import {
+	AGENT_REASON_SENTENCES,
+	agentResponseError,
+} from '../../src/core/publication_host/wire.ts';
 
 const REL = '7.0.3_a1b2c3d';
 const OLD = '7.0.2_0f0f0f0';
@@ -64,7 +68,7 @@ function harness(options: HarnessOptions) {
 	const deps: ApiReconcileDeps = {
 		target: async () => {
 			calls.target++;
-			return options.target ?? { releaseId: REL, refused: null };
+			return options.target ?? { releaseId: REL, refused: null, kind: 'verified' };
 		},
 		hostNames: () => Object.keys(options.hosts),
 		agentApis: async (name) => {
@@ -112,7 +116,7 @@ afterEach(() => {
 describe('resolveTargetRelease — what the installed tree may push (L1, L2), verify AWAITED', () => {
 	const ok = async () => ({ ok: true as const });
 
-	test('no install digest (a dev checkout) → no_verified_release, the tree is not even hashed', async () => {
+	test('no install digest and NO unreleased builder → no_verified_release, the tree is not even hashed', async () => {
 		let verified = 0;
 		const target = await resolveTargetRelease({
 			version: '7.0.3',
@@ -122,7 +126,7 @@ describe('resolveTargetRelease — what the installed tree may push (L1, L2), ve
 				return { ok: true as const };
 			},
 		});
-		expect(target).toEqual({ releaseId: null, refused: 'no_verified_release' });
+		expect(target).toEqual({ releaseId: null, refused: 'no_verified_release', kind: 'verified' });
 		expect(verified).toBe(0);
 	});
 
@@ -136,7 +140,7 @@ describe('resolveTargetRelease — what the installed tree may push (L1, L2), ve
 				return { ok: true as const };
 			},
 		});
-		expect(target).toEqual({ releaseId: null, refused: 'no_verified_release' });
+		expect(target).toEqual({ releaseId: null, refused: 'no_verified_release', kind: 'verified' });
 		expect(verified).toBe(0);
 	});
 
@@ -145,6 +149,7 @@ describe('resolveTargetRelease — what the installed tree may push (L1, L2), ve
 		expect(await resolveTargetRelease({ version: '7.0.3', digest, verify: ok })).toEqual({
 			releaseId: REL,
 			refused: null,
+			kind: 'verified',
 		});
 	});
 
@@ -166,6 +171,7 @@ describe('resolveTargetRelease — what the installed tree may push (L1, L2), ve
 		expect(target).toEqual({
 			releaseId: null,
 			refused: 'v2: drift: publication/server_api/v2/src/index.ts (modified)',
+			kind: 'verified',
 		});
 	});
 
@@ -196,7 +202,7 @@ describe('resolveTargetRelease — what the installed tree may push (L1, L2), ve
 				return { ok: false as const, drift: [], reason: 'missing_manifest' as const };
 			},
 		});
-		expect(target).toEqual({ releaseId: null, refused: 'v2: missing_manifest' });
+		expect(target).toEqual({ releaseId: null, refused: 'v2: missing_manifest', kind: 'verified' });
 		expect(seen).toEqual(['v2']);
 		expect(API_PUSH_ORDER).toEqual(['v2', 'v1']);
 	});
@@ -208,6 +214,7 @@ describe('reconcilePublicationApis — dry run', () => {
 		const report = await reconcilePublicationApis({ apply: false, actor: ACTOR }, h.deps);
 		expect(report).toEqual({
 			release: REL,
+			kind: 'verified',
 			refused: null,
 			hosts: [
 				{ name: 'a', v1: { action: 'none', result: 'ok' }, v2: { action: 'none', result: 'ok' } },
@@ -233,7 +240,7 @@ describe('reconcilePublicationApis — dry run', () => {
 	test('no host selected → the tree is NOT hashed (an install without publication hosts pays nothing)', async () => {
 		const h = harness({ hosts: {} });
 		const report = await reconcilePublicationApis({ apply: false, actor: ACTOR }, h.deps);
-		expect(report).toEqual({ release: null, refused: null, hosts: [] });
+		expect(report).toEqual({ release: null, kind: null, refused: null, hosts: [] });
 		expect(h.calls.target).toBe(0);
 	});
 });
@@ -283,6 +290,42 @@ describe('reconcilePublicationApis — apply', () => {
 		expect(h.calls.bundle).toEqual(['v2', 'v1']);
 	});
 
+	// C6 (Ubuntu 24.04 / Debian 13 F1): the panel showed `publication_host.rejected` and nothing
+	// else. The host's closed reason rides the record, and the engine's sentence the report.
+	test("a host's refusal is recorded with its reason, and reported with the engine's sentence for it", async () => {
+		const h = harness({
+			hosts: { a: held(OLD) },
+			installFails: {
+				'a:v2': agentResponseError(
+					'a',
+					422,
+					JSON.stringify({ reason: 'scratch_database_unreachable', detail: 'agent prose' }),
+				),
+			},
+		});
+		const report = await reconcilePublicationApis({ apply: true, actor: ACTOR }, h.deps);
+		const v2 = report.hosts[0]?.v2;
+		expect(v2?.error).toBe('publication_host.rejected:scratch_database_unreachable');
+		expect(v2?.detail).toBe(AGENT_REASON_SENTENCES.scratch_database_unreachable);
+		expect(v2?.detail).not.toContain('agent prose');
+		expect(h.recorded.get('a:v2')?.error).toBe(
+			'publication_host.rejected:scratch_database_unreachable',
+		);
+	});
+
+	test('an answer whose reason is outside the closed list is recorded by its code alone', async () => {
+		const h = harness({
+			hosts: { a: held(OLD) },
+			installFails: { 'a:v2': agentResponseError('a', 422, JSON.stringify({ reason: 'made_up' })) },
+		});
+		const report = await reconcilePublicationApis({ apply: true, actor: ACTOR }, h.deps);
+		expect(report.hosts[0]?.v2).toEqual({
+			action: 'install',
+			result: 'failed',
+			error: 'publication_host.rejected',
+		});
+	});
+
 	test('L6: a failed v2 does not stop v1, and each is recorded on its own', async () => {
 		const h = harness({
 			hosts: { a: held(OLD) },
@@ -309,7 +352,10 @@ describe('reconcilePublicationApis — apply', () => {
 
 	test('REVIEW FOCUS 1: a drifted tree refuses, names the file, and NOTHING is sent', async () => {
 		const refused = 'v1: drift: publication/server_api/v1/json/index.php (modified)';
-		const h = harness({ target: { releaseId: null, refused }, hosts: { a: held(OLD) } });
+		const h = harness({
+			target: { releaseId: null, refused, kind: 'verified' },
+			hosts: { a: held(OLD) },
+		});
 		const report = await reconcilePublicationApis({ apply: true, actor: ACTOR }, h.deps);
 		expect(report.refused).toContain('publication/server_api/v1/json/index.php');
 		expect(report.release).toBeNull();
@@ -479,8 +525,15 @@ describe('reconcilePublicationApis — apply', () => {
 		});
 		const dry = await reconcilePublicationApis({ apply: false, actor: ACTOR }, h.deps);
 		expect(dry.release).toBe(REL);
+		// C8 S1 F2: the panel that was answered "still running" polls THIS to show the outcome —
+		// true while the apply round runs (a dry run beside it changes nothing), false once it ended
+		expect(buildApiLockstepPanel([], {}).running).toBe(true);
 		release();
 		await first;
+		expect(buildApiLockstepPanel([], {}).running).toBe(false);
+		await reconcilePublicationApis({ apply: false, actor: ACTOR }, h.deps);
+		expect(buildApiLockstepPanel([], {}).running).toBe(false);
+		expect(apiLockstepPanel(null, [], {}, 'verified').running).toBe(false);
 		await expect(
 			reconcilePublicationApis({ apply: true, actor: ACTOR }, h.deps),
 		).resolves.toBeDefined();
@@ -532,7 +585,7 @@ describe('triggerPublicationApiPush — the confirmed-boot hook (L5, Review Focu
 		let called = 0;
 		const outcome = triggerPublicationApiPush({ smokeBoot: true }, async () => {
 			called++;
-			return { release: null, refused: null, hosts: [] };
+			return { release: null, kind: null, refused: null, hosts: [] };
 		});
 		expect(outcome).toBe('skipped_smoke_boot');
 		expect(called).toBe(0);
@@ -544,7 +597,7 @@ describe('triggerPublicationApiPush — the confirmed-boot hook (L5, Review Focu
 		const outcome = triggerPublicationApiPush({ smokeBoot: false }, (opts) => {
 			seen.push(opts);
 			return new Promise((resolve) => {
-				settle = () => resolve({ release: REL, refused: null, hosts: [] });
+				settle = () => resolve({ release: REL, kind: 'verified', refused: null, hosts: [] });
 			});
 		});
 		expect(outcome).toBe('started');
@@ -593,9 +646,37 @@ describe('apiLockstepPanel — engine release vs each host (panel rows, no hashi
 		at: NOW,
 	};
 
+	test("a failed push that names the host's reason carries the engine's sentence; any other record none", () => {
+		const row = (error: string, state: ApiRuntimeEntry['state'] = 'failed') =>
+			apiLockstepPanel(
+				{ target: { releaseId: REL, refused: null, kind: 'verified' }, at: NOW },
+				[
+					{
+						name: 'www',
+						reachable: true,
+						apis: { v2: { current: null }, v1: { current: null } },
+						served: ['v1', 'v2'],
+					},
+				],
+				{ www: runtimeWith({ v2: { ...failedPush, state, error } }) },
+				'verified',
+			).rows[0]?.last_push_reason;
+		const sentence = row('publication_host.rejected:scratch_database_unreachable');
+		expect(sentence).toBe(AGENT_REASON_SENTENCES.scratch_database_unreachable);
+		expect(sentence).toContain('CREATE DATABASE IF NOT EXISTS');
+		expect(row('publication_host.failed:body_cap')).toContain('larger than this server accepts');
+		expect(row('publication_host.rejected')).toBeNull();
+		expect(row('publication_host.rejected:made_up')).toBeNull();
+		expect(row('publication_host.rejected:constructor')).toBeNull();
+		expect(row('bundle_refused:drift')).toBeNull();
+		expect(row('other.code:scratch_health_failed')).toBeNull();
+		// only a FAILED push explains itself
+		expect(row('publication_host.rejected:scratch_database_unreachable', 'ok')).toBeNull();
+	});
+
 	test('ok / failed / mismatch / unknown, v2 row first per host, with the verdict time', () => {
 		const panel = apiLockstepPanel(
-			{ target: { releaseId: REL, refused: null }, at: NOW },
+			{ target: { releaseId: REL, refused: null, kind: 'verified' }, at: NOW },
 			[
 				{
 					name: 'www',
@@ -617,6 +698,7 @@ describe('apiLockstepPanel — engine release vs each host (panel rows, no hashi
 				},
 			],
 			{ www: runtimeWith({ v1: failedPush }) },
+			'verified',
 		);
 		expect(panel.engine_release).toBe(REL);
 		expect(panel.refused).toBeNull();
@@ -630,12 +712,20 @@ describe('apiLockstepPanel — engine release vs each host (panel rows, no hashi
 			'down:v1:unknown',
 		]);
 		expect(panel.rows[1]?.last_push).toEqual(failedPush);
+		expect(panel.rows.map((row) => row.last_push_reason)).toEqual([
+			null,
+			null,
+			null,
+			null,
+			null,
+			null,
+		]);
 		expect(panel.rows[4]?.host_current).toBeNull();
 	});
 
 	test('a reached v2-only host: its v1 row is not_served (neutral) even after a failed push; v2 still compared', () => {
 		const panel = apiLockstepPanel(
-			{ target: { releaseId: REL, refused: null }, at: NOW },
+			{ target: { releaseId: REL, refused: null, kind: 'verified' }, at: NOW },
 			[
 				{
 					name: 'site',
@@ -651,6 +741,7 @@ describe('apiLockstepPanel — engine release vs each host (panel rows, no hashi
 				},
 			],
 			{ site: runtimeWith({ v1: failedPush }) },
+			'verified',
 		);
 		expect(panel.rows.map((row) => `${row.host}:${row.api}:${row.state}`)).toEqual([
 			'site:v2:mismatch',
@@ -678,7 +769,7 @@ describe('apiLockstepPanel — engine release vs each host (panel rows, no hashi
 
 	test('a refused tree makes every row unknown (or failed), never ok', () => {
 		const panel = apiLockstepPanel(
-			{ target: { releaseId: null, refused: 'no_verified_release' }, at: NOW },
+			{ target: { releaseId: null, refused: 'no_verified_release', kind: 'verified' }, at: NOW },
 			[
 				{
 					name: 'www',
@@ -688,6 +779,7 @@ describe('apiLockstepPanel — engine release vs each host (panel rows, no hashi
 				},
 			],
 			{},
+			'verified',
 		);
 		expect(panel.refused).toBe('no_verified_release');
 		expect(panel.rows.map((row) => row.state)).toEqual(['unknown', 'unknown']);
@@ -705,6 +797,7 @@ describe('apiLockstepPanel — engine release vs each host (panel rows, no hashi
 				},
 			],
 			{},
+			'verified',
 		);
 		expect(panel).toMatchObject({ engine_release: null, refused: null, checked_at: null });
 		expect(panel.rows.map((row) => row.state)).toEqual(['unknown', 'unknown']);
@@ -714,7 +807,10 @@ describe('apiLockstepPanel — engine release vs each host (panel rows, no hashi
 		const h = harness({ hosts: { a: held(REL) } });
 		await reconcilePublicationApis({ apply: false, actor: ACTOR }, h.deps);
 		const targetsBefore = h.calls.target;
-		expect(lastVerifiedTarget()).toEqual({ target: { releaseId: REL, refused: null }, at: NOW });
+		expect(lastVerifiedTarget()).toEqual({
+			target: { releaseId: REL, refused: null, kind: 'verified' },
+			at: NOW,
+		});
 		const panel = buildApiLockstepPanel([], {});
 		expect(panel.engine_release).toBe(REL);
 		expect(panel.checked_at).toBe(NOW);

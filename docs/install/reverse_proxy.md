@@ -60,7 +60,7 @@ Before every reload the configuration is tested, and a failed test puts the file
 
 nginx's master process parses every included file as root, and `MEDIA_PATH` belongs to the instance user. Including the engine's generated files from there would let the web-facing engine write root-parsed configuration. So the site **never includes a file the instance can write**: `/opt/dedalo/instances/<i>/bin/dedalo-media-rules.sh` copies the generated rules — validated line by line against the forms the engine writes — to the root-owned `/etc/nginx/dedalo/<i>/`, and the site includes the copies.
 
-The media map's variables are global to nginx, so exactly one instance's map copy is included host-wide, by `/etc/nginx/conf.d/dedalo-00-media-map.conf`. An instance whose map differs (another release) is refused: keep same-host instances at the same release. After you change the media access mode, refresh the copies — [Production › Changing the media access mode](production.md#changing-the-media-access-mode).
+The media map's variables are global to nginx, so exactly one instance's map copy is included host-wide, by `/etc/nginx/conf.d/dedalo-00-media-map.conf`. Because every instance's media headers and session check depend on it, the map is not merely validated line by line: the script accepts it only when it is byte for byte the map this release generates, apart from its `# config-hash:` line and the media URL prefix (`<DEDALO_MEDIA_DIR>/<image folder>`, a literal path). An instance whose map differs (another release) is refused: keep same-host instances at the same release. After you change the media access mode, refresh the copies — [Production › Changing the media access mode](production.md#changing-the-media-access-mode).
 
 ### Apache: the `.htaccess` gate
 
@@ -109,7 +109,7 @@ IPv6 addresses are refused, because the authority can be constrained to IPv4 add
 
 ## How the media gate decides
 
-**Rule A — the back-office cookie.** When a user logs in, the engine sets a fixed-name cookie, `dedalo_media_auth`, whose value rotates daily and is also written as a zero-byte marker under `<media>/.publication/auth/`. The web server authorises a request by checking that the file named by the cookie exists. Today's and yesterday's values are both valid, so nobody is logged out of media at midnight.
+**Rule A — the back-office cookie.** When a user logs in, the engine sets a fixed-name cookie, `dedalo_media_auth`, with a value of its own for that session, also written as a zero-byte marker under `<media>/.publication/auth/`. The web server authorises a request by checking that the file named by the cookie exists. The marker is removed when the session ends (logout, expiry, or the account's sessions being revoked), and the cookie stops working with it. See [media protection](../administration/configuration/media_protection.md) for the details.
 
 **Rule B — the publication markers** (`publication` mode only). An anonymous visitor may read a file only when it sits in a **public quality folder** and its record is **published**. The record identity is parsed from the *file name* (`…{component_tipo}_{section_tipo}_{section_id}[_lg-xxx].{ext}`), and the web server checks for a marker at `<media>/.publication/pub/{section_tipo}_{section_id}`, maintained by the diffusion engine.
 
@@ -128,11 +128,11 @@ The **engine generates** the web-server rules; the **web server enforces** them.
 !!! danger "Both nginx includes, or none"
     The map file defines `$dedalo_auth_key`, and a `map` cannot live inside `server{}`. Include the server file without the map and **nginx refuses to start** (`unknown "dedalo_auth_key" variable`). That is deliberate: a half-wired gate must never boot half-open.
 
-    On a publication host provisioned with `provision init`, the `http{}` map is pushed by **Apply media rules** into the host-wide include and must not be placed by hand. See [publication host agent](publication_host.md#9-map-the-apis-into-the-sites-virtual-host).
+    On a publication host provisioned with `provision init`, the `http{}` map is pushed by **Apply media rules** into the host-wide include and must not be placed by hand. See [publication host agent](publication_host_manual.md#9-map-the-apis-into-the-sites-virtual-host).
 
 !!! note "Reloads: what needs one and what does not"
     - **A mode change needs an nginx reload** of fresh copies (above). Apache re-reads `.htaccess` on every request and needs nothing.
-    - **The daily cookie rotation needs no reload, ever.** That is why the cookie *name* is fixed and only its *value* rotates: the rules never name a value, they only test whether the file named by the cookie exists.
+    - **Logins and logouts need no reload, ever.** The cookie *name* is fixed and only its *value* changes from session to session: the rules never name a value, they only test whether the file named by the cookie exists.
 
 ### Media without access control
 
@@ -163,7 +163,7 @@ Apache has no such subtlety: an `Alias` maps the URL onto `MEDIA_PATH` directly.
 | read timeout | **≥ `SERVER_IDLE_TIMEOUT_S`** (255 s; the site uses 300 s) | a large export or a long tool action is killed by the web server one hop before the engine would have finished it |
 | response buffering | **off** on the API location | the assistant chat (SSE), diffusion progress and NDJSON exports stall or die |
 | request rate | **`limit_req` on the API location** (nginx; on Apache, `mod_ratelimit` or `mod_evasive`) | nothing bounds how fast one source may call the API; the engine's login throttle is per account |
-| max request body | **≥ 256 MiB** (nginx `client_max_body_size`, 300 MB in the site; Apache's default is unlimited) | every upload fails with `413` — nginx's default is 1 MB, and the client uploads in ~4 MB chunks |
+| max request body | **the engine's caps + headroom, split by request**: an API multipart upload (one chunk) `SERVER_MAX_BODY_BYTES` + headroom (288 MiB with the defaults), everything else `SERVER_MAX_JSON_BODY_AUTH_BYTES` + headroom (9 MiB). The installer derives both from the instance's `private/.env` when it plans the install; the `deploy/` files carry the defaults. The installer records the limits it wrote as `DEDALO_PROXY_BODY_LIMITS`, and the Maintenance **Check config** card reports a mismatch and names the limit to set (the new value + an eighth, at least 1 MiB). A cap raised later on a production instance has ONE path: the installer's `--refresh-units` (as root) re-renders the site, that record and the install record together from `private/.env`, then restart the instance. On the Docker stack, raise the nginx limit and set the record in `.dedalo.env`. On Apache, `LimitRequestBody` is **not** applied to a proxied request: the sites refuse the declared `Content-Length` with mod_rewrite instead | too low: every upload fails with `413` (nginx's default is 1 MB; the client uploads in ~4 MB chunks). Too high: an oversized body reaches the engine, which then has to refuse it itself |
 | `TRUSTED_PROXY_HOPS` | **the number of proxies that append `X-Forwarded-For`** (default `1`) | the login throttle keys on the wrong address |
 | `open_file_cache` | **off** on the media locations | unpublishing a record does not take effect until the cache expires |
 | socket permissions | `UMask=0007` in the unit, the web server's user in the instance group | `502` on every request — connecting to a unix socket needs **write** permission on it |
@@ -174,7 +174,7 @@ TLS is a hard requirement: `SESSION_COOKIE_SECURE` defaults to **true**, so a br
 
 ```shell
 # The engine answers over the socket, and PostgreSQL is reachable (the socket's directory is 0750: sudo).
-sudo curl --fail --unix-socket /run/dedalo-<i>/dedalo_ts.sock http://localhost/health
+sudo -u <service user> curl --fail --unix-socket /run/dedalo-<i>/dedalo_ts.sock http://localhost/health
 
 # The same probe THROUGH the web server — the surface the browser client uses.
 curl --fail https://dedalo.example.org/health
@@ -219,8 +219,12 @@ upstream dedalo_ts {
 # what one request may carry; this bounds how many arrive, and it costs the
 # engine nothing because nginx refuses before the proxy hop. `nodelay` releases
 # the burst immediately — a page load fans out into a dozen parallel component
-# reads, so a burst is normal and only a flood is refused.
-limit_req_zone $binary_remote_addr zone=dedalo_api:10m rate=20r/s;
+# reads, so a burst is normal and only a flood is refused. Upload chunks (they
+# carry Content-Range) get their own, larger zone: the client sends up to 50 at once.
+map $http_content_range $dedalo_api_key { "" $binary_remote_addr; default ""; }
+map $http_content_range $dedalo_upload_key { "" ""; default $binary_remote_addr; }
+limit_req_zone $dedalo_api_key zone=dedalo_api:10m rate=20r/s;
+limit_req_zone $dedalo_upload_key zone=dedalo_upload:10m rate=100r/s;
 
 server {
 	listen 80;
@@ -238,7 +242,14 @@ server {
 	ssl_protocols       TLSv1.2 TLSv1.3;
 
 	root /srv;                      # THE ROOT RULE — see above
-	client_max_body_size 300m;      # nginx defaults to 1m; every upload would 413
+	# Request bodies: the engine's caps + headroom (see the table above). 9m for
+	# everything; an API multipart upload is moved to its own location (288m).
+	# SERVER scope on purpose: nginx checks the limit when it picks a location,
+	# before a rewrite inside one could run.
+	client_max_body_size 9m;
+	if ($http_content_type ~* "^multipart/form-data") {
+		rewrite ^/(api/v1/|dedalo/core/api/)(.*)$ /__dedalo_upload/$1$2 last;
+	}
 
 	add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 	add_header X-Content-Type-Options    "nosniff"    always;
@@ -264,6 +275,7 @@ server {
 	# this keeps precedence over the /dedalo/ static alias below.
 	location ~ ^/(api/v1/|dedalo/core/api/) {
 		limit_req zone=dedalo_api burst=40 nodelay;
+		limit_req zone=dedalo_upload burst=100 nodelay;
 		proxy_pass http://dedalo_ts;
 		proxy_http_version 1.1;
 		proxy_set_header Host              $host;
@@ -272,6 +284,25 @@ server {
 		proxy_read_timeout 300s;    # >= SERVER_IDLE_TIMEOUT_S (255)
 		proxy_send_timeout 300s;
 		proxy_buffering off;        # SSE + NDJSON streaming
+	}
+
+	# An API multipart upload (one chunk), moved here by the rewrite above: the
+	# original path is restored, the body limit is the upload one. `internal`:
+	# unreachable from outside.
+	location ^~ /__dedalo_upload/ {
+		internal;
+		client_max_body_size 288m;
+		rewrite ^/__dedalo_upload(/.*)$ $1 break;
+		limit_req zone=dedalo_api burst=40 nodelay;
+		limit_req zone=dedalo_upload burst=100 nodelay;
+		proxy_pass http://dedalo_ts;
+		proxy_http_version 1.1;
+		proxy_set_header Host              $host;
+		proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+		proxy_set_header X-Forwarded-Proto $scheme;
+		proxy_read_timeout 300s;
+		proxy_send_timeout 300s;
+		proxy_buffering off;
 	}
 
 	# Dynamic routes that live under /dedalo/ but are NOT static files. No client

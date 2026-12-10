@@ -247,9 +247,14 @@ async function sectionRootedChainHeld(
  * every ALS reader in the request_config build (the implicit per-user drop)
  * answers for the caller whose floor this is. The ambient context already
  * carrying that principal (dispatchRqo seeds it) is used as is; otherwise a
- * derived one keeps the request's id / session / ip and forwards the ONE
+ * derived one keeps the request's id / session / ip, forwards the ONE
  * mutable field (frontierRefusals) to the ambient context, so a refusal noted
- * inside still reaches the request's notices.
+ * inside still reaches the request's notices, and carries the request's
+ * staged machine-name config collector (the SAME object — created eagerly by
+ * dispatchRqo; section_record/staged_config_notices.ts). A fresh literal does
+ * NOT inherit it: the forward below is what carries it. No write runs below a
+ * read floor today; the forward keeps a future one noticed, not only counted
+ * (gate: ontology_node_staged_config_native G5f — dropping it reddens).
  */
 function asCaller<T>(principal: Principal, fn: () => Promise<T>): Promise<T> {
 	const ambient = currentRequestContext();
@@ -259,6 +264,7 @@ function asCaller<T>(principal: Principal, fn: () => Promise<T>): Promise<T> {
 		session: ambient?.session ?? null,
 		requestId: ambient?.requestId ?? '',
 		clientIp: ambient?.clientIp ?? '',
+		stagedConfig: ambient?.stagedConfig,
 		get frontierRefusals() {
 			return ambient?.frontierRefusals;
 		},
@@ -270,11 +276,50 @@ function asCaller<T>(principal: Principal, fn: () => Promise<T>): Promise<T> {
 }
 
 /**
+ * THE HOP FLOOR OF A SEARCH (owner rulings sheet 2026-11-27, SEARCH-ACL;
+ * search/component_key.ts): the `${section}_${component}` pairs the effective
+ * request_config of `hopComponent` names at each of `sources` — the children
+ * the read path floors to read under that component (PHP get_subdatum,
+ * inheritSubdatumPermission). The CALLER has already decided which sources
+ * raise children (a profile / superuser basis or a floored hop component —
+ * never a rule grant, step 3 above). Built for THE principal (`asCaller`: the
+ * implicit config keeps only the children SHE may read), per call, nothing
+ * kept between calls (the S1 lesson in the module header).
+ */
+export async function searchHopFloor(
+	principal: Principal,
+	hopComponent: string,
+	sources: readonly string[],
+): Promise<ReadonlySet<string>> {
+	return asCaller(principal, async () => {
+		const pairs = new Set<string>();
+		for (const source of new Set(sources)) {
+			for (const pair of await floorPairsOf(source, hopComponent)) pairs.add(pair);
+		}
+		return pairs;
+	});
+}
+
+/**
+ * The component half of {@link profileReadPair}: the caller's PROFILE (or the
+ * superuser) reads `tipo` at `sectionTipo`, never a rule. A search HOP past
+ * the root asks only this (the read path asks no section grant there).
+ */
+export async function profileComponentGrant(
+	principal: Principal,
+	sectionTipo: string,
+	tipo: string,
+): Promise<boolean> {
+	const grant = await getPermissionGrant(principal, sectionTipo, tipo);
+	return grant.level >= 1 && grant.basis !== 'rule';
+}
+
+/**
  * The read door's pair (section read grant, then the component's own), each
  * answered by the caller's PROFILE (or the superuser), never by a rule — see
  * the module header, step 3.
  */
-async function profileReadPair(
+export async function profileReadPair(
 	principal: Principal,
 	sectionTipo: string,
 	tipo: string,

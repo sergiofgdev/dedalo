@@ -165,10 +165,22 @@ export interface SetupDeps {
 		context: DraftContext,
 	): { name: string; draft: PanelDraft };
 	pairedRecord: typeof import('../../publication_host/drafts.ts').pairedRecord;
-	/** The work system's own group (one machine), or null. */
-	engineGroup(): Promise<string | null>;
+	/** The account this work system runs as (one machine: its socket group is named from it), or null. */
+	engineAccount(): string | null;
 	/** The work system's media root (one machine, shared mode), or null. */
 	engineMediaRoot(): string | null;
+	/** The web server this work system runs behind (one machine: the draft's default), or null when the host does not tell. */
+	engineWebServer(): Promise<'apache' | 'nginx' | null>;
+	/** The instance Dédalo's installer made this work system as (system directories), or null (one machine: the draft's layout). */
+	engineInstallInstance(): Promise<string | null>;
+	/** This work system's entity name (config.entity, DEDALO_ENTITY): the draft file's `entity`, and the new database name's. */
+	engineEntity(): string | null;
+	/**
+	 * The NAMES of the MariaDB databases this work system publishes into (its diffusion domain's
+	 * targets), and the labels that name no database. Names only: the panel never reads, and a
+	 * draft never carries, a database account or password (owner decision 2026-11-28).
+	 */
+	publicationDatabases(): Promise<{ databases: string[]; invalid: string[] }>;
 	/** This work system's release tree, pinned Bun, account and agent-dependency state (§1.1). */
 	installSource(): Promise<InstallSource>;
 	oneMachineInstall: typeof import('../../publication_host/drafts.ts').oneMachineInstall;
@@ -200,6 +212,16 @@ export interface SetupDeps {
 
 export type SetupDepsLoader = () => Promise<SetupDeps>;
 
+/**
+ * The panel's kit build: build_kit is root-only (requireRoot), and it is the ONE caller that may
+ * build the kit of an UNRELEASED build (kit_build.ts KitBuildOptions.allowUnreleased).
+ */
+export function rootKitBuild(
+	build: typeof import('../../publication_host/kit_build.ts').buildPanelKit,
+): SetupDeps['buildKit'] {
+	return (name, draft) => build(name, draft, {}, { allowUnreleased: true });
+}
+
 /** The activity verbs the panel writes (see SetupDeps.audit). */
 export type AuditVerb = 'SAVE' | 'DELETE';
 
@@ -214,7 +236,7 @@ export async function loadDefaultSetupDeps(): Promise<SetupDeps> {
 	const { config } = await import('../../../config/config.ts');
 	const { assertTestMediaRoot } = await import('../../media/test_media_root.ts');
 	const { pushAnswerWithinMs } = await import('./publication_hosts.ts');
-	const { projectRoot } = await import('../../../config/env.ts');
+	const { projectRoot, privateDir } = await import('../../../config/env.ts');
 	return {
 		loadRegistry: registry.loadRegistry,
 		loadDrafts: drafts.loadDrafts,
@@ -223,7 +245,7 @@ export async function loadDefaultSetupDeps(): Promise<SetupDeps> {
 		validateDraft: drafts.validateDraft,
 		proposeDraft: drafts.proposeDraft,
 		pairedRecord: drafts.pairedRecord,
-		engineGroup: ownGroupName,
+		engineAccount: ownUserName,
 		// The shared media tree a one-machine draft proposes: it goes into a draft, then a kit,
 		// and the publication host built from it serves files out of it — so under the suite's
 		// test-media seam it must be the MARKED suite root, never an installation's tree (the
@@ -234,15 +256,34 @@ export async function loadDefaultSetupDeps(): Promise<SetupDeps> {
 				? null
 				: assertTestMediaRoot(root, 'publication_host_setup.engineMediaRoot');
 		},
+		// The site file the installer wrote for THIS instance (work_web_server.ts), read on demand.
+		engineWebServer: async () => {
+			const { workWebServer } = await import('../../publication_host/work_web_server.ts');
+			return workWebServer();
+		},
+		engineInstallInstance: async () => {
+			const { workInstallInstance } = await import('../../publication_host/work_web_server.ts');
+			return workInstallInstance();
+		},
+		engineEntity: () => config.entity ?? null,
+		// Through the diffusion FACADE, lazily (the boundary every core widget keeps): the same
+		// names the publish path writes to, each through its identifier chokepoint.
+		publicationDatabases: async () => {
+			const { publicationTargetDatabases } = await import('../../../diffusion/api/info.ts');
+			return publicationTargetDatabases();
+		},
 		installSource: async () => ({
 			root: projectRoot,
 			// the pinned Bun this engine runs on: the one the release's dependencies are for
 			bun: process.execPath,
 			user: ownUserName(),
+			privateDir,
 			agentDeps: await agentDepsInstalled(projectRoot),
+			// this work system's own entity name: the draft file's `entity` (API v1's API_ENTITY)
+			entity: config.entity,
 		}),
 		oneMachineInstall: drafts.oneMachineInstall,
-		buildKit: (name, draft) => kits.buildPanelKit(name, draft),
+		buildKit: rootKitBuild(kits.buildPanelKit),
 		cachedKit: (name, draft) => kits.cachedPanelKit(name, draft),
 		readKit: kits.readPanelKit,
 		removeKit: (name) => kits.removePanelKit(name),
@@ -256,19 +297,6 @@ export async function loadDefaultSetupDeps(): Promise<SetupDeps> {
 		audit: auditActivity,
 		answerWithinMs: () => pushAnswerWithinMs(config.ops.idleTimeoutSeconds),
 	};
-}
-
-/** This process's group name (/etc/group by gid), or null when it cannot be named. */
-async function ownGroupName(): Promise<string | null> {
-	const gid = process.getgid?.();
-	if (gid === undefined) return null;
-	try {
-		const { readFile } = await import('node:fs/promises');
-		return groupNameIn(await readFile('/etc/group', 'utf8'), gid);
-	} catch {
-		// no /etc/group (not a Unix host): the operator names the group
-		return null;
-	}
 }
 
 /** This process's account name (the account that runs Dédalo), or null for a nameless uid. */
@@ -285,33 +313,59 @@ function ownUserName(): string | null {
 /**
  * Are the agent's production dependencies present in the tree (`bun run hostagent:install`
  * ran)? Every `dependencies` entry of the agent's package.json must have its own package.json
- * under the agent's node_modules. An unreadable package.json is `false`: the block then
- * installs them, and the install is what reports a broken tree. Async (request path).
+ * under the agent's node_modules; no development package may be there (init's own rule,
+ * AGENT_DEV_DEPENDENCIES: init refuses such a source; read from the package.json's
+ * devDependencies, which that list is held equal to); and Bun's in-tree cache must be absent
+ * (AGENT_IN_TREE_CACHE: its absolute links make install.sh refuse the whole source). A tree
+ * failing either is NOT ready — the block's step 2 then reinstalls node_modules afresh. An unreadable package.json is `false`: the
+ * block then installs them, and the install is what reports a broken tree. Async (request path).
  */
 export async function agentDepsInstalled(root: string): Promise<boolean> {
-	const { access, readFile } = await import('node:fs/promises');
+	const { AGENT_IN_TREE_CACHE } = await import('../../publication_host/drafts.ts');
 	const agentDir = join(root, 'publication', 'host_agent');
+	// The development packages are the judged tree's OWN devDependencies — the list init's
+	// AGENT_DEV_DEPENDENCIES is held equal to (tests/provision_plan.test.ts) — read here, not
+	// imported: the engine reaches the agent package only through its admitted leaves.
+	const devNames = await installedRuntimeDeps(agentDir);
+	if (devNames === null) return false;
+	const forbidden = [AGENT_IN_TREE_CACHE, ...devNames.map((name) => join('node_modules', name))];
+	for (const rel of forbidden) {
+		if (!(await provenAbsent(join(agentDir, rel)))) return false;
+	}
+	return true;
+}
+
+/** The agent's devDependencies when every runtime dependency is installed; null otherwise. */
+async function installedRuntimeDeps(agentDir: string): Promise<string[] | null> {
+	const { access, readFile } = await import('node:fs/promises');
 	try {
 		const manifest = JSON.parse(await readFile(join(agentDir, 'package.json'), 'utf8')) as {
 			dependencies?: Record<string, string>;
+			devDependencies?: Record<string, string>;
 		};
-		const names = Object.keys(manifest.dependencies ?? {});
 		await Promise.all(
-			names.map((name) => access(join(agentDir, 'node_modules', name, 'package.json'))),
+			Object.keys(manifest.dependencies ?? {}).map((name) =>
+				access(join(agentDir, 'node_modules', name, 'package.json')),
+			),
 		);
-		return true;
+		return Object.keys(manifest.devDependencies ?? {});
 	} catch {
-		return false;
+		return null;
 	}
 }
 
-/** The name of group `gid` in an /etc/group text, or null. */
-function groupNameIn(text: string, gid: number): string | null {
-	for (const line of text.split('\n')) {
-		const [name, , id] = line.split(':');
-		if (name !== undefined && id !== undefined && Number(id) === gid) return name;
+/**
+ * True only when `path` is ABSENT. Present (a file, a directory or a link): install.sh or init
+ * refuses the tree. Any other answer (EACCES…) is not proven absent: the block reinstalls.
+ */
+async function provenAbsent(path: string): Promise<boolean> {
+	const { lstat } = await import('node:fs/promises');
+	try {
+		await lstat(path);
+		return false;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === 'ENOENT';
 	}
-	return null;
 }
 
 /** The activity row: WHAT on the maintenance area (dd88), the payload names no secret. */
@@ -376,7 +430,9 @@ function registryFailure(error: unknown): unknown {
 /** What a person reads for each kit refusal (engine-authored; kit_build.ts KitBuildReason). */
 export const KIT_REASON_SENTENCES: Readonly<Record<string, string>> = Object.freeze({
 	no_verified_release:
-		'This engine runs from a checkout, not a verified release: the panel ships only what the updater verified. Build the kit on the checkout with bun run hostagent:pack.',
+		'This work system has no verified release and its tree cannot name an unreleased build (no agent package, or an unreadable version). Build the kit on the checkout with bun run hostagent:pack.',
+	unreleased_not_allowed:
+		'This work system has no verified release: the kit of an unreleased build is built only by the root user, with Build kit.',
 	unsafe_seams: 'The kit build was asked for an unsafe location. This is a fault of this server.',
 	missing_manifest:
 		'This release has no publication manifest (installed before it existed): update the engine, or build the kit on a checkout with bun run hostagent:pack.',
@@ -562,19 +618,86 @@ const proposeDraftAction: Action = async (options, principal, loadDeps) => {
 	const { domain, machines, apis, listenHost } = proposalOptions(options);
 	const deps = await loadDeps();
 	const context = loadContext(deps);
-	const proposal = deps.proposeDraft(
-		{
-			domain,
-			machines,
-			listenHost,
-			apis,
-			engineGroup: machines === 'one' ? await deps.engineGroup() : null,
-			mediaRoot: machines === 'one' ? deps.engineMediaRoot() : null,
+	// The databases the public APIs will read are the ones THIS work system publishes into: the
+	// panel names them (names only), the operator keeps the ones this website serves.
+	const targets = await deps.publicationDatabases();
+	const input = {
+		domain,
+		machines,
+		listenHost,
+		apis,
+		...(await engineFacts(deps, machines)),
+		databases: targets.databases,
+		...newDatabaseRequest(targets, deps.engineEntity),
+	};
+	let proposal: ReturnType<typeof deps.proposeDraft>;
+	try {
+		// a domain nothing derives from is refused on site.domain, never proposed as empty names
+		proposal = deps.proposeDraft(input, context);
+	} catch (error) {
+		throw draftRefusal(error);
+	}
+	// `target_databases`: what exists, so the form can say which names apply (and that none does).
+	return {
+		data: {
+			...proposal,
+			target_databases: targets.databases,
+			invalid_target_databases: targets.invalid,
+			new_database: proposedNewDatabase(input, proposal.draft),
 		},
-		context,
-	);
-	return { data: proposal };
+	};
 };
+
+/**
+ * What this work system's own host tells a ONE-machine proposal (on two machines the other server
+ * is not this one's to know: nothing): its account, its media root, the web server it runs behind
+ * (the publication site is one more site of it), and whether the installer laid it out in /opt and
+ * /srv (the same layout is suggested).
+ */
+export async function engineFacts(
+	deps: Pick<
+		SetupDeps,
+		'engineAccount' | 'engineMediaRoot' | 'engineWebServer' | 'engineInstallInstance'
+	>,
+	machines: 'one' | 'two',
+): Promise<{
+	engineAccount: string | null;
+	mediaRoot: string | null;
+	webServer: 'apache' | 'nginx' | null;
+	systemInstall: boolean;
+}> {
+	if (machines !== 'one')
+		return { engineAccount: null, mediaRoot: null, webServer: null, systemInstall: false };
+	return {
+		engineAccount: deps.engineAccount(),
+		mediaRoot: deps.engineMediaRoot(),
+		webServer: await deps.engineWebServer(),
+		systemInstall: (await deps.engineInstallInstance()) !== null,
+	};
+}
+
+/**
+ * A work system that publishes into NO database at all (no target, not even a label that yields
+ * no name) asks for a NEW name, as the guided install proposes it (drafts.ts newDatabaseNames, on
+ * this work system's entity). One that publishes somewhere asks for none.
+ */
+export function newDatabaseRequest(
+	targets: { readonly databases: readonly string[]; readonly invalid: readonly string[] },
+	entity: () => string | null,
+): { newDatabase?: { entity: string | null } } {
+	return targets.databases.length === 0 && targets.invalid.length === 0
+		? { newDatabase: { entity: entity() } }
+		: {};
+}
+
+/** The new name the draft was given (the form says it is new), or null when none was asked for or none could be proposed. */
+export function proposedNewDatabase(
+	input: { readonly newDatabase?: unknown },
+	draft: Pick<PanelDraft, 'databases'>,
+): string | null {
+	if (input.newDatabase === undefined) return null;
+	return draft.databases?.v2?.[0] ?? null;
+}
 
 const saveDraftAction: Action = async (options, principal, loadDeps) => {
 	requireRoot(principal, 'save_draft');
@@ -698,10 +821,17 @@ const buildKitAction: Action = async (options, principal, loadDeps) => {
 	logLine('build_kit', name, principal, `sha256=${kit.sha256} release=${kit.release}`);
 	return {
 		data: kitSummary(kit),
-		msg: `OK. Kit ${kit.file_name} built for release ${kit.release}: sha256 ${kit.sha256}.`,
+		msg: `OK. Kit ${kit.file_name} built for ${kitReleaseLabel(kit)}: sha256 ${kit.sha256}.`,
 		extend: { running: false },
 	};
 };
+
+/** Which kind of release the kit was built from, said by name (never a bare marked id). */
+export function kitReleaseLabel(kit: Pick<PanelKit, 'release' | 'kind'>): string {
+	return kit.kind === 'unreleased'
+		? `UNRELEASED BUILD ${kit.release} (this work system's own tree; it has no verified release)`
+		: `release ${kit.release}`;
+}
 
 /** download_kit: the built kit's bytes (base64), re-hashed at read time, with its sha256. */
 const downloadKitAction: Action = async (options, principal, loadDeps) => {

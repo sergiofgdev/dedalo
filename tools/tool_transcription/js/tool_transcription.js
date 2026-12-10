@@ -70,6 +70,7 @@
 // import
 	import { dd_console, get_json_langs } from '../../../core/common/js/utils/index.js'
 	import { data_manager } from '../../../core/common/js/data_manager.js'
+	import { event_manager } from '../../../core/common/js/event_manager.js'
 	import { refused_by_page_identity } from '../../../core/common/js/error_dispatch.js'
 	import { request_failed, response_data } from '../../../core/common/js/api_error.js'
 	import { error_text } from '../../../core/common/js/render_api_error.js'
@@ -78,6 +79,7 @@
 	import { render_tool_transcription } from './render_tool_transcription.js'
 	import { parse_transcript, segments_to_html, tc_to_seconds } from '../transcribers/lib/paragraphs.js'
 	import { ui } from '../../../core/common/js/ui.js'
+	import { tr } from '../../../core/common/js/tr.js'
 	import { installed_answer, MODEL_STATES, model_state_of } from './transcription_report.js'
 
 
@@ -137,7 +139,16 @@ export const tool_transcription = function () {
 	tool_transcription.prototype.render		= tool_common.prototype.render
 	tool_transcription.prototype.destroy	= common.prototype.destroy
 	tool_transcription.prototype.refresh	= common.prototype.refresh
-	tool_transcription.prototype.edit		= render_tool_transcription.prototype.edit
+	// (!) A LAZY delegate, never `= render_tool_transcription.prototype.edit`.
+	// render_tool_transcription.js imports helpers from THIS module, so the two form
+	// an import cycle: when the render module is loaded FIRST (a test importing its
+	// exports, biome-sorted ahead of this file), this body evaluates while
+	// `render_tool_transcription` is still in its temporal dead zone and an eager
+	// read throws 'Cannot access before initialization' — the whole module fails.
+	// Resolving the binding at call time makes evaluation order irrelevant.
+	tool_transcription.prototype.edit		= function(...args) {
+		return render_tool_transcription.prototype.edit.apply(this, args)
+	}
 
 
 
@@ -1570,13 +1581,35 @@ tool_transcription.prototype.get_background_job_status = async function( job_id 
 * 2026-07-28). A transcription is by contract the lang's single main text, so
 * the tool STATES the slot instead of deriving it.
 *
+* RCX-037: a run's result belongs to the language it TRANSCRIBED. The run passes
+* that language as `lang`; when the component no longer shows it, nothing is
+* written (the save would land in whatever language the selector shows when
+* the run ends) and the promise rejects with the reason, which the caller
+* reports. Every caller states it — assign_speakers the language of the text
+* it opened on — and a call without it is refused (nothing written).
+*
 * @param {string} html - the TC-tagged paragraph HTML for component_text_area
+* @param {string} lang - the language the text belongs to (REQUIRED)
 * @returns {Promise} the component's change_value promise (normal save + refresh)
 */
-tool_transcription.prototype.save_transcription = function( html ) {
+tool_transcription.prototype.save_transcription = function( html, lang ) {
 
 	const self		= this
 	const component	= self.transcription_component
+
+	// REQUIRED (RCX-037): a caller that does not say which language its text
+	// belongs to cannot be checked, so it is refused rather than trusted
+	if (typeof lang!=='string' || lang==='') {
+		return Promise.reject(new Error(
+			'save_transcription: the language the text belongs to is required; nothing was saved.'
+		))
+	}
+	if (component.lang!==lang) {
+		return Promise.reject(new Error(
+			`The transcription was made in ${lang}, but the editor now shows ${component.lang}: it was not saved. ` +
+			`Switch back to ${lang} and run it again.`
+		))
+	}
 
 	return component.change_value({
 		changed_data : [Object.freeze({
@@ -1596,6 +1629,29 @@ tool_transcription.prototype.save_transcription = function( html ) {
 
 
 /**
+* HAS_TRANSCRIPTION_TEXT
+* Does the shown language already hold a transcription (item 1, or the first
+* item) with any visible text? A run replaces it, so the run asks first
+* (RCX-037). Tags and whitespace alone are not text.
+* @returns {boolean}
+*/
+tool_transcription.prototype.has_transcription_text = function() {
+
+	const entries	= ((this.transcription_component && this.transcription_component.data) || {}).entries || []
+	const item		= entries.find(el => el && el.id===1) || entries[0] || null
+	const value		= (item && typeof item.value==='string') ? item.value : ''
+
+	const text = value
+		.replace(/\[[^\]]*\]/g, '')	// dedalo tags ([TC_…], [person-…], [index-…])
+		.replace(/<[^>]*>/g, '')		// markup
+		.replace(/&nbsp;/g, ' ')
+
+	return text.trim().length > 0
+}//end has_transcription_text
+
+
+
+/**
 * BUILD_PLACEHOLDER_TAG
 * The UNRESOLVED speaker tag: the normal person-tag grammar with an EMPTY data
 * payload — that emptiness is what marks it assignable later. The label P<n>
@@ -1609,6 +1665,42 @@ export const build_placeholder_tag = function( n ) {
 
 	return `[person-a-${n}-P${n}-data::data]`
 }//end build_placeholder_tag
+
+
+/**
+* COLLECT_PERSON_TAGS
+* Every DISTINCT person tag in a transcription text, in first-seen order. The
+* label field never carries '-' (the tag field separator) and the data payload
+* uses single quotes, so this scan is exact.
+* (!) The scan is tr's shared `person_tag` mark — the LINEAR scanner, never an
+* inline lazy `-data:(.*?):data` regex: that was O(n²) on a line of
+* unterminated openers and froze the tab on "Assign speakers"
+* (gate: test_tool_transcription, hostile bound + equivalence with the old regex).
+*
+* @param {string} value - the stored html
+* @returns {Map<string,Object>} tag string -> {tag, label, data, count, indexes (first two)}
+*/
+export const collect_person_tags = function( value ) {
+
+	const pattern	= tr.get_mark_pattern('person_tag')
+	const found		= new Map()
+	let match
+	while ((match = pattern.exec( value ))!==null) {
+		const tag = match[0]
+		let entry = found.get( tag )
+		if (!entry) {
+			entry = { tag: tag, label: match[3], data: match[4], count: 0, indexes: [] }
+			found.set( tag, entry )
+		}
+		entry.count++
+		if (entry.indexes.length<2) {
+			entry.indexes.push( match.index )
+		}
+	}
+
+	return found
+}//end collect_person_tags
+
 
 
 /**
@@ -1658,25 +1750,14 @@ tool_transcription.prototype.assign_speakers = function( options ) {
 	const value		= (typeof opts.value==='string' && opts.value!=='')
 		? opts.value
 		: ((entries[key] || {}).value || '')
+	// the language `value` belongs to, fixed NOW (RCX-037): the binding is saved
+	// into it, never into whatever the selector shows when the dialog closes
+	const value_lang = (typeof opts.lang==='string' && opts.lang!=='')
+		? opts.lang
+		: ((self.transcription_component && self.transcription_component.lang) || null)
 
-	// Every DISTINCT person tag in the stored text. The label field never
-	// carries '-' (the tag field separator) and the data payload uses single
-	// quotes, so this scan is exact.
-	const TAG_RE	= /\[person-([a-z])-([0-9]{1,6})-([^-]{0,22}?)-data:(.*?):data\]/g
-	const found		= new Map() // tag string -> descriptor
-	let match
-	while ((match = TAG_RE.exec( value ))!==null) {
-		const tag = match[0]
-		let entry = found.get( tag )
-		if (!entry) {
-			entry = { tag: tag, label: match[3], data: match[4], count: 0, indexes: [] }
-			found.set( tag, entry )
-		}
-		entry.count++
-		if (entry.indexes.length<2) {
-			entry.indexes.push( match.index )
-		}
-	}
+	// Every DISTINCT person tag in the stored text (linear scan).
+	const found = collect_person_tags( value )
 	if (found.size===0 || persons.length===0) {
 		return Promise.resolve( false )
 	}
@@ -1823,17 +1904,28 @@ tool_transcription.prototype.assign_speakers = function( options ) {
 		button_apply.addEventListener('click', function(e){
 			e.stopPropagation()
 			// The binding: swap every changed tag, ALL occurrences, one save.
-			let new_value	= value
-			let changed		= false
+			// ONE simultaneous pass (RCX-038): each binding reads the ORIGINAL
+			// text, so a swap (Ana→Juan, Juan→Ana) or a re-bind onto a tag
+			// another row also moves can never chain into one person.
+			const bindings = []
 			for (const item of selects) {
 				if (item.select.value==='' || item.select.value===item.initial) continue
 				const person = persons[parseInt(item.select.value)]
 				if (!person || typeof person.tag!=='string') continue
-				new_value	= new_value.split( item.row.tag ).join( person.tag )
-				changed		= true
+				bindings.push({ from : item.row.tag, to : person.tag })
 			}
+			const new_value	= apply_speaker_bindings(value, bindings)
+			const changed	= bindings.length > 0
 			if (changed) {
-				self.save_transcription( new_value )
+				Promise.resolve( self.save_transcription( new_value, value_lang ) )
+					.catch(function(error){
+						console.error('[tool_transcription] the speaker binding could not be saved:', error);
+						// the dialog is gone by now: say it where the page says errors
+						event_manager.publish('notification', {
+							msg		: (error && error.message) ? error.message : String(error),
+							type	: 'error'
+						})
+					})
 			}
 			finish( changed, modal )
 		})
@@ -2279,6 +2371,39 @@ export const get_lang_label = function( lang ) {
 		? found.label
 		: (lang || 'Unknown lang')
 }//end get_lang_label
+
+
+
+/**
+* APPLY_SPEAKER_BINDINGS
+* Replace every occurrence of each binding's `from` tag with its `to` tag in ONE
+* pass over the original text (RCX-038). A sequential split/join chained the
+* replacements: the tag written by one binding was found again by the next, so
+* swapping two speakers gave every turn to one of them. Here a replacement is
+* never re-scanned. Longer tags win where one is a prefix of another.
+* @param {string} value - the transcription text
+* @param {Array<{from:string,to:string}>} bindings
+* @returns {string}
+*/
+export const apply_speaker_bindings = function(value, bindings) {
+
+	const map = new Map()
+	for (const binding of bindings || []) {
+		if (!binding || typeof binding.from!=='string' || binding.from==='' || typeof binding.to!=='string') continue
+		map.set(binding.from, binding.to)
+	}
+	if (map.size===0 || typeof value!=='string') {
+		return value
+	}
+
+	const escape_pattern = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+	const pattern = new RegExp(
+		[...map.keys()].sort((a, b) => b.length - a.length).map(escape_pattern).join('|'),
+		'g'
+	)
+
+	return value.replace(pattern, (match) => map.get(match))
+}//end apply_speaker_bindings
 
 
 

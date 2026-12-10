@@ -36,6 +36,9 @@ The tool is restricted to the **Ontology section**, where it appears as the *Ont
    - **Export** writes the ontology definition files.
 5. Each action asks for its own confirmation, runs, then repaints the status panel so you can verify the result.
 
+!!! note "Held nodes"
+    A node whose machine-name configuration is incomplete is **held**: it keeps its last good runtime row (or gets none, if it never had one) until its record is complete. **Refresh status** lists the held nodes of each hierarchy under its line, each with a link to the record to complete; a held node is a warning, not drift, and **Regenerate** keeps its row. **Export** is refused while a selected hierarchy holds a node. See [Machine names in the ontology](../../core/ontology/machine_names.md).
+
 ## Options
 
 | Action | What it does |
@@ -43,7 +46,7 @@ The tool is restricted to the **Ontology section**, where it appears as the *Ont
 | **Refresh status** | Inspects the selected hierarchies and reports drift (missing / stale / orphaned nodes). Read-only. |
 | **Repair TLDs** | Rewrites a record's TLD back to its section's. The only action that edits SOURCE records. |
 | **Regenerate** | Wipes and rebuilds a hierarchy's runtime nodes from the source, in one transaction per hierarchy. The fix for any drift. |
-| **Export** | Writes the ontology definition files (JSON and per-hierarchy dumps) for sharing between installations. |
+| **Export** | Writes the ontology definition files (JSON and per-hierarchy dumps) for sharing between installations. The test suite's `test` ontology is never exported: it is skipped from a selection (the result says so), and a selection of only `test` is refused. |
 
 !!! tip "Look before you rebuild"
     **Refresh status** changes nothing, so run it first — it tells you which nodes are off and by how much. Regenerate is safe to run on an in-sync hierarchy too: it rebuilds inside a single transaction, so anyone using the application keeps seeing the current ontology until the new one is complete.

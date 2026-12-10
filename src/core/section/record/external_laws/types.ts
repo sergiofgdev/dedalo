@@ -130,6 +130,12 @@ export type ExternalLawRefusalReason =
 	| 'source_not_object'
 	/** Law (c) shape without a string `component_to_search`. */
 	| 'component_to_search_missing'
+	/**
+	 * Law (c) with a malformed scope or seed (RCX-256): `section_to_search` that is
+	 * not absent / 'all' / an array of non-empty strings, or a `data_from_field`
+	 * that is present but not an array.
+	 */
+	| 'inverse_search_malformed'
 	/** Both sub-laws declared (PHP would take set_observed_data first). */
 	| 'both_sublaws'
 	/** A sub-law next to a top-level `data_from_field` (law (c)'s seed key). */
@@ -174,6 +180,17 @@ export interface LawComputeContext {
  * `_hi` index and — for source_overwrite — the pointer, all under the same
  * lock), so the kernel never needs a second read of it.
  */
+/**
+ * PHP's big-result freeze (v6 class.component_relation_common.php:2087,
+ * `$total_ar_result>2000`): above this the order-preserving merge is skipped
+ * AND the save is withheld (`$changed = false; // avoid expensive save`) —
+ * PHP computes but never persists. TS ports it as an explicit WRITE REFUSAL
+ * (counted + logged). Reachable on a real install: rsc387 → cult1/5 holds
+ * 4,547 referencers. Law (c) decides it under the lock with a search bounded
+ * at FREEZE+1 (RCX-255), never by materializing every referencer first.
+ */
+export const EXTERNAL_REFERENCES_FREEZE = 2000;
+
 export interface LawComputeResult {
 	/** False = the target record does not exist (the kernel no-ops). */
 	exists: boolean;
@@ -199,6 +216,13 @@ export interface LawComputeResult {
 	/** Whether PHP's >2000-reference freeze applies to this law. */
 	freeze: boolean;
 	/**
+	 * Law (c) under the LOCK stopped its search at
+	 * {@link EXTERNAL_REFERENCES_FREEZE}+1 hits (RCX-255): the freeze is decided
+	 * BEFORE the set is materialized, so `desired` is NOT built (empty) and
+	 * `referenceCount` is only a floor. The kernel refuses the write unread.
+	 */
+	overFreeze?: boolean;
+	/**
 	 * Never-narrow escapes hit while computing THIS record's value: non-empty =
 	 * the desired set is known incomplete, so the kernel withholds its drops.
 	 */
@@ -206,6 +230,19 @@ export interface LawComputeResult {
 }
 
 export type MergeOrder = 'stored' | 'desired';
+
+/**
+ * THE order each stored law merges in — the ONE statement: every law's compute
+ * returns `order: EXTERNAL_LAW_ORDER.<kind>`, and the record-write chokepoint's
+ * derived-slot judge (§3k) reads it to know whether a hand REORDER survives the
+ * next recompute ('stored': kept entries keep the stored order) or is rewritten
+ * ('desired': the law's order IS the value — a reorder would silently vanish).
+ */
+export const EXTERNAL_LAW_ORDER: Readonly<Record<StoredExternalLaw['kind'], MergeOrder>> = {
+	inverse_search: 'stored',
+	source_overwrite: 'desired',
+	observed_data: 'desired',
+};
 
 /** A component a law READS beyond the declared observe edges (U3 pass 3). */
 export interface LawDependency {

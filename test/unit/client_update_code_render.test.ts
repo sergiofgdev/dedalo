@@ -35,6 +35,7 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { Glob } from 'bun';
 
 const WIDGET_DIR = join(
 	import.meta.dir,
@@ -63,13 +64,26 @@ import {
 } from '../../client/dedalo/core/area_maintenance/widgets/update_code/js/update_code_channel.js';
 import {
 	apply_phase_frame,
+	health_tick_verdict,
 	init_phase_state,
+	RUN_STATE_DEADLINE_MS,
 	read_health_body,
 	resolve_final_frame,
 	resolve_health_outcome,
+	run_phase_since,
 	run_progress,
+	running_run_step,
+	SERVER_GONE_MS,
 	UPDATE_PHASES,
 } from '../../client/dedalo/core/area_maintenance/widgets/update_code/js/update_code_phases.js';
+import {
+	IMAGE_REQUEST_REFUSALS,
+	imageRequestRefusal,
+	widget as update_code_widget,
+} from '../../src/core/area_maintenance/widgets/update_code.ts';
+import { toDedaloError, toErrorBody } from '../../src/core/errors/convert.ts';
+import { getServerState, setServerState } from '../../src/core/resolve/server_state.ts';
+import { SUPERUSER_ID } from '../../src/core/security/permissions.ts';
 
 describe('update_code source shape', () => {
 	test('no blocking dialogs: every confirm is ui.confirm, no alert at all', () => {
@@ -1077,9 +1091,27 @@ describe('update_code developer-builds switch', () => {
 		// Without this the panel decides a same-version install by version alone —
 		// which reports every rollback as a success.
 		expect(render_src).toContain('install_digest');
-		expect(/resolve_health_outcome\(\s*state\s*,\s*version\s*,\s*digest/.test(render_src)).toBe(
-			true,
-		);
+		// OUTCOME: the tick's verdict (the poll's whole decision since review #11)
+		// decides a same-version answer by the digest it is handed
+		const NEW = 'a'.repeat(64);
+		const OLD = 'b'.repeat(64);
+		const tick = (digest: string) =>
+			health_tick_verdict({
+				version: '7.0.1',
+				progress: run_progress(null),
+				run: null,
+				run_state: null,
+				deadline: 0,
+				now: 1,
+				state: { ...init_phase_state('7.0.1', NEW), mode: 'polling' },
+				digest,
+				boot_schema: null,
+				boot_schema_moved: null,
+			}).action;
+		expect(tick(NEW)).toBe('updated');
+		expect(tick(OLD)).toBe('rolled_back');
+		// and the poller hands it the digest /health answered
+		expect(/health_tick_verdict\(\{[^}]*\bdigest\b/.test(render_src)).toBe(true);
 	});
 
 	test('the installed archive digest is what the tracker expects (from the manifest item)', () => {
@@ -1455,16 +1487,422 @@ describe('update_code image channel: source shape', () => {
 		expect(
 			types.filter((type) => master_labels[`update_code_change_${type}`] === undefined),
 		).toEqual([]);
-		const refusal_block = widget_src.slice(
-			widget_src.indexOf('const IMAGE_REQUEST_REFUSALS'),
-			widget_src.indexOf('});', widget_src.indexOf('const IMAGE_REQUEST_REFUSALS')),
-		);
-		const reasons = [...refusal_block.matchAll(/^\t([a-z_]+):/gm)].map((match) => match[1]);
-		expect(reasons.length).toBe(7); // dev_channel_not_enabled retired (Docker has no dev images)
+		// every refusal id the widget can put in details.refusal: the CLOSED table
+		// itself (imported, not parsed — W9 review3 S2-3)
+		const reasons = Object.keys(IMAGE_REQUEST_REFUSALS);
+		expect(reasons.length).toBe(12);
+		for (const id of ['nightly_image', 'data_version_pending', 'data_version_ahead'])
+			expect(reasons).toContain(id);
 		expect(
 			reasons.filter(
 				(reason) => master_labels[`update_code_image_refused_${reason}`] === undefined,
 			),
 		).toEqual([]);
+	});
+});
+
+// ---------------------------------------------------------------------------
+// W9 review3 S2-3/#13: the CLIENT half of the refusal wording. The server gate
+// (image_update_request_native) proves the serialized body carries
+// details.refusal; this proves the panel READS it: image_refusal_text, extracted
+// from the client source and run on the converter's real body.
+// ---------------------------------------------------------------------------
+describe('image request refusal: the panel words the serialized id', () => {
+	const fn =
+		/const image_refusal_text = function\(error\) \{([\s\S]*?)\n\}\/\/end image_refusal_text/.exec(
+			render_src,
+		)?.[1];
+	/** The client function, with the master catalog as get_label and a marked server-sentence fallback. */
+	const image_refusal_text = new Function(
+		'get_label',
+		'error_text',
+		'error',
+		fn ?? 'throw new Error("image_refusal_text moved — update this gate")',
+	).bind(null, master_labels, (error: { message?: string }) => `SERVER: ${error?.message}`) as (
+		error: unknown,
+	) => string;
+	const bodyOf = (error: unknown) => toErrorBody(toDedaloError(error));
+
+	test('every closed id, through the converter, is worded by ITS label — never the English fallback', () => {
+		expect(fn, 'image_refusal_text moved — update this gate').toBeDefined();
+		const ids = Object.keys(IMAGE_REQUEST_REFUSALS) as (keyof typeof IMAGE_REQUEST_REFUSALS)[];
+		expect(ids.length).toBeGreaterThan(0);
+		for (const id of ids) {
+			expect({ id, text: image_refusal_text(bodyOf(imageRequestRefusal(id))) }).toEqual({
+				id,
+				text: master_labels[`update_code_image_refused_${id}`] as string,
+			});
+		}
+		// a refusal that carried the door's own sentence is still worded by its id's label
+		expect(
+			image_refusal_text(
+				bodyOf(
+					imageRequestRefusal(
+						'nightly_image',
+						undefined,
+						'Docker has no nightly images: 7.1.0-dev …',
+					),
+				),
+			),
+		).toBe(master_labels.update_code_image_refused_nightly_image as string);
+		// control: an id with no label falls back to the server sentence (the function is live)
+		expect(image_refusal_text(bodyOf(imageRequestRefusal('zz_unlabelled' as never)))).toStartWith(
+			'SERVER: ',
+		);
+	});
+
+	test('the REAL widget door (this checkout is no image install) reaches the panel as not_image_channel', async () => {
+		// the door's own preconditions first (superuser, maintenance mode — as
+		// image_update_request_native drives it), restored after
+		const was = getServerState().maintenance_mode;
+		setServerState({ maintenance_mode: true });
+		let thrown: unknown = null;
+		try {
+			await update_code_widget.apiActions?.request_image_update?.({ version: '7.0.1' }, {
+				userId: SUPERUSER_ID,
+			} as never);
+		} catch (error) {
+			thrown = error;
+		} finally {
+			setServerState({ maintenance_mode: was });
+		}
+		expect(thrown).not.toBeNull();
+		expect(image_refusal_text(bodyOf(thrown))).toBe(
+			master_labels.update_code_image_refused_not_image_channel as string,
+		);
+	});
+});
+
+// RCX-040 — a non-terminal update run is never given a verdict by the poller.
+describe('running update run: no verdict while the server says it is not terminal (RCX-040)', () => {
+	// drive the poller's step over a long run, one answered tick every 2 s
+	const drive = (run: Record<string, unknown>, seconds: number) => {
+		let last_state: string | null = null;
+		let deadline = 0 + 120000;
+		const actions = new Set<string>();
+		let first_stalled: number | null = null;
+		for (let t = 0; t <= seconds * 1000; t += 2000) {
+			const step = running_run_step({ run, last_state, deadline, now: t });
+			last_state = step.last_state;
+			deadline = step.deadline;
+			actions.add(step.action);
+			if (step.action === 'stalled' && first_stalled === null) first_stalled = t;
+			if (step.action !== 'poll') break;
+		}
+		return { actions, first_stalled };
+	};
+
+	test('terminal:false past 600 s (and hours) keeps polling — never stalled, never settled', () => {
+		const run = {
+			state: 'SCHEMA_APPLIED',
+			terminal: false,
+			phase: { kind: 'schema', started: '2026-12-06T10:00:00Z' },
+		};
+		expect([...drive(run, 700).actions]).toEqual(['poll']);
+		expect([...drive(run, 4 * 3600).actions]).toEqual(['poll']);
+	});
+
+	test('an older server (no terminal key) stops at the deadline as stalled — never a success path', () => {
+		const { actions, first_stalled } = drive({ state: 'SCHEMA_APPLIED' }, 700);
+		expect([...actions]).toEqual(['poll', 'stalled']);
+		expect(first_stalled).toBe(RUN_STATE_DEADLINE_MS);
+	});
+
+	test('a new state moves the older server deadline', () => {
+		const first = running_run_step({ run: { state: 'A' }, last_state: null, deadline: 0, now: 0 });
+		const later = running_run_step({
+			run: { state: 'B' },
+			last_state: 'A',
+			deadline: first.deadline,
+			now: 590000,
+		});
+		expect(later.deadline).toBe(590000 + RUN_STATE_DEADLINE_MS);
+	});
+
+	test('terminal:true with a state the client does not know settles (the version verdict reads it)', () => {
+		expect(
+			running_run_step({
+				run: { state: 'NEW_TERMINAL', terminal: true },
+				last_state: null,
+				deadline: 0,
+				now: 0,
+			}).action,
+		).toBe('settle');
+	});
+
+	test('the phase sentence names the phase; none between phases', () => {
+		expect(
+			run_phase_since({ kind: 'data', started: '2026-12-06T10:00:00Z' }, 'applying %s since %s'),
+		).toStartWith('applying data since ');
+		expect(run_phase_since(null, 'x %s %s')).toBeNull();
+		expect(master_labels.update_code_still_applying).toBeString();
+		expect(master_labels.update_code_run_stalled).toBeString();
+	});
+
+	test('the stall label states the deadline it is reported at, in every catalog', () => {
+		const minutes = String(RUN_STATE_DEADLINE_MS / 60000);
+		expect(master_labels.update_code_run_stalled).toContain(`${minutes} minutes`);
+		const catalog_dir = join(import.meta.dir, '../../src/core/labels/catalog');
+		let checked = 0;
+		for (const file of new Glob('lg-*.json').scanSync({ cwd: catalog_dir })) {
+			const text = (
+				JSON.parse(readFileSync(join(catalog_dir, file), 'utf8')) as Record<string, string>
+			).update_code_run_stalled;
+			if (text === undefined) continue; // an empty catalog falls back to master
+			// native digit systems (Bengali ১০, Devanagari १०, Arabic-Indic ١٠) read as ASCII
+			const ascii = text.replace(
+				/[\u0660-\u0669\u06F0-\u06F9\u0966-\u096F\u09E6-\u09EF]/g,
+				(digit) => {
+					const code = digit.charCodeAt(0);
+					const zero =
+						[0x0660, 0x06f0, 0x0966, 0x09e6].find((base) => code >= base && code <= base + 9) ??
+						code;
+					return String(code - zero);
+				},
+			);
+			expect(ascii, file).toContain(minutes);
+			checked++;
+		}
+		expect(checked).toBeGreaterThan(10);
+	});
+
+	// OUTCOME (review #11): the poll's whole decision is health_tick_verdict, in its
+	// order. A non-terminal run never gets a verdict, however late — not success,
+	// not failure, not the server-gone deadline.
+	describe('health_tick_verdict: a running update run is never given a verdict', () => {
+		const state = { ...init_phase_state('6.4.1'), mode: 'polling' };
+		const base = {
+			version: '6.4.1',
+			run_state: null,
+			state,
+			digest: null,
+			boot_schema: null,
+			boot_schema_moved: null,
+		};
+		const running = (run: object, deadline: number, now: number) =>
+			health_tick_verdict({ ...base, run, progress: run_progress(run), deadline, now });
+
+		test('terminal:false polls past the server-gone and the run deadlines', () => {
+			const run = { state: 'APPLYING', terminal: false };
+			for (const now of [
+				SERVER_GONE_MS + 1,
+				RUN_STATE_DEADLINE_MS + 1,
+				10 * RUN_STATE_DEADLINE_MS,
+			]) {
+				const verdict = running(run, 0, now);
+				expect(verdict.action, `now ${now}`).toBe('poll');
+				expect(verdict.deadline).toBe(now + SERVER_GONE_MS);
+			}
+		});
+
+		test('an older server (no terminal flag) polls until its run stops moving, then stalls — never fails', () => {
+			const run = { state: 'APPLYING' };
+			const first = running(run, 0, 0);
+			expect(first.action).toBe('poll');
+			const still = health_tick_verdict({
+				...base,
+				run,
+				progress: run_progress(run),
+				run_state: 'APPLYING',
+				deadline: first.deadline,
+				now: first.deadline - 1,
+			});
+			expect(still.action).toBe('poll');
+			const stalled = health_tick_verdict({
+				...base,
+				run,
+				progress: run_progress(run),
+				run_state: 'APPLYING',
+				deadline: first.deadline,
+				now: first.deadline + 1,
+			});
+			expect(stalled.action).toBe('stalled');
+		});
+
+		test('controls: the verdicts after the run (order kept)', () => {
+			// no run, the expected version answers → updated
+			expect(
+				health_tick_verdict({
+					...base,
+					run: null,
+					progress: run_progress(null),
+					deadline: 0,
+					now: 1,
+				}).action,
+			).toBe('updated');
+			// the old version answers → rolled back
+			expect(
+				health_tick_verdict({
+					...base,
+					version: '6.4.0',
+					run: null,
+					progress: run_progress(null),
+					deadline: 0,
+					now: 1,
+				}).action,
+			).toBe('rolled_back');
+			// no answer before the deadline → poll; after → deadline
+			expect(
+				health_tick_verdict({
+					...base,
+					version: null,
+					run: null,
+					progress: run_progress(null),
+					deadline: 10,
+					now: 1,
+				}).action,
+			).toBe('poll');
+			expect(
+				health_tick_verdict({
+					...base,
+					version: null,
+					run: null,
+					progress: run_progress(null),
+					deadline: 10,
+					now: 11,
+				}).action,
+			).toBe('deadline');
+			// a resumed panel with nothing to compare → unconfirmed, never a rollback
+			const bare = { ...base, state: { ...init_phase_state(), mode: 'polling' } };
+			expect(
+				health_tick_verdict({
+					...bare,
+					version: '6.4.0',
+					run: null,
+					progress: run_progress(null),
+					deadline: 0,
+					now: 1,
+				}).action,
+			).toBe('unconfirmed');
+		});
+	});
+
+	// OUTCOME (final review #2): the run's own verdict wins over the version the
+	// server answers — a failed / restore-needing run is never 'updated', a
+	// rolling-back run never gets a version verdict, and a terminal state this
+	// client does not know settles into the version verdict.
+	describe('health_tick_verdict: the run verdicts, in order', () => {
+		const state = { ...init_phase_state('6.4.1'), mode: 'polling' };
+		const base = {
+			run_state: null,
+			state,
+			digest: null,
+			boot_schema: null,
+			boot_schema_moved: null,
+		};
+		const tick = (run: object | null, version: string | null, deadline = 10, now = 1) =>
+			health_tick_verdict({ ...base, version, run, progress: run_progress(run), deadline, now });
+
+		test('a failed run → run_failed, although the expected version answers', () => {
+			for (const run_state of ['MANUAL', 'ABANDONED', 'FAILED_PRE_SWAP', 'REFUSED']) {
+				expect(tick({ state: run_state, terminal: true }, '6.4.1').action, run_state).toBe(
+					'run_failed',
+				);
+			}
+		});
+
+		test('a run that needs a database restore → needs_restore, although the expected version answers', () => {
+			expect(tick({ state: 'NEEDS_DB_RESTORE', terminal: true }, '6.4.1').action).toBe(
+				'needs_restore',
+			);
+			expect(tick({ state: 'NEEDS_DB_RESTORE', terminal: true }, '6.4.0').action).toBe(
+				'needs_restore',
+			);
+		});
+
+		test('a rolling-back run is never given a version verdict: poll, then the deadline', () => {
+			const run = { state: 'ROLLED_BACK_CODE', terminal: true };
+			for (const version of ['6.4.1', '6.4.0']) {
+				expect(tick(run, version, 10, 1).action, version).toBe('poll');
+				expect(tick(run, version, 10, 11).action, version).toBe('deadline');
+			}
+		});
+
+		test('settle: a terminal state this client does not know falls to the version verdict', () => {
+			const run = { state: 'SOME_FUTURE_STATE', terminal: true };
+			const updated = tick(run, '6.4.1');
+			expect(updated.action).toBe('updated');
+			expect((updated.step as { action?: string } | null)?.action).toBe('settle');
+			expect(tick(run, '6.4.0').action).toBe('rolled_back');
+		});
+	});
+
+	// DERIVED (final review #2, replaces the spelling census): every action the
+	// verdict RETURNS on the corpus below is handled by the poller — a `case`
+	// label of its `switch (verdict.action)`, or 'poll', the default (keep
+	// watching). An action the poller does not handle would silently poll forever.
+	test('every verdict action is a case label of the poller switch', () => {
+		const state = { ...init_phase_state('6.4.1'), mode: 'polling' };
+		const bare = { ...init_phase_state(), mode: 'polling' };
+		const base = { run_state: null, digest: null, boot_schema: null, boot_schema_moved: null };
+		const runs = [
+			null,
+			{ state: 'APPLYING', terminal: false },
+			{ state: 'APPLYING' },
+			{ state: 'CONFIRMED', terminal: true },
+			{ state: 'NEEDS_DB_RESTORE', terminal: true },
+			{ state: 'ROLLED_BACK_CODE', terminal: true },
+			{ state: 'FAILED_PRE_SWAP', terminal: true },
+			{ state: 'SOME_FUTURE_STATE', terminal: true },
+		];
+		const actions = new Set<string>();
+		for (const run of runs)
+			for (const version of [null, '6.4.1', '6.4.0'])
+				for (const st of [state, bare])
+					for (const [deadline, now, run_state] of [
+						[10, 1, null],
+						[10, 11, null],
+						[10, 11, 'APPLYING'],
+					] as const)
+						for (const boot_schema_moved of [null, true, false])
+							actions.add(
+								health_tick_verdict({
+									...base,
+									state: st,
+									version,
+									run,
+									progress: run_progress(run),
+									deadline,
+									now,
+									run_state,
+									boot_schema: boot_schema_moved === null ? null : 'failed',
+									boot_schema_moved,
+								}).action,
+							);
+		// the corpus reaches every documented action (a vacuous set proves nothing)
+		expect([...actions].sort()).toEqual(
+			[
+				'deadline',
+				'needs_restore',
+				'poll',
+				'rolled_back',
+				'run_failed',
+				'schema_failed',
+				'stalled',
+				'unconfirmed',
+				'updated',
+			].sort(),
+		);
+		const at = render_src.indexOf('switch (verdict.action) {');
+		expect(at).toBeGreaterThan(-1);
+		expect(render_src.slice(0, at)).toContain('const verdict = health_tick_verdict({');
+		// the switch block, by brace depth
+		let depth = 0;
+		let end = at;
+		for (let i = render_src.indexOf('{', at); i < render_src.length; i++) {
+			if (render_src[i] === '{') depth++;
+			else if (render_src[i] === '}' && --depth === 0) {
+				end = i;
+				break;
+			}
+		}
+		const block = render_src.slice(at, end);
+		const labels = new Set([...block.matchAll(/^\s*case '([a-z_]+)'\s*:/gm)].map((m) => m[1]));
+		for (const action of actions) {
+			if (action === 'poll') continue;
+			expect(labels.has(action), `poller switch has no case '${action}'`).toBe(true);
+		}
+		expect(/^\s*default\s*:/m.test(block)).toBe(true);
+		expect(render_src.includes('running_run_step(')).toBe(false);
 	});
 });

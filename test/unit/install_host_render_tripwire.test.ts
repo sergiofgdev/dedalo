@@ -70,8 +70,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { CONFIG_CATALOG } from '../../src/config/catalog/index.ts';
 import {
+	PLANNED_KEYS,
 	parseWritableRootsManifest,
 	type WritableRootsManifest,
+	writableRootsRefusal,
 	writableRootsViolations,
 } from '../../src/config/writable_roots.ts';
 import type { HostCommand, HostPlanCtx } from '../../src/core/install/host/contract.ts';
@@ -108,10 +110,12 @@ import {
 	readShippedDigests,
 	SHIPPED_DIGESTS_FILE,
 } from '../../src/core/install/host/systemd/shipped_digests.ts';
+import { DEFAULT_BODY_CAPS } from '../../src/core/install/host/web/body_limits.ts';
 import { CATCH_ALL_STAMP, catchAllPath } from '../../src/core/install/host/web/catch_all.ts';
 import { nginxSites } from '../../src/core/install/host/web/clash.ts';
+import { NGINX_SYMLINK_POLICY, sameMapRules } from '../../src/core/install/host/web/nginx.ts';
 import { SECURITY_HEADERS } from '../../src/core/install/host/web/site.ts';
-import { buildInstallPlan } from '../../src/core/install/install_plan.ts';
+import { backupDbDir, buildInstallPlan } from '../../src/core/install/install_plan.ts';
 import { buildNginxConf, buildNginxMap } from '../../src/core/media/protection.ts';
 import {
 	HOST_VARIANTS,
@@ -131,7 +135,7 @@ import { escapeRegExp } from '../helpers/regex_escape.ts';
 
 /** The effective unit of `template` for the instance of `ctx` (its drop-in, when it has one). */
 function effective(ctx: HostPlanCtx, template: UnitTemplate): Map<string, string[]> {
-	const dropins = instanceDropins(ctx.paths, ctx.row, ctx.answers, stampOf(ctx))
+	const dropins = instanceDropins(ctx.paths, ctx.row, ctx.answers, stampOf(ctx), DEFAULT_BODY_CAPS)
 		.filter((dropin) =>
 			dropin.path.includes(`/${template.replace('@', `@${ctx.paths.instance}`)}.d/`),
 		)
@@ -484,7 +488,13 @@ describe("the account and the folder are the drop-ins'; the templates name none 
 		for (const line of socketed)
 			expect(flagOf(line, '--socket'), line).toBe(ctx.answers.unix_socket);
 		// Nothing of the default layout leaks into the custom one.
-		for (const dropin of instanceDropins(ctx.paths, ctx.row, ctx.answers, stampOf(ctx)))
+		for (const dropin of instanceDropins(
+			ctx.paths,
+			ctx.row,
+			ctx.answers,
+			stampOf(ctx),
+			DEFAULT_BODY_CAPS,
+		))
 			expect(dropin.content, dropin.path).not.toMatch(/ded_|\/home\/ded_/);
 	});
 });
@@ -783,11 +793,9 @@ describe('the writable roots: ReadWritePaths= covers every answered path; the ma
 				expect(manifest.instance).toBe(paths.instance);
 				expect(manifest.refresh).toBe(unitsRefreshCommand(paths));
 				expect(manifest.refresh).toContain(`--instance ${paths.instance}`);
-				expect(
-					manifest.refresh.startsWith(
-						`sudo ${paths.bun} run ${paths.tree}/scripts/ops/host_units_refresh.ts`,
-					),
-				).toBe(true);
+				// RCD-04: the installer's verb, never a file of the instance's tree
+				expect(manifest.refresh).toContain('--refresh-units');
+				expect(manifest.refresh).not.toContain(paths.instanceDir);
 				// the drop-in names the manifest for the engine
 				expect(unitEnvironment(unit).get('DEDALO_WRITABLE_ROOTS_MANIFEST')).toBe(
 					manifests[0]?.path,
@@ -804,6 +812,37 @@ describe('the writable roots: ReadWritePaths= covers every answered path; the ma
 						{ label: 'MEDIA_PATH', path: '/data/elsewhere/dedalo/media' },
 					]),
 				).toEqual(['MEDIA_PATH /data/elsewhere/dedalo/media']);
+				// RCD-33: the plan's places, by .env key — exactly the engine's planned keys
+				expect(Object.keys(manifest.planned).sort()).toEqual([...PLANNED_KEYS].sort());
+				// RCX-216: each planned value IS the value the plan writes into .env
+				expect(manifest.planned).toEqual({
+					MEDIA_PATH: answers.media_path,
+					DEDALO_BACKUP_DIR: backupDbDir(answers),
+					SERVER_UNIX_SOCKET: answers.unix_socket,
+				});
+				// … and the render's own planned places pass the engine's judge
+				const planned = PLANNED_KEYS.map((key) => {
+					const value = manifest.planned[key] as string;
+					const path = key === 'SERVER_UNIX_SOCKET' ? dirname(value) : value;
+					return { label: key, path, key, value };
+				});
+				expect(writableRootsViolations(manifest.read_write_paths, planned)).toEqual([]);
+				// RCD-33 end to end: MEDIA_PATH moved in .env → the re-render (the SAME answers)
+				// renders the SAME manifest, so the remedy is the plan's value, not the re-render
+				const again = instanceManifests(paths, answers, stampOf(ctx))[0]?.content;
+				expect(again).toBe(manifests[0]?.content);
+				const scratchManifest = join(
+					mkdtempSync(join(tmpdir(), 'dedalo_zzrcd33_render_')),
+					'roots.json',
+				);
+				writeFileSync(scratchManifest, again ?? '');
+				const moved = '/data/elsewhere/dedalo/media';
+				const refusal = writableRootsRefusal(scratchManifest, [
+					{ label: 'MEDIA_PATH', path: moved, key: 'MEDIA_PATH', value: moved },
+				]);
+				rmSync(dirname(scratchManifest), { recursive: true, force: true });
+				expect(refusal).toContain(`MEDIA_PATH=${paths.media} in .env again`);
+				expect(refusal).not.toContain(manifest.refresh);
 			});
 		}
 	}
@@ -1035,6 +1074,16 @@ describe("the engine's media rules reach root's nginx only as validated copies (
 			'if (-f /srv/dedalo/other/.publication/auth/$x) { set $dd_pass 1; }',
 		],
 		['an unterminated quote', 'add_header X "open'],
+		// RCX-084: nginx opens a single-quoted string at a token's ' and runs it across
+		// lines; every line below matched a fixed form, and nginx read an access_log.
+		[
+			"a single quote that spans lines (the audit's payload)",
+			'location ~ \'a {\nadd_header X "\' { access_log /ANY/PATH; } location /zz { #" always;\n}',
+		],
+		['a location opened with a single-quoted token', "location ~ 'x' {\n}"],
+		['a single quote inside a bare token', "location ~ a'b {\n}"],
+		['a backslash-escaped space in a bare token', 'location ~ a\\ b {\n}'],
+		['a backslash-escaped brace in a bare token', 'location ~ a\\{ {\n}'],
 	];
 	for (const [name, line] of SERVER_ATTACKS) {
 		test(`server scope refused, nothing installed: ${name}`, () => {
@@ -1067,6 +1116,71 @@ describe("the engine's media rules reach root's nginx only as validated copies (
 			expect(existsSync(join(result.dest, 'media_protection_map.conf'))).toBe(false);
 		});
 	}
+
+	// RCX-248: the map is HOST-WIDE (every instance's server rules consume its variables)
+	// and the copy comes from ONE instance's service-user-written file. A shape check let
+	// ded_A rewrite B's SVG headers or auth-key mapping inside the grammar; the copy is now
+	// the release's own text, holes only for the config-hash and the media URL prefix.
+	const map = buildNginxMap();
+	const insertAfter = (text: string, anchor: string, line: string) =>
+		text.replace(anchor, `${anchor}\n\t${line}`);
+	const TAMPERED_MAPS: [string, string][] = [
+		[
+			'a first-match CSP entry that empties every SVG CSP',
+			insertAfter(map, 'map $uri $dedalo_svg_csp {', '"~." "";'),
+		],
+		[
+			'a first-match disposition entry that serves every SVG inline',
+			insertAfter(map, 'map $uri $dedalo_svg_disposition {', '"~." "";'),
+		],
+		[
+			'an auth-key entry ahead of the sanitizer (every session a missing key)',
+			insertAfter(
+				map,
+				'map $cookie_dedalo_media_auth $dedalo_auth_key {',
+				'"~^[a-f0-9]{128}$" "x";',
+			),
+		],
+		['a weakened CSP value', map.replace("script-src 'none'", "script-src 'self'")],
+		['a dropped quarantine line', map.replace(/\n\t"~\\\.\(\?:svg[^\n]*"attachment";/, '')],
+		['a pathological regex', map.replace('"~\\.(?:svg|xml|xsl|xslt)$"', '"~(a+)+$"')],
+		['two config-hash lines', map.replace(/(# config-hash: \S+)/, '$1\n$1')],
+	];
+	for (const [name, text] of TAMPERED_MAPS) {
+		test(`a map that is not the release's text is refused, nothing installed: ${name}`, () => {
+			expect(text).not.toBe(map);
+			const result = copy('# x\n', text);
+			expect(result.code, result.err).toBe(1);
+			expect(result.err).toContain('REFUSED');
+			expect(existsSync(join(result.dest, 'media_protection_map.conf'))).toBe(false);
+		});
+	}
+
+	test("the release's map with another media URL prefix and hash: accepted byte-equal", () => {
+		const other = map
+			.split('/dedalo/media/image/')
+			.join('/dedalo/media/img_2/')
+			.replace(/# config-hash: \S+/, `# config-hash: ${'c'.repeat(64)}`);
+		const result = copy('# x\n', other);
+		expect(result.code, result.err).toBe(0);
+		expect(readFileSync(join(result.dest, 'media_protection_map.conf'), 'utf8')).toBe(other);
+	});
+
+	test('a media URL prefix outside the literal charset (a regex in the hole): refused', () => {
+		const result = copy('# x\n', map.split('/dedalo/media/image/').join('/dedalo/.*/'));
+		expect(result.code).toBe(1);
+	});
+
+	test('the cross-instance map check compares the rules, never the hash comment alone', () => {
+		const forgedHash = TAMPERED_MAPS[0]?.[1] as string;
+		// different rules under the SAME config-hash: not the same map
+		expect(sameMapRules(map, forgedHash)).toBe(false);
+		// the same rules under another hash (a TEMPLATE_VERSION bump alone): the same map
+		expect(
+			sameMapRules(map, map.replace(/# config-hash: \S+/, `# config-hash: ${'d'.repeat(64)}`)),
+		).toBe(true);
+		expect(sameMapRules(map, null)).toBe(false);
+	});
 
 	test('a generated file that is a symbolic link: refused', () => {
 		const result = copy('# x\n', buildNginxMap(), true);
@@ -1305,4 +1419,93 @@ describe('Apache: every vhost refuses any Host but its own (g — campaign 3 C3-
 		},
 		150_000,
 	);
+});
+
+// ── RCX-085 (W8 review1 #6): the SHIPPED deploy/ web configs carry the symlink policy ──
+
+/** nginx text without `#` comments (no directive in these files quotes a `#`). */
+function nginxWithoutComments(text: string): string {
+	return text
+		.split('\n')
+		.map((line) => line.replace(/#.*$/, ''))
+		.join('\n');
+}
+
+/** Each top-level `server { … }` block: its whole body and its depth-1 directives. */
+function nginxServerBlocks(text: string): { body: string; direct: string[] }[] {
+	const clean = nginxWithoutComments(text);
+	const blocks: { body: string; direct: string[] }[] = [];
+	for (const match of clean.matchAll(/(^|\n)\s*server\s*\{/g)) {
+		let depth = 1;
+		let at = (match.index ?? 0) + match[0].length;
+		const start = at;
+		let directive = '';
+		const direct: string[] = [];
+		for (; at < clean.length && depth > 0; at++) {
+			const char = clean[at] as string;
+			if (char === '{') {
+				depth++;
+				directive = '';
+			} else if (char === '}') {
+				depth--;
+				directive = '';
+			} else if (char === ';') {
+				if (depth === 1) direct.push(`${directive.trim().replace(/\s+/g, ' ')};`);
+				directive = '';
+			} else directive += char;
+		}
+		blocks.push({ body: clean.slice(start, at - 1), direct });
+	}
+	return blocks;
+}
+
+describe('RCX-085: the shipped deploy/ web configs follow a symlink only when the owner matches', () => {
+	for (const file of ['deploy/nginx.conf', 'deploy/nginx.simple.conf']) {
+		test(`${file}: every server block that serves files carries NGINX_SYMLINK_POLICY; nothing overrides it`, () => {
+			const blocks = nginxServerBlocks(readFileSync(join(REPO_ROOT, file), 'utf8'));
+			const serving = blocks.filter((block) => /(^|[\s;{])(root|alias)\s+\S/.test(block.body));
+			// floor: the file has a serving block at all (a parse that read nothing is red)
+			expect(serving.length, file).toBeGreaterThanOrEqual(1);
+			for (const block of serving) {
+				expect(block.direct, file).toContain(NGINX_SYMLINK_POLICY);
+			}
+			for (const block of blocks) {
+				for (const line of block.body.match(/disable_symlinks[^;]*;/g) ?? []) {
+					expect(line.replace(/\s+/g, ' '), file).toBe(NGINX_SYMLINK_POLICY);
+				}
+			}
+		});
+	}
+
+	test('deploy/apache.conf: the media and client <Directory> blocks are -FollowSymLinks +SymLinksIfOwnerMatch, never AllowOverride All', () => {
+		const text = readFileSync(join(REPO_ROOT, 'deploy/apache.conf'), 'utf8')
+			.split('\n')
+			.filter((line) => !/^\s*#/.test(line))
+			.join('\n');
+		const blocks = [...text.matchAll(/<Directory\s+([^>]+)>([\s\S]*?)<\/Directory>/g)].map(
+			(match) => ({ dir: (match[1] as string).trim(), body: match[2] as string }),
+		);
+		const dirs = blocks.map((block) => block.dir);
+		expect(dirs.some((dir) => dir.endsWith('/media'))).toBe(true);
+		expect(dirs.some((dir) => dir.endsWith('/client/dedalo'))).toBe(true);
+		for (const block of blocks) {
+			const options = block.body.match(/^\s*Options\s+(.+)$/gm) ?? [];
+			expect(options.length, block.dir).toBeGreaterThanOrEqual(1);
+			for (const line of options) {
+				const words = line.trim().split(/\s+/).slice(1);
+				expect(words, block.dir).toContain('-FollowSymLinks');
+				expect(words, block.dir).toContain('+SymLinksIfOwnerMatch');
+				expect(words, block.dir).not.toContain('+FollowSymLinks');
+				expect(words, block.dir).not.toContain('FollowSymLinks');
+			}
+			for (const line of block.body.match(/^\s*AllowOverride\s+(.+)$/gm) ?? []) {
+				const words = line.trim().split(/\s+/).slice(1);
+				expect(words, block.dir).not.toContain('All');
+				// a bare `Options` override is Options=All: a .htaccess could turn FollowSymLinks back on
+				expect(words, block.dir).not.toContain('Options');
+			}
+		}
+		// nowhere outside a <Directory> either
+		expect(text).not.toMatch(/\+FollowSymLinks|AllowOverride\s+All\b/);
+	});
 });

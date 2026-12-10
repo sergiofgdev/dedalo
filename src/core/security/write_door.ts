@@ -35,6 +35,12 @@
  *   4. SCOPE    write: `assertRecordWriteTarget`; read:
  *               `principalCanAccessRecord`. In BOTH the non-positive-id
  *               refusal runs BEFORE the global-admin bypass.
+ *   4b. MEMBER  write only: the component is one the section STORES (the
+ *               save door's membership law, stored_members.ts) — a foreign
+ *               tipo is `request.invalid_data`; asked after 2-4 so a caller
+ *               without the grant never learns the ontology's shape. A door
+ *               in MEMBERSHIP_BY_CALLER_DOORS (the TM key restores) delegates
+ *               it to its caller's finer law (`membership: 'caller'`).
  *   5. GRANT    a frozen, branded {@link RecordGrant} — the effect is built
  *               from the grant, never from the request it was authorized from;
  *               it NAMES THE ACTOR it authorized (`userId`), so an effect typed
@@ -83,6 +89,7 @@
  *    legacy tool-envelope sentences; every other door relays them) ──────────
  *
  *   request.invalid     a target that is not a target (grammar)
+ *   request.invalid_data a write naming a component its section does not store
  *   perm.denied         the section floor or the pair level is short
  *   perm.out_of_scope   the record is outside the caller's scope, or its id is
  *                       not a record address (non-positive), admins included
@@ -266,6 +273,42 @@ export interface RecordAccessOptions {
 	 * a fixed-slot write → `request.invalid_source`: never a silent 2.
 	 */
 	readonly frameOf?: FrameOf;
+	/**
+	 * `'caller'`: step 4b (membership) is asked by the CALLER's own, finer law
+	 * inside the write's transaction, not here. Accepted ONLY for a door listed
+	 * in {@link MEMBERSHIP_BY_CALLER_DOORS} — any other door naming it is refused
+	 * as `internal.invariant` before anything is read.
+	 */
+	readonly membership?: 'caller';
+}
+
+/**
+ * The ONLY doors whose caller asks the section-membership law itself (step 4b
+ * delegated): the Time Machine key restores. Their law (tool_time_machine
+ * restore_common.ts assertRestoredKeysStored, RCD-50 TM twin, ac973e5cbc) is the
+ * door's PLUS what a restore needs: a REMOVAL (null) or a SHRINK of the live key
+ * is served — the cure of a foreign key, never a write of one — and a key reached
+ * through a member alias is resolved the TM way (aliasDoorsOf). The door's plain
+ * law refused all three (W5 checkpoint 071c84322e). Asked inside the restore's
+ * transaction before any key is written; a value under a foreign key stays
+ * `request.invalid_data`. Whole-record images (a soft-cascade wiped key) are
+ * exempt by the TM decision recorded there. SHRINK-ONLY: write_door_membership_native
+ * pins this list.
+ */
+export const MEMBERSHIP_BY_CALLER_DOORS: readonly string[] = Object.freeze([
+	'tool_time_machine.apply_value',
+	'tool_time_machine.bulk_revert_process',
+]);
+
+/** A delegated membership for an unlisted door is a programming error, refused loudly. */
+function assertMembershipDelegationAllowed(options: RecordAccessOptions): void {
+	if (options.membership === undefined || MEMBERSHIP_BY_CALLER_DOORS.includes(options.door)) {
+		return;
+	}
+	throw new DedaloError('internal.invariant', {
+		message: `${options.door}: membership 'caller' is reserved for the named doors (${MEMBERSHIP_BY_CALLER_DOORS.join(', ')})`,
+		coordinates: { door: options.door },
+	});
 }
 
 /** Which main(s) bound a fixed dataframe slot write — see {@link RecordAccessOptions.frameOf}. */
@@ -515,6 +558,82 @@ async function assertScope(
 }
 
 /**
+ * Step 4b (write only): the named component is one a record of the section
+ * STORES — THE SECTION-MEMBERSHIP LAW the save chokepoint already asks
+ * (section/record/stored_members.ts isSectionStoredTipo: the real section's
+ * definitions walk, virtual-aware; section-info components; member dataframe
+ * slots incl. the fixed dd560; an alias door by its data tipo). Asked HERE so no
+ * door can authorize a write of a foreign tipo — a component of another section
+ * or no component at all — whatever effect it then builds from the grant (the
+ * media doors, the tool kinds, the MCP writes did not all reach the save
+ * chokepoint). A target naming no component (the section itself) is not asked.
+ * Asked AFTER the pair and the scope: a caller without the grant gets the
+ * permission verdict, never an ontology answer (no structure oracle).
+ * Refusal: `request.invalid_data` (the save door's), nothing written.
+ */
+async function assertComponentOfSection(target: Target, door: string): Promise<void> {
+	if (target.componentTipo === target.sectionTipo) return;
+	const { isSectionStoredTipo } = await import('../section/record/stored_members.ts');
+	const { resolveDataTipo } = await import('../ontology/alias.ts');
+	for (const tipo of new Set([target.componentTipo, await resolveDataTipo(target.componentTipo)])) {
+		if (await isSectionStoredTipo(target.sectionTipo, tipo)) return;
+	}
+	throw new DedaloError('request.invalid_data', {
+		message: `${door}: '${target.componentTipo}' is not a component of section '${target.sectionTipo}' — nothing was written`,
+		publicMessage: `'${target.componentTipo}' is not a component of section '${target.sectionTipo}'`,
+		coordinates: {
+			door,
+			section_tipo: target.sectionTipo,
+			tipo: target.componentTipo,
+			law: MEMBERSHIP_LAW,
+		},
+	});
+}
+
+/** Step 4b's dispatch: write mode only, and not when a listed door's caller asks it. */
+async function askMembership(target: Target, options: RecordAccessOptions): Promise<void> {
+	if (options.mode !== 'write' || options.membership === 'caller') return;
+	await assertComponentOfSection(target, options.door);
+}
+
+/** The log-only coordinate naming step 4b's refusal (never a wire field). */
+const MEMBERSHIP_LAW = 'section_membership';
+
+/**
+ * Whether a door refusal is step 4b's — the named component is not one the
+ * section stores. A batch door that reports per row builds its OWN sentence
+ * from the tipos it holds (the refusal's publicMessage is operator disclosure:
+ * a tool never echoes it onto the wire).
+ */
+export function isMembershipRefusal(error: unknown): boolean {
+	return (
+		error instanceof DedaloError &&
+		error.code === 'request.invalid_data' &&
+		error.coordinates?.law === MEMBERSHIP_LAW
+	);
+}
+
+/**
+ * Whether a throw from {@link authorizeRecordAccess} / {@link authorizeSectionTarget}
+ * is the DOOR'S REFUSAL of that one target — a permission (`perm.*`) or the
+ * target's address (`request.invalid*`: the id grammar, a fixed slot without its
+ * main, the membership law of step 4b) — rather than a failure. THE one
+ * classifier: a batch door (a sweep, an import, a revert) skips and reports
+ * such a row and goes on; matching an exact code instead let step 4b's
+ * `request.invalid_data` abort a multi-section run on its first foreign row.
+ * Only for a try that wraps the door call alone. Gate:
+ * test/unit/record_door_classifier_census_native.test.ts (an inline perm./
+ * request.invalid code test in a door caller without this classifier is red,
+ * beyond its named exemptions).
+ */
+export function isRecordDoorRefusal(error: unknown): error is DedaloError {
+	return (
+		error instanceof DedaloError &&
+		(error.code.startsWith('perm.') || error.code.startsWith('request.invalid'))
+	);
+}
+
+/**
  * Authorize ONE component of ONE existing record, in the fixed order of the
  * module header, and return the grant. THROWS on any refusal.
  */
@@ -525,11 +644,13 @@ export async function authorizeRecordAccess(
 ): Promise<RecordGrant> {
 	const { door, mode, level } = options;
 	assertFloorAllowed(options); // 0. the floor-0 exception is a closed list
+	assertMembershipDelegationAllowed(options); // 0. so is the delegated membership
 	const target = parseRecordTarget(raw, door); // 1. grammar
 	const selfService = mode === 'write' && selfServiceOf(principal, target);
 	await assertSectionFloor(principal, target, options.sectionFloor, selfService, door); // 2.
 	await assertPair(principal, target, options); // 3.
 	await assertScope(principal, target, mode, selfService, door); // 4.
+	await askMembership(target, options); // 4b. membership
 	// 5. Every grant field is TYPE-CHECKED before the brand is cast on: the cast
 	// alone would accept a grant missing a field (e.g. its actor).
 	const fields: Omit<RecordGrant, typeof grantBrand> = {

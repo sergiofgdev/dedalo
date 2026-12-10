@@ -13,28 +13,93 @@
  * is said loudly: it also blocks any new run until a human looks.
  */
 
-import { resumeUpdateRun } from './executor.ts';
-import { blockingRun, type RunJournal, updateRunsRoot } from './journal.ts';
+import type { BootSchemaVerdict } from '../../../../install/db/migrate.ts';
+import { sql } from '../../db/postgres.ts';
+import { confirmBootedCodeUpdate } from '../boot_confirm.ts';
+import type { DataVersionState } from '../boot_state.ts';
+import { DEDALO_ENGINE_VERSION } from '../build_stamp.ts';
+import { INSTALLED_DIGEST } from '../install_stamp.ts';
+import { resumeUpdateRun, runsTargetTree } from './executor.ts';
+import {
+	blockingRun,
+	orderedRollback,
+	type RunJournal,
+	unclosedRestore,
+	updateRunsRoot,
+} from './journal.ts';
 import { productionRunEffects } from './production.ts';
+
+/** The tree this process runs (a seam: gates name another). */
+export interface BootedTree {
+	release: string;
+	digest: string | null;
+}
+
+const THIS_TREE: BootedTree = { release: DEDALO_ENGINE_VERSION, digest: INSTALLED_DIGEST };
 
 export interface BootRun {
 	journal: RunJournal;
 	/** The run's code phase started: its schema phase owns this boot's migrations. */
 	ownsBoot: boolean;
+	/**
+	 * RCD-11: the run ENDED `NEEDS_DB_RESTORE` and no human closed it (`bun run
+	 * update abort <note>`). Terminal — nothing resumes it — but it still claims
+	 * the boot's CONFIRMATION: an ok boot of the same tree cannot tell a human's
+	 * repair from a restart (OOM, reboot) of the run's own failure, so it never
+	 * flips a `needs_restore` sentinel (no Publication API push, no pruning). A
+	 * `pending` sentinel — the human's code restore — is still confirmed.
+	 */
+	restorePending: boolean;
+	/**
+	 * RCX-152: the newest run ENDED `ROLLED_BACK_CODE`, no human closed it, and
+	 * THIS tree is its target — the tree the run ordered out. A restart of it
+	 * (Restart=always after a crash, a reboot) is not a recovery: it keeps the run's
+	 * facts on /health (red: rollbackOrdered), never confirms the sentinel (the
+	 * supervisor's rollback stays armed), and moves no schema.
+	 */
+	rollbackOrdered: boolean;
 }
 
-/** The run in flight at boot, or null. */
-export async function readBootRun(root: string = updateRunsRoot()): Promise<BootRun | null> {
+/**
+ * The run in flight at boot — or the unclosed NEEDS_DB_RESTORE run (RCD-11), or
+ * the code rollback ordered against this tree (RCX-152) — or null.
+ */
+export async function readBootRun(
+	root: string = updateRunsRoot(),
+	booted: BootedTree = THIS_TREE,
+): Promise<BootRun | null> {
 	const blocking = await blockingRun(root);
-	if (blocking === null) return null;
+	if (blocking === null) return terminalClaim(root, booted);
 	if (!blocking.ok) {
 		console.error(
 			`[update run] the run journal ${blocking.file} cannot be read (${blocking.reason}) — the boot runs its own migrations; no update can start until a human looks at it`,
 		);
-		return null;
+		// RCD-11 review: an unreadable journal must not HIDE a readable unclosed
+		// NEEDS_DB_RESTORE run (blockingRun reports the unreadable one first).
+		return terminalClaim(root, booted);
 	}
 	const ownsBoot = blocking.journal.phases.some((phase) => phase.step.kind === 'code');
-	return { journal: blocking.journal, ownsBoot };
+	return { journal: blocking.journal, ownsBoot, restorePending: false, rollbackOrdered: false };
+}
+
+/** A TERMINAL run that still claims the boot: the unclosed restore, else the ordered rollback. */
+async function terminalClaim(root: string, booted: BootedTree): Promise<BootRun | null> {
+	return (await pendingRestoreRun(root)) ?? (await orderedRollbackRun(root, booted));
+}
+
+/** The unclosed NEEDS_DB_RESTORE run as the boot's run (it owns no migration), or null. */
+async function pendingRestoreRun(root: string): Promise<BootRun | null> {
+	const journal = await unclosedRestore(root);
+	return journal === null
+		? null
+		: { journal, ownsBoot: false, restorePending: true, rollbackOrdered: false };
+}
+
+/** The ordered rollback when THIS tree is the one it ordered out (RCX-152), or null. */
+async function orderedRollbackRun(root: string, booted: BootedTree): Promise<BootRun | null> {
+	const journal = await orderedRollback(root);
+	if (journal === null || !runsTargetTree(journal, booted)) return null;
+	return { journal, ownsBoot: false, restorePending: false, rollbackOrdered: true };
 }
 
 /** What this boot does about migrations and the run (server.ts follows it verbatim). */
@@ -45,18 +110,361 @@ export interface BootRunDecision {
 	onlineMigrations: boolean;
 	/** Post-listen: resume the run (it confirms) instead of the direct sentinel confirm. */
 	resumeRun: boolean;
+	/**
+	 * Post-listen: the direct sentinel confirm (confirmBootedCodeUpdate) — a boot
+	 * no run in flight claims (a run in flight confirms itself). Under an unclosed
+	 * NEEDS_DB_RESTORE run it still confirms a PENDING sentinel: that is the
+	 * human's own remedy (a code restore of the previous release writes one), and
+	 * left pending the watchdog would roll the restore back to the failed tree.
+	 */
+	confirmSentinel: boolean;
+	/**
+	 * The direct confirm may also flip a `needs_restore` sentinel (ok verdict = a
+	 * human repaired forward). False while a NEEDS_DB_RESTORE run is unclosed
+	 * (RCD-11): that boot cannot tell a repair from a restart of the failure; the
+	 * human's `update abort` says it.
+	 */
+	confirmNeedsRestore: boolean;
 }
+
+/** A boot that runs no migration, resumes nothing and confirms nothing. */
+const STAND_STILL: Readonly<BootRunDecision> = Object.freeze({
+	bootMigrations: false,
+	onlineMigrations: false,
+	resumeRun: false,
+	confirmSentinel: false,
+	confirmNeedsRestore: false,
+});
 
 /**
  * THE BOOT'S DECISION, pure. A smoke boot (read-only quarantine) runs nothing and
  * never resumes a run — a production run's phases must not ride a quarantine
  * boot. A run that owns the boot replaces the boot runner and the online lane; any
  * run in flight is resumed after listen; otherwise the boot runs as before.
+ *
+ * `dataVersion` is the database's data version, classified BEFORE any migration
+ * (RCX-069). A database no rung of this engine starts from (`unreachable`: a
+ * v6 dump that never went through the v6 → v7 migration) is not touched at all —
+ * no boot migration, no search-store backfill, no online lane, nothing confirmed:
+ * the migration on the older install owns it, and a v7 schema applied over it
+ * first would leave the operator a database neither side can take. `null` (not
+ * read) moves nothing either: a boot that did not classify does not migrate.
  */
-export function bootRunDecision(smokeBoot: boolean, bootRun: BootRun | null): BootRunDecision {
-	if (smokeBoot) return { bootMigrations: false, onlineMigrations: false, resumeRun: false };
+export function bootRunDecision(
+	smokeBoot: boolean,
+	bootRun: BootRun | null,
+	dataVersion: DataVersionState | null,
+): BootRunDecision {
+	// RCX-152: a tree its own run ordered out moves nothing and confirms nothing —
+	// it waits, red, for the supervisor (or a human's `update abort`).
+	if (smokeBoot || bootRun?.rollbackOrdered === true) return { ...STAND_STILL };
+	if (dataVersion === null || dataVersion.state === 'unreachable') return { ...STAND_STILL };
 	const owns = bootRun?.ownsBoot === true;
-	return { bootMigrations: !owns, onlineMigrations: !owns, resumeRun: bootRun !== null };
+	const inFlight = bootRun !== null && !bootRun.restorePending;
+	return {
+		bootMigrations: !owns,
+		onlineMigrations: !owns,
+		resumeRun: inFlight,
+		confirmSentinel: !inFlight,
+		confirmNeedsRestore: bootRun === null,
+	};
+}
+
+/**
+ * The PRE-LISTEN schema seams (W8 review1 #4, RCX-069). run/boot_schema_seams.ts
+ * builds the production closures server.ts passes (boot_state readers over the
+ * strict data-version reader, runBootSchema + its verdict, the search-store
+ * self-provisioning); the boot gate supplies spies — so the ORDER of the
+ * composition below is measured, not only the pure decision.
+ */
+export interface BootSchemaSeams {
+	/** The run in flight (production: readBootRun). */
+	readRun: () => Promise<BootRun | null>;
+	/** Called with the run read, when there is one (production: recordUpdateRunFacts). */
+	recordRun: (run: BootRun) => void;
+	/** Classify the installed data version — read BEFORE any migration (RCX-069). */
+	readDataVersion: () => Promise<DataVersionState>;
+	/** Re-read the data version into the state /health reports. */
+	refreshDataVersion: () => Promise<void>;
+	/** The boot schema migrations (production: runBootSchema + its recorded verdict). */
+	runMigrations: () => Promise<void>;
+	/** The derived search-store self-provisioning (DDL + one-time backfill). */
+	provisionSearchStores: () => Promise<void>;
+}
+
+/** What the pre-listen preamble decided, carried to the rest of the boot. */
+export interface BootSchemaPreamble {
+	bootRun: BootRun | null;
+	dataVersion: DataVersionState | null;
+	decision: BootRunDecision;
+}
+
+/** The preamble's schema step, following `decision` (split out for the complexity cap). */
+async function applyBootSchemaDecision(
+	bootRun: BootRun | null,
+	dataVersion: DataVersionState | null,
+	decision: BootRunDecision,
+	seams: BootSchemaSeams,
+): Promise<void> {
+	if (dataVersion?.state === 'unreachable') {
+		await seams.refreshDataVersion();
+		console.error(
+			'[boot] no migration ran and nothing was backfilled: this database was not migrated from its older major (see the line above)',
+		);
+		return;
+	}
+	if (bootRun !== null && !decision.bootMigrations) {
+		console.log(ownedBootLine(bootRun));
+		await seams.refreshDataVersion();
+		return;
+	}
+	if (!decision.bootMigrations) return;
+	await seams.runMigrations();
+	await seams.refreshDataVersion();
+	await seams.provisionSearchStores();
+}
+
+function ownedBootLine(bootRun: BootRun): string {
+	return bootRun.rollbackOrdered
+		? `[boot] update run ${bootRun.journal.run_id} ordered this tree out (ROLLED_BACK_CODE): no migration runs, nothing is confirmed`
+		: `[boot] update run ${bootRun.journal.run_id} owns this boot: migrations are its schema phase (resumed after listen)`;
+}
+
+/**
+ * THE PRE-LISTEN PREAMBLE, one composition: read the run in flight, classify the
+ * data version BEFORE anything moves the schema (RCX-069), decide (pure
+ * bootRunDecision), then migrate + backfill only when decided. A database of an
+ * older major (`unreachable`) gets no migration and no backfill; a run that owns
+ * the boot gets neither either (its own schema phase applies them post-listen).
+ */
+export async function runBootSchemaPreamble(
+	smokeBoot: boolean,
+	seams: BootSchemaSeams,
+): Promise<BootSchemaPreamble> {
+	const bootRun = smokeBoot ? null : await seams.readRun();
+	if (bootRun !== null) seams.recordRun(bootRun);
+	const dataVersion = smokeBoot ? null : await seams.readDataVersion();
+	const decision = bootRunDecision(smokeBoot, bootRun, dataVersion);
+	await applyBootSchemaDecision(bootRun, dataVersion, decision, seams);
+	return { bootRun, dataVersion, decision };
+}
+
+/**
+ * POST-LISTEN, DB reachable (server.ts): the boot's half of the confirmation,
+ * following `decision` verbatim — resume the run in flight (its confirm runs
+ * `afterConfirmed`), or confirm the sentinel directly — while a NEEDS_DB_RESTORE
+ * run waits for a human (RCD-11), said loudly and a `pending` sentinel only (a
+ * code restore's), never a `needs_restore` one. `confirm` is a
+ * test seam (production: confirmBootedCodeUpdate with the production sentinel).
+ */
+export async function settleBootConfirmation(
+	decision: BootRunDecision,
+	bootRun: BootRun | null,
+	verdict: BootSchemaVerdict | null,
+	afterConfirmed: (() => void) | null,
+	stopping?: () => boolean,
+	confirm: (
+		afterConfirmed: (() => void) | null,
+		verdict: BootSchemaVerdict | null,
+		needsRestore: boolean,
+	) => Promise<void> = (hook, schema, needsRestore) =>
+		confirmBootedCodeUpdate(undefined, undefined, undefined, hook, schema, needsRestore),
+): Promise<void> {
+	if (decision.resumeRun) return resumeBootRun(afterConfirmed, stopping);
+	if (bootRun?.restorePending === true) reportRestorePending(bootRun.journal);
+	if (bootRun?.rollbackOrdered === true) reportRollbackOrdered(bootRun.journal);
+	if (decision.confirmSentinel) {
+		return confirm(afterConfirmed, verdict, decision.confirmNeedsRestore);
+	}
+}
+
+/**
+ * RCX-153: the waits between two attempts of the post-listen confirmation — the
+ * first ones short (a pool still busy with the boot's detached lanes), then one
+ * a minute FOR AS LONG AS the process lives. One missed ping used to leave the
+ * sentinel pending until the next restart: /health went green beside it and any
+ * later red armed the watchdog's rollback of a healthy tree.
+ */
+export const BOOT_CONFIRM_RETRY_MS: readonly number[] = Object.freeze([
+	2_000, 5_000, 10_000, 30_000,
+]);
+const BOOT_CONFIRM_STEADY_MS = 60_000;
+
+/** The wait after attempt `attempt` (0-based). */
+export function bootConfirmRetryDelay(attempt: number): number {
+	return BOOT_CONFIRM_RETRY_MS[attempt] ?? BOOT_CONFIRM_STEADY_MS;
+}
+
+/** How long one confirmation probe waits for `SELECT 1` — its own, never the cached /health probe. */
+const BOOT_CONFIRM_PROBE_TIMEOUT_MS = 10_000;
+
+/** Does the database answer now? Uncached, bounded, never throws. */
+export async function probeDatabaseForConfirmation(
+	timeoutMs: number = BOOT_CONFIRM_PROBE_TIMEOUT_MS,
+): Promise<boolean> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		await Promise.race([
+			sql.unsafe('SELECT 1', []),
+			new Promise((_, reject) => {
+				timer = setTimeout(() => reject(new Error('timed out')), timeoutMs);
+			}),
+		]);
+		return true;
+	} catch {
+		return false;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/**
+ * POST-LISTEN (server.ts): THE CONFIRMATION AS A RETRIED STATE TRANSITION
+ * (RCX-153). `settle` (settleBootConfirmation) runs once the database answers —
+ * attempt after attempt, until it does or the process stops; a probe that misses
+ * is said once, then retried quietly. Never throws (a `settle` that throws is
+ * logged: its own doors keep the run/sentinel for the next boot).
+ */
+export async function settleBootConfirmationWhenReachable(options: {
+	probe: () => Promise<boolean>;
+	settle: () => Promise<void>;
+	stopping: () => boolean;
+	wait?: (ms: number) => Promise<void>;
+}): Promise<'settled' | 'stopped'> {
+	const wait = options.wait ?? ((ms: number) => Bun.sleep(ms));
+	for (let attempt = 0; !options.stopping(); attempt++) {
+		if (await options.probe()) {
+			await options.settle().catch((error) => {
+				console.error('[code update] boot confirmation errored:', error);
+			});
+			return 'settled';
+		}
+		if (attempt === 0) {
+			console.warn(
+				'[code update] boot confirmation waits: the database does not answer yet — retried until it does (the sentinel stays pending meanwhile)',
+			);
+		}
+		await wait(bootConfirmRetryDelay(attempt));
+	}
+	return 'stopped';
+}
+
+/** What the boot decided before listen (readBootRun → bootRunDecision), carried to post-listen. */
+export interface BootConfirmationPlan {
+	decision: BootRunDecision;
+	bootRun: BootRun | null;
+	/** Read at settle time: the boot schema verdict recorded before listen. */
+	verdict: () => BootSchemaVerdict | null;
+	/** What a confirmed boot runs (server.ts: the Publication API push). */
+	afterConfirmed: (() => void) | null;
+	/** server.ts: true once shutdownGracefully started — ends the retrying AND the resumed run's phases. */
+	stopping: () => boolean;
+}
+
+/** What server.ts knows at listen time — the facts its post-listen plan is built from. */
+export interface ServerBootFacts {
+	decision: BootRunDecision;
+	bootRun: BootRun | null;
+	verdict: () => BootSchemaVerdict | null;
+	/** A smoke boot never reaches here (server.ts guard); the push re-checks it anyway. */
+	smokeBoot: boolean;
+	/** server.ts's shutdown flag, read live. */
+	isShuttingDown: () => boolean;
+}
+
+/** The publication-host push module, loaded on demand (seam: a gate observes the load). */
+export type PublicationPushLoader = () => Promise<{
+	triggerPublicationApiPush: (options: { smokeBoot: boolean }) => void;
+}>;
+
+const loadPublicationPush: PublicationPushLoader = () =>
+	import('../../publication_host/api_reconcile.ts');
+
+/**
+ * THE PLAN server.ts hands confirmBootWhenReachable (W9 review3 #10: built here,
+ * so the state-machine gate drives the SAME hook and stopping flag the server
+ * passes, never a closure the gate invents).
+ *
+ * PUBLICATION API LOCKSTEP (PUBLICATION_HOST_SPEC §3, phase 4): once THIS tree is
+ * confirmed, its verified API releases are pushed to every paired publication
+ * host — detached, never throwing. The module is loaded INSIDE the hook, AFTER
+ * the flip (CONVENTIONS §2 rationale 3: a cold path, once per confirmed boot): a
+ * publication-host module that fails to load is logged and can never veto the
+ * confirmation (an unconfirmed sentinel makes the supervisor roll back a
+ * healthy update). The trigger re-checks the smoke flag itself.
+ */
+export function serverBootConfirmationPlan(
+	facts: ServerBootFacts,
+	load: PublicationPushLoader = loadPublicationPush,
+): BootConfirmationPlan {
+	const afterConfirmed = () => {
+		void load()
+			.then(({ triggerPublicationApiPush }) => {
+				triggerPublicationApiPush({ smokeBoot: facts.smokeBoot });
+			})
+			.catch((error) =>
+				console.error('[publication_apis] post-confirm trigger failed to load:', error),
+			);
+	};
+	return {
+		decision: facts.decision,
+		bootRun: facts.bootRun,
+		verdict: facts.verdict,
+		afterConfirmed,
+		stopping: facts.isShuttingDown,
+	};
+}
+
+/** Test seams of the post-listen composition; production leaves them all unset. */
+export interface BootConfirmationSeams {
+	probe?: () => Promise<boolean>;
+	wait?: (ms: number) => Promise<void>;
+	confirm?: Parameters<typeof settleBootConfirmation>[5];
+	resume?: (afterConfirmed: (() => void) | null, stopping: () => boolean) => Promise<void>;
+}
+
+/**
+ * POST-LISTEN, THE WHOLE COMPOSITION (W9 review S3-9): server.ts hands only its
+ * closures; the boot state-machine gate drives this same function. The database
+ * is probed (its own uncached `SELECT 1`) until it answers or `stopping` flips;
+ * then the decision is settled — a run in flight resumed with the same
+ * `stopping`, else the sentinel confirmed with the verdict read NOW.
+ */
+export function confirmBootWhenReachable(
+	plan: BootConfirmationPlan,
+	seams: BootConfirmationSeams = {},
+): Promise<'settled' | 'stopped'> {
+	const resume = seams.resume ?? resumeBootRun;
+	return settleBootConfirmationWhenReachable({
+		probe: seams.probe ?? (() => probeDatabaseForConfirmation()),
+		settle: () =>
+			plan.decision.resumeRun
+				? resume(plan.afterConfirmed, plan.stopping)
+				: settleBootConfirmation(
+						plan.decision,
+						plan.bootRun,
+						plan.verdict(),
+						plan.afterConfirmed,
+						plan.stopping,
+						seams.confirm,
+					),
+		stopping: plan.stopping,
+		wait: seams.wait,
+	});
+}
+
+/** RCD-11: the boot never confirms a needs_restore sentinel — a human closes the restore first. */
+function reportRestorePending(journal: RunJournal): void {
+	console.error(
+		`[update run] ${journal.run_id} ended NEEDS_DB_RESTORE and no human has closed it: this boot does NOT confirm a needs_restore sentinel (no Publication API push, no restore-point pruning; a pending sentinel — a code restore — is still confirmed). Restore the database backup with the previous code, or repair forward, then close the run with: bun run update abort <note>`,
+	);
+}
+
+/** RCX-152: this tree was ordered out by its own run — said at every boot of it. */
+function reportRollbackOrdered(journal: RunJournal): void {
+	console.error(
+		`[update run] ${journal.run_id} ended ROLLED_BACK_CODE and this tree is the one it ordered out: /health stays red and the update is NOT confirmed — the supervisor puts ${journal.from.release} back. To keep this tree on purpose instead, close the run with: bun run update abort <note>`,
+	);
 }
 
 /**

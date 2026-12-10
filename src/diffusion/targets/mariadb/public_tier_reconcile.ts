@@ -48,12 +48,10 @@
 
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { isLocatorInArray, type Locator } from '../../../core/concepts/locator.ts';
 import { sql } from '../../../core/db/postgres.ts';
 import {
 	activityTable,
-	DIFFUSION_ACTION,
-	diffusionActionContains,
+	owedUnpublishClause,
 	RETRY_STAMP_KEY,
 } from '../../../core/diffusion_bridge/diffusion_delete.ts';
 import type { DiffusionSqlTarget } from '../../../core/diffusion_bridge/diffusion_map.ts';
@@ -69,17 +67,17 @@ import {
 	parsePublishedRecordFileName,
 } from '../../../core/diffusion_bridge/published_files.ts';
 import {
+	type MatrixVerdict,
+	recordPublicationVerdicts,
+} from '../../../core/diffusion_bridge/record_verdict.ts';
+import {
 	fileTargetLockKey,
 	OPERATOR_FENCE_BOUND_MS,
 	remainingFenceBudget,
 	sqlTargetLockKey,
 	withTargetLock,
 } from '../../../core/diffusion_bridge/target_lock.ts';
-import {
-	findFirstDescendantTipoByModel,
-	getMatrixTableFromTipo,
-	getNode,
-} from '../../../core/ontology/resolver.ts';
+import { getMatrixTableFromTipo, getNode } from '../../../core/ontology/resolver.ts';
 import type { ReconcileReport } from '../../../core/reconcile/registry.ts';
 import { getCompiledPlan } from '../../plan/cache.ts';
 import { escapeSqlIdentifier } from '../../plan/identifier.ts';
@@ -87,9 +85,6 @@ import type { PublicationPlan } from '../../plan/types.ts';
 import { applyTableState, markerStoreBase } from '../mediastore/media_index.ts';
 import { getTargetPool, isMissingDatabaseError, isMissingTableError } from './db.ts';
 import { executeSqlDeleteTargets } from './delete_record.ts';
-
-/** PHP DEDALO_SECTION_SI_NO_TIPO / NUMERICAL_MATRIX_VALUE_YES (dd_tipos.php:83): the "yes" locator. */
-const YES_LOCATOR: Locator = { section_tipo: 'dd64', section_id: 1 };
 
 /** Marker keys are `<tipo>_<id>` — the store's own grammar (media_index.ts). */
 const MARKER_KEY = /^([a-z0-9]+)_([0-9]+)$/i;
@@ -124,62 +119,18 @@ export interface PublicTierScan {
 	missing: PublicTierMissing[];
 	/** MariaDB databases that did not answer (their rows could not be compared). */
 	unreachable: string[];
+	/**
+	 * RCX-056: source tables more than one section claims (`db|table: A, B`) —
+	 * keyed (section_id, lang) only, their rows cannot be attributed to one
+	 * section, so they are neither compared nor applied. An ontology defect.
+	 */
+	shared_tables: string[];
 	/** dd1758 unpublish_pending rows still retryable. */
 	pending_debt: number;
 	/** dd1758 rows no retry can settle (reason in misc.dd1758_retry.terminal). */
 	terminal_debt: number;
 	/** What was examined — so an empty report is legible. */
 	examined: { targets: number; markers: number; mariadb_rows: number; files: number };
-}
-
-/** The matrix's verdict on one record: exists? flagged publishable? */
-type MatrixVerdict = 'publishable' | 'unpublishable' | 'absent' | 'unknown_section';
-
-/**
- * Batched matrix lookup for one section: which of `ids` exist, and which of
- * those are flagged publishable (the resolver's isRecordPublishable, verbatim:
- * the FIRST publication locator must be dd64/1; no component ⇒ always yes).
- */
-async function matrixVerdicts(
-	sectionTipo: string,
-	ids: readonly number[],
-): Promise<Map<number, MatrixVerdict>> {
-	const verdicts = new Map<number, MatrixVerdict>();
-	if (ids.length === 0) return verdicts;
-	const table = await getMatrixTableFromTipo(sectionTipo);
-	if (table === null) {
-		for (const id of ids) verdicts.set(id, 'unknown_section');
-		return verdicts;
-	}
-	const publicationTipo = await findFirstDescendantTipoByModel(
-		sectionTipo,
-		'component_publication',
-	);
-	const rows = (await sql.unsafe(
-		`SELECT section_id, relation FROM "${table}"
-		 WHERE section_tipo = $1 AND section_id = ANY($2::int[])`,
-		// Bun.sql binds an array as a PG array LITERAL (node_repository.ts idiom).
-		[sectionTipo, `{${ids.join(',')}}`],
-	)) as { section_id: number; relation: Record<string, unknown> | string | null }[];
-	for (const id of ids) verdicts.set(id, 'absent');
-	for (const row of rows) {
-		let verdict: MatrixVerdict = 'publishable';
-		if (publicationTipo !== null) {
-			const relation =
-				typeof row.relation === 'string'
-					? (JSON.parse(row.relation) as Record<string, unknown>)
-					: (row.relation ?? {});
-			const items = relation[publicationTipo];
-			const first = Array.isArray(items) ? (items[0] as Locator | undefined) : undefined;
-			// The locator law (concepts/locator.ts): loose section_id, exact tipo.
-			const flagged =
-				first !== undefined &&
-				isLocatorInArray(first, [YES_LOCATOR], ['section_tipo', 'section_id']);
-			verdict = flagged ? 'publishable' : 'unpublishable';
-		}
-		verdicts.set(Number(row.section_id), verdict);
-	}
-	return verdicts;
 }
 
 /** Every publishable record id of one section (the MISSING side's ground truth). */
@@ -191,8 +142,20 @@ async function publishableIds(sectionTipo: string): Promise<number[]> {
 		[sectionTipo],
 	)) as { section_id: number }[];
 	const ids = rows.map((row) => Number(row.section_id));
-	const verdicts = await matrixVerdicts(sectionTipo, ids);
+	const verdicts = await recordPublicationVerdicts(sectionTipo, ids);
 	return ids.filter((id) => verdicts.get(id) === 'publishable');
+}
+
+/**
+ * Append `value` to the `key` group IN PLACE (RCD-36). The scan groups every
+ * marker / per-record file of a store by section: a spread-copy append
+ * (`set(k, [...(get(k) ?? []), x])`) made one section of n entries cost n²/2
+ * copies — 300k markers ≈ 4.5e10, hours for a post-restore dry run.
+ */
+export function appendToGroup<K, V>(groups: Map<K, V[]>, key: K, value: V): void {
+	const group = groups.get(key);
+	if (group === undefined) groups.set(key, [value]);
+	else group.push(value);
 }
 
 async function readdirQuiet(dir: string): Promise<string[]> {
@@ -267,11 +230,7 @@ async function debtCounts(
 	scope: ReadonlySet<string> | null,
 ): Promise<{ pending: number; terminal: number }> {
 	const params: unknown[] = [];
-	const probe = diffusionActionContains(
-		'relation',
-		DIFFUSION_ACTION.unpublishPending,
-		(payload) => `$${params.push(payload)}`,
-	);
+	const owed = owedUnpublishClause('relation', (payload) => `$${params.push(payload)}`);
 	let scopeClause = '';
 	if (scope !== null) {
 		// PG array literal; tipos are alphanumerics, quoted anyway (array_in grammar).
@@ -283,7 +242,7 @@ async function debtCounts(
 		rows = (await sql.unsafe(
 			`SELECT (misc->'${RETRY_STAMP_KEY}'->>'terminal') IS NOT NULL AS terminal, count(*)::int AS n
 			 FROM "${activityTable()}"
-			 WHERE section_tipo = 'dd1758' AND ${probe}${scopeClause}
+			 WHERE section_tipo = 'dd1758' AND ${owed}${scopeClause}
 			 GROUP BY 1`,
 			params,
 		)) as { terminal: boolean; n: number }[];
@@ -303,6 +262,31 @@ async function debtCounts(
 	return counts;
 }
 
+/** The target's tables to scan: its globals always, its source table unless shared (RCX-056). */
+function scannableTablesOf(
+	scan: PublicTierScan,
+	target: DiffusionSqlTarget,
+	sectionTipo: string,
+): ReturnType<typeof sqlTablesOf> {
+	const shared = skipSharedSource(scan, target, sectionTipo);
+	return sqlTablesOf(target).filter((table) => table.global || !shared);
+}
+
+/** RCX-056: a source table other sections also claim is reported once, never scanned. */
+function skipSharedSource(
+	scan: PublicTierScan,
+	target: DiffusionSqlTarget,
+	sectionTipo: string,
+): boolean {
+	if (target.shared_with === undefined || target.shared_with.length === 0) return false;
+	const line = `${target.database_name}|${target.table_name}`;
+	if (!scan.shared_tables.some((entry) => entry.startsWith(`${line}:`))) {
+		const sections = [sectionTipo, ...target.shared_with].sort();
+		scan.shared_tables.push(`${line}: claimed by ${sections.join(', ')}`);
+	}
+	return true;
+}
+
 /**
  * THE DRY RUN: compare every tier store against the matrix. Writes nothing.
  */
@@ -312,6 +296,7 @@ export async function scanPublicTier(scope?: readonly string[]): Promise<PublicT
 		ghosts: [],
 		missing: [],
 		unreachable: [],
+		shared_tables: [],
 		pending_debt: 0,
 		terminal_debt: 0,
 		examined: { targets: 0, markers: 0, mariadb_rows: 0, files: 0 },
@@ -324,7 +309,7 @@ export async function scanPublicTier(scope?: readonly string[]): Promise<PublicT
 		const cached = verdictCache.get(sectionTipo) ?? new Map<number, MatrixVerdict>();
 		const unknown = ids.filter((id) => !cached.has(id));
 		if (unknown.length > 0) {
-			for (const [id, verdict] of await matrixVerdicts(sectionTipo, unknown))
+			for (const [id, verdict] of await recordPublicationVerdicts(sectionTipo, unknown))
 				cached.set(id, verdict);
 		}
 		verdictCache.set(sectionTipo, cached);
@@ -345,7 +330,7 @@ export async function scanPublicTier(scope?: readonly string[]): Promise<PublicT
 					const sectionTipo = match[1] as string;
 					if (inScope !== null && !inScope.has(sectionTipo)) continue;
 					scan.examined.markers++;
-					byTipo.set(sectionTipo, [...(byTipo.get(sectionTipo) ?? []), Number(match[2])]);
+					appendToGroup(byTipo, sectionTipo, Number(match[2]));
 				}
 				for (const [sectionTipo, ids] of byTipo) {
 					const verdicts = await verdictOf(sectionTipo, ids);
@@ -389,7 +374,7 @@ export async function scanPublicTier(scope?: readonly string[]): Promise<PublicT
 			if (target.type === 'sql' || target.type === 'socrata') {
 				if (target.database_name === '' || target.table_name === '') continue; // terminal, on the ledger
 				const written = globalWrittenProbe(planOf, target, sectionTipo);
-				for (const table of sqlTablesOf(target)) {
+				for (const table of scannableTablesOf(scan, target, sectionTipo)) {
 					await scanSqlTable(scan, {
 						database: target.database_name,
 						table: table.name,
@@ -417,10 +402,7 @@ export async function scanPublicTier(scope?: readonly string[]): Promise<PublicT
 					if (parsed === null) continue;
 					if (inScope !== null && !inScope.has(parsed.sectionTipo)) continue;
 					scan.examined.files++;
-					byTipo.set(parsed.sectionTipo, [
-						...(byTipo.get(parsed.sectionTipo) ?? []),
-						{ id: parsed.sectionId, name },
-					]);
+					appendToGroup(byTipo, parsed.sectionTipo, { id: parsed.sectionId, name });
 				}
 				for (const [fileTipo, entries] of byTipo) {
 					const verdicts = await verdictOf(
@@ -616,10 +598,7 @@ export async function unpublishGhosts(
 	const outcome = { removed: 0, failed: [] as string[] };
 	const deadline = Date.now() + (options.boundMs ?? OPERATOR_FENCE_BOUND_MS);
 	const byTarget = new Map<string, PublicTierGhost[]>();
-	for (const ghost of ghosts) {
-		const lockKey = ghostLockKey(ghost);
-		byTarget.set(lockKey, [...(byTarget.get(lockKey) ?? []), ghost]);
-	}
+	for (const ghost of ghosts) appendToGroup(byTarget, ghostLockKey(ghost), ghost);
 	for (const lockKey of [...byTarget.keys()].sort()) {
 		const group = byTarget.get(lockKey) as PublicTierGhost[];
 		// SHARED (a delete-only door): excludes a writing runner, not a record delete.
@@ -651,7 +630,8 @@ async function unpublishTargetGhosts(
 	outcome: { removed: number; failed: string[] },
 ): Promise<void> {
 	// MariaDB rows: one executor call per (db|table, section), the record
-	// delete's own executor — it also drops the markers of the ids it removes
+	// delete's own executor — it chunks the ids (any count: RCD-14) in one
+	// transaction and also drops the markers of the ids it removes
 	// (its own fence is re-entrant: this unit already holds the database).
 	const rowsByTarget = new Map<string, { target: PublicTierGhost; ids: number[] }>();
 	for (const ghost of ghosts) {

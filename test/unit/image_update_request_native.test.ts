@@ -8,7 +8,7 @@
  * (version_walk.ts identityWalkRefusal — the data walk's on a release or -dev
  * target, a prerelease named by its identity); a claimed request cannot be
  * cancelled. The widget's own door is asked once, on this real checkout, for
- * the refusal → `coordinates.reason` mapping.
+ * the refusal → `details.refusal` mapping (the serialized body).
  *
  * Recovered 2026-10-30 from update_code_widget_native.test.ts (update audit
  * 2026-10-29, Phase 2 #4/#14), where the block had been dropped.
@@ -73,6 +73,9 @@ function channelDir(secondsAgo: number | null = 10, pinned = '7.0.0'): string {
 }
 
 const CURRENT = [7, 0, 0] as const;
+const { DEDALO_DATA_VERSION: DEDALO_DATA_VERSION_OF_CODE } = await import(
+	'../../src/core/update/version.ts'
+);
 /** The engine the walk starts from — pinned: the checkout's own identity moves with the commit. */
 const RUNNING = '7.0.0';
 const seams = (
@@ -83,6 +86,8 @@ const seams = (
 	channel,
 	now: NOW,
 	running: RUNNING,
+	// the data version is CURRENT unless a test says otherwise (RCX-150's own gate below)
+	installedDataVersion: async () => [...DEDALO_DATA_VERSION_OF_CODE],
 });
 /** The request-state files of a channel dir (the heartbeat is not one). */
 const requestFiles = (dir: string) =>
@@ -220,7 +225,7 @@ describe('the image-update request (D3/D4): gates, one write, and the walk rule'
 		).toEqual({ ok: false, reason: 'version_refused', walk: 'not_newer_release' });
 	});
 
-	test('a -dev image is never requested, on any installation: version_refused with the nightly sentence, nothing written', async () => {
+	test('a -dev image is never requested, on any installation: nightly_image with the nightly sentence, nothing written', async () => {
 		// Docker has no nightly images (VERSIONING_SPEC S3). The refusal is the same whatever
 		// the installation runs, release or developer, and it writes no request.
 		const m = await modules();
@@ -233,7 +238,7 @@ describe('the image-update request (D3/D4): gates, one write, and the walk rule'
 				{ version: '7.0.1', channel: 'dev' },
 			]) {
 				const result = await m.requestImageUpdate(options, m.superuser, seams(dir));
-				expect(result).toMatchObject({ ok: false, reason: 'version_refused' });
+				expect(result).toMatchObject({ ok: false, reason: 'nightly_image' });
 				expect(result.ok === false && result.message).toContain('Docker has no nightly images');
 				asked++;
 			}
@@ -278,7 +283,7 @@ describe('the image-update request (D3/D4): gates, one write, and the walk rule'
 			...seams(devDir),
 			running: '7.0.0-dev',
 		});
-		expect(dev).toMatchObject({ ok: false, reason: 'version_refused' });
+		expect(dev).toMatchObject({ ok: false, reason: 'nightly_image' });
 		expect(readdirSync(devDir)).toEqual(['host_updater.json']);
 		// an inflight request blocks a new one too
 		const busy = channelDir();
@@ -337,19 +342,108 @@ describe('the image-update request (D3/D4): gates, one write, and the walk rule'
 		expect(requestFiles(other)).toEqual([]);
 	});
 
-	test('the widget door maps a refusal to maintenance.action_refused with coordinates.reason', async () => {
+	test('the widget door refuses update.image_request_refused, and the SERIALIZED body carries details.refusal (W9 review S2-4)', async () => {
 		const m = await modules();
 		// THIS checkout is tree_swap, so the first state gate refuses before
 		// anything reads or writes the private dir
 		const { widget } = await import('../../src/core/area_maintenance/widgets/update_code.ts');
+		const { toDedaloError, toErrorBody } = await import('../../src/core/errors/convert.ts');
 		expect(typeof widget.apiActions?.request_image_update).toBe('function');
+		let thrown: unknown = null;
 		try {
 			await widget.apiActions?.request_image_update?.({ version: '7.0.1' }, m.superuser);
-			throw new Error('expected a refusal');
 		} catch (error) {
-			const typed = error as { code?: string; coordinates?: Record<string, unknown> };
-			expect(typed.code).toBe('maintenance.action_refused');
-			expect(typed.coordinates).toEqual({ reason: 'not_image_channel' });
+			thrown = error;
 		}
+		expect(thrown).not.toBeNull();
+		// What the CLIENT receives — the converter's body, never the thrown object.
+		const body = toErrorBody(toDedaloError(thrown)) as unknown as Record<string, unknown>;
+		expect(body.code).toBe('update.image_request_refused');
+		expect(body.details).toEqual({ refusal: 'not_image_channel' });
+		expect(body).not.toHaveProperty('coordinates');
+	});
+});
+
+describe("RCX-150: the image request asks the tree swap's data-version door (U-04)", () => {
+	const [major, minor, patch] = DEDALO_DATA_VERSION_OF_CODE as readonly number[];
+	const cases: [string, () => Promise<number[]>][] = [
+		['pending', async () => [major as number, minor as number, (patch as number) - 1]],
+		['ahead', async () => [major as number, minor as number, (patch as number) + 1]],
+		// a database from a major no catalog walk starts at (below the lowest reachable one)
+		['unreachable', async () => [1, 0, 0]],
+		[
+			'unknown',
+			async () => {
+				throw new Error('matrix_updates unreadable');
+			},
+		],
+	];
+	for (const [state, read] of cases) {
+		test(`${state}: refused data_version_${state}, the door's sentence kept, NOTHING written`, async () => {
+			const m = await modules();
+			const dir = channelDir();
+			const result = await m.requestImageUpdate({ version: '7.0.1' }, m.superuser, {
+				...seams(dir),
+				installedDataVersion: read,
+			});
+			expect(result).toMatchObject({ ok: false, reason: `data_version_${state}` });
+			const message = result.ok ? '' : (result.message ?? '');
+			expect(message).not.toStartWith('Error.');
+			expect(message.length).toBeGreaterThan(10);
+			expect(requestFiles(dir)).toEqual([]);
+		});
+	}
+
+	test('W9 review4 #6: the cases walk EVERY refused verdict — each id derived from the verdict type', async () => {
+		const { DATA_VERSION_REFUSAL_IDS } = await import(
+			'../../src/core/update/image_update_request.ts'
+		);
+		expect(cases.map(([state]) => `data_version_${state}`).sort()).toEqual(
+			[...DATA_VERSION_REFUSAL_IDS].sort(),
+		);
+	});
+
+	test('W9 review5 #2/#4: a door rule naming NO verdict is thrown (internal.invariant), never narrowed into data_version_unknown', async () => {
+		const m = await modules();
+		const { DedaloError } = await import('../../src/core/errors/index.ts');
+		const dir = channelDir();
+		const bogus = async () => {
+			throw new DedaloError('update.refused', {
+				message: 'zz: a door spelling no verdict',
+				coordinates: { rule: 'data_version_zz_bogus' },
+			});
+		};
+		await expect(
+			m.requestImageUpdate({ version: '7.0.1' }, m.superuser, {
+				...seams(dir),
+				dataVersionDoor: bogus,
+			}),
+		).rejects.toMatchObject({
+			code: 'internal.invariant',
+			coordinates: { rule: 'data_version_zz_bogus' },
+		});
+		// control: the same seam with a KNOWN rule is that verdict's id
+		const known = async () => {
+			throw new DedaloError('update.refused', {
+				message: 'zz: ahead',
+				coordinates: { rule: 'data_version_ahead' },
+			});
+		};
+		expect(
+			await m.requestImageUpdate({ version: '7.0.1' }, m.superuser, {
+				...seams(dir),
+				dataVersionDoor: known,
+			}),
+		).toMatchObject({ ok: false, reason: 'data_version_ahead' });
+		expect(requestFiles(dir)).toEqual([]);
+	});
+
+	test('current: the request is written (control)', async () => {
+		const m = await modules();
+		const dir = channelDir();
+		expect((await m.requestImageUpdate({ version: '7.0.1' }, m.superuser, seams(dir))).ok).toBe(
+			true,
+		);
+		expect(requestFiles(dir)).toEqual(['request.json']);
 	});
 });

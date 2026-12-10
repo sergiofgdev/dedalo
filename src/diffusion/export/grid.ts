@@ -81,6 +81,7 @@ import {
 	type RequestContext,
 	runWithRequestContext,
 } from '../../core/security/request_context.ts';
+import { redactStoredSlice } from '../../core/security/secret_value.ts';
 import {
 	type ToolActionContext,
 	type ToolResponse,
@@ -108,6 +109,7 @@ import {
 	wireSegment,
 } from './atoms.ts';
 import { cleanTextValue } from './clean_text.ts';
+import { createOrderedInsertList } from './column_order.ts';
 import type { ExportDdoInput } from './compile_columns.ts';
 import { compileExportPlan } from './compile_columns.ts';
 import {
@@ -117,8 +119,9 @@ import {
 	planExternalPrefetch,
 	prefetchExternalRowsForBatch,
 } from './external_prefetch.ts';
-import { joinExportAtoms } from './join_atoms.ts';
+import { joinExportAtoms, joinedCharsBound } from './join_atoms.ts';
 import { ndjsonStream } from './ndjson_stream.ts';
+import { assertRecordOutputBound } from './record_bound.ts';
 import { EXPORT_ROW_MEDIA, type ExportRowMediaAddress } from './row_media.ts';
 import {
 	openSelectionCursor,
@@ -174,7 +177,7 @@ interface ItemNode {
 }
 
 /** Per-record entry, one per export ddo (PHP get_record_atoms ar_entries). */
-type RecordEntry =
+export type RecordEntry =
 	| {
 			kind: 'grid';
 			ddoIndex: number;
@@ -236,17 +239,23 @@ function declaredSegmentsOf(declaredPath: RawPathStep[]): ExportSegment[] {
 /**
  * The stateful tabulator of one export run (PHP export_tabulator instance):
  * columns registry + deterministic display order + row/record counters.
- * Created per request — no module state (request isolation).
+ * Created per request — no module state (request isolation). Exported for
+ * the RCD-51 wiring gate (test/unit/export_column_order_tabulator.test.ts):
+ * the column-registration cost is measured THROUGH the tabulator, so a
+ * registerColumn that bypassed column_order.ts goes red.
  */
-function createTabulator(options: {
+export function createTabulator(options: {
 	dataFormat: string;
 	breakdown: string;
 	fillTheGaps: boolean;
 	lang: string;
+	/** The record output bound (record_bound.ts); default DEDALO_EXPORT_RECORD_MAX_CHARS. */
+	recordMaxChars?: number;
 }) {
 	const { dataFormat, breakdown, fillTheGaps, lang } = options;
 	const columns = new Map<string, TabColumn>();
-	const order: string[] = [];
+	// display order: logarithmic insert + predecessor (RCD-51, column_order.ts)
+	const order = createOrderedInsertList<TabColumn>((a, b) => compareColumns(a, b));
 	const byOrdinal = new Map<number, TabColumn>();
 	let nextOrdinal = 0;
 	let nextSeq = 0;
@@ -339,18 +348,8 @@ function createTabulator(options: {
 		columns.set(key, column);
 		byOrdinal.set(column.i, column);
 
-		// ordered insert (deterministic display order)
-		let insertPos = order.length;
-		for (let i = 0; i < order.length; i++) {
-			const other = columns.get(order[i] as string) as TabColumn;
-			if (compareColumns(column, other) < 0) {
-				insertPos = i;
-				break;
-			}
-		}
-		order.splice(insertPos, 0, key);
-		const after =
-			insertPos > 0 ? (columns.get(order[insertPos - 1] as string) as TabColumn).i : null;
+		// ordered insert (deterministic display order); `after` = the predecessor
+		const after = order.insert(column)?.i ?? null;
 
 		newColLines.push({
 			t: 'col',
@@ -695,6 +694,12 @@ function createTabulator(options: {
 			lines.push({ t: 'row', rec: recId, sub: 0, c: rawCells });
 			rowsEmitted++;
 		} else {
+			// RCX-074: every placed atom is copied onto each row it sits on — the
+			// rows' size is known from the buckets before one row is built
+			assertRecordOutputBound(
+				{ what: 'record rows', chars: recordRowsChars(cellGroups), record: recId },
+				options.recordMaxChars,
+			);
 			for (let rowIndex = 0; rowIndex < recordHeight; rowIndex++) {
 				const cells: Record<string, string> = {};
 				for (const [ordinal, atoms] of cellGroups.get(rowIndex) ?? []) {
@@ -729,7 +734,7 @@ function createTabulator(options: {
 	/** PHP end_line: the AUTHORITATIVE display order. */
 	const endLine = (): Record<string, unknown> => ({
 		t: 'end',
-		columns: order.map((key) => (columns.get(key) as TabColumn).i),
+		columns: order.values().map((column) => column.i),
 		rows: rowsEmitted,
 		records: recordsCount,
 	});
@@ -808,6 +813,12 @@ export interface ExportGridRunOptions {
 	 * export that keeps pulling is not.
 	 */
 	selectionIdleMs?: number;
+	/**
+	 * The record output bound in characters (default DEDALO_EXPORT_RECORD_MAX_CHARS,
+	 * record_bound.ts). A named TEST SEAM like `selectionIdleMs`: only a gate
+	 * moves it, to cross the bound with a small built record.
+	 */
+	recordMaxChars?: number;
 	/**
 	 * The REQUEST this export answers, passed EXPLICITLY by a caller that serves
 	 * one (`exportGridUnified`: its envelope's `perm.out_of_scope` notice reads
@@ -1251,6 +1262,20 @@ async function assertFrameColumnsReadable(
 }
 
 /**
+ * The characters a grid_value record's rows would hold (RCX-074): every cell
+ * of every row, sized by {@link joinedCharsBound} (its atoms' values AND the
+ * separators their join can emit — a long ontology separator included). Read
+ * from the buckets, nothing built; an upper bound, never an undercount.
+ */
+function recordRowsChars(cellGroups: ReadonlyMap<number, ReadonlyMap<number, GridAtom[]>>): number {
+	let chars = 0;
+	for (const rowCells of cellGroups.values()) {
+		for (const atoms of rowCells.values()) chars += joinedCharsBound(atoms);
+	}
+	return chars;
+}
+
+/**
  * Open the export grid through the unified engine (see module doc) — the ONE
  * producer every export form consumes: the tool's NDJSON stream and buffered
  * envelope (`exportGridUnified`) and, outside any request, a background job.
@@ -1276,6 +1301,13 @@ export async function openExportGrid(
 	return { ...opened, frontierRefusals };
 }
 
+/**
+ * Every export data_format this engine serves (anything else falls back to
+ * 'value'). The secret-value gate derives its export legs from this list, so a
+ * new format is probed for the dd133 mask before it can ship.
+ */
+export const EXPORT_DATA_FORMATS = ['value', 'grid_value', 'dedalo_raw'] as const;
+
 /** `openExportGrid`'s body — runs inside the export scope (`scoped`). */
 async function openExportGridInScope(
 	context: ExportGridContext,
@@ -1296,7 +1328,7 @@ async function openExportGridInScope(
 	}
 	// PHP validates both against fixed sets and FALLS BACK (never errors).
 	const rawFormat = String(options.data_format ?? 'value');
-	const dataFormat = ['value', 'grid_value', 'dedalo_raw'].includes(rawFormat)
+	const dataFormat = (EXPORT_DATA_FORMATS as readonly string[]).includes(rawFormat)
 		? rawFormat
 		: 'value';
 	const rawBreakdown = String(options.breakdown ?? 'default');
@@ -1315,7 +1347,9 @@ async function openExportGridInScope(
 	// request-global options.value_with_parents is deliberately ignored.
 	const plan = await compileExportPlan(exportDdos, sectionTipo);
 	const fields = plan.sections[0]?.fields ?? [];
-	const run = createExportRun();
+	const run = createExportRun(
+		runOptions.recordMaxChars === undefined ? {} : { recordMaxChars: runOptions.recordMaxChars },
+	);
 	if (runOptions.captureMedia === true) run.captureMedia = true;
 	// THE EXPORT FRONTIER (SEC-01's larger half). Gate B below authorizes the
 	// DECLARED ddo path segments; this scope authorizes the RUNTIME records the
@@ -1379,6 +1413,8 @@ async function openExportGridInScope(
 		pageRows: Math.max(selectionPage, hydrateBatch),
 		signal,
 		admission: runOptions.selectionAdmission ?? 'refuse',
+		// the request path's per-user share (selection_cursor.ts RCX-073)
+		owner: context.principal.userId,
 		...(runOptions.selectionIdleMs === undefined ? {} : { idleMs: runOptions.selectionIdleMs }),
 	});
 
@@ -1392,7 +1428,13 @@ async function openExportGridInScope(
 		total: cursor.total,
 	};
 
-	const tabulator = createTabulator({ dataFormat, breakdown, fillTheGaps, lang });
+	const tabulator = createTabulator({
+		dataFormat,
+		breakdown,
+		fillTheGaps,
+		lang,
+		recordMaxChars: runOptions.recordMaxChars,
+	});
 
 	/** One record's entries (PHP get_record_atoms), per data format. */
 	/**
@@ -1970,7 +2012,9 @@ async function buildRawCell(
 		componentTipo
 	];
 	if (raw === undefined || raw === null) return { raw: null, cellType: 'json' };
-	return { raw: JSON.stringify({ dedalo_data: raw }), cellType: 'json' };
+	// D3 (RCX-136): a secretValue slice leaves as the fixed redaction, never its bytes.
+	const served = await redactStoredSlice(componentTipo, raw);
+	return { raw: JSON.stringify({ dedalo_data: served }), cellType: 'json' };
 }
 
 /**

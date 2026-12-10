@@ -16,6 +16,7 @@ import type { FpmFlavor, LayoutKind, WebServer } from '../layout';
 import type { LockIo, LockState } from '../lock';
 import type { Action, HostState, PathFacts, PinExpectation, PlanRefused, UnitFacts } from '../plan';
 import type { Sibling } from '../siblings';
+import type { MediaAccess } from './media_access';
 import type { PolkitState } from './parse/polkit';
 import type { SudoFlavor } from './parse/sudoers';
 
@@ -119,6 +120,12 @@ export interface FpmInstall {
   readonly cli: string | null;
   readonly cliVersion: string | null;
   readonly pools: readonly FpmPool[];
+  /**
+   * `<bin> -tt` refused the configuration (its pools are then unknown: `pools` is empty). Only the
+   * ERROR lines are kept (no configuration value), and the `chdir` paths it names as missing — a
+   * pool init itself rendered whose directories are gone is repaired by creating them. Absent = passed.
+   */
+  readonly configTestFailure?: { readonly exit: number; readonly errors: readonly string[]; readonly missingChdirs: readonly { readonly pool: string; readonly path: string }[] };
 }
 
 /** An nginx `map` that defines one of our variables outside our files (web.nginx_manual_map). */
@@ -126,6 +133,25 @@ export interface MapDef {
   readonly file: string;
   readonly line: number;
   readonly variable: string;
+}
+
+/**
+ * The work system's own media map on this host: a map file loaded by the include file DÉDALO'S
+ * INSTALLER writes (its first line is the installer's marker). It is the work system's, refreshed
+ * by its own rules script and named literally by its include: init never moves or edits it.
+ */
+export interface InstallerMap {
+  /** The map file (the installer's root-owned copy) and the installer's include that loads it. */
+  readonly file: string;
+  readonly include: string;
+  /**
+   * Against the host map init manages: `none` — no host map is loaded yet (before the first push);
+   * `same` — both carry one `# config-hash:`; `differs` — they do not, and nginx uses the one it
+   * loads last.
+   */
+  readonly hostMap: 'none' | 'same' | 'differs';
+  /** `differs`: the file nginx loads last of the two (the one in effect). */
+  readonly inEffect?: string;
 }
 
 /**
@@ -162,17 +188,53 @@ export interface Vhost {
 }
 
 /** A running Dédalo work engine on this machine (pair.engine, spec §6 B5). */
+/** WorkUnit.unit of the draft's `work` block: no systemd unit stands behind it (never `.service`). */
+export const DRAFT_WORK_UNIT = 'draft.work';
+
 export interface WorkUnit {
+  /** The systemd unit's name; DRAFT_WORK_UNIT for the draft's `work` block (pair.ts). */
   readonly unit: string;
+  /**
+   * Where the facts came from: absent = a running `dedalo-ts` unit (User=, WorkingDirectory=,
+   * ExecStart=); 'draft' = the draft's `work` block, which the work system's own panel wrote
+   * (used only when no unit runs here). Messages name the source they can be fixed in.
+   */
+  readonly origin?: 'draft';
   readonly user: string;
   readonly group: string;
   readonly checkout: string;
   readonly bun: string;
+  /**
+   * lstat (never following a link) of the directory holding `bun` and of every directory above it
+   * up to `/`; null = nothing there. What fapolicyd_rules.ts judgeRuntimeDir reads before an
+   * execute rule may name that directory. Absent = not read: no rule is printed for it.
+   */
+  readonly bunLevels?: ReadonlyMap<string, PathFacts | null>;
   readonly env: Readonly<Record<string, string>>;
   readonly privateDir: string;
   readonly privateUid: number | null;
   /** The engine fragment exists and is not PENDING; null = no fragment yet. */
   readonly fragmentPending: boolean | null;
+  /**
+   * The group ids the unit's RUNNING main process holds (/proc/<MainPID>/status: its effective gid
+   * and its Groups), or null when no process of it runs or its status cannot be read. Absent on the
+   * draft's work block (no unit, so no process init can name).
+   */
+  readonly processGroups?: readonly number[] | null;
+  /**
+   * The draft's work system only (no unit, so no MainPID): its RUNNING processes, found in /proc —
+   * every pid whose status names the account (effective uid) and the draft's bun (Name), and whose
+   * working directory resolves to the checkout — with the gids each holds (C11 S1#2/S2#1: init
+   * said "no process of Dédalo it can name" beside a Dédalo restarted with the group). null = /proc
+   * could not be listed; absent = not looked at (a unit's work system).
+   */
+  readonly processes?: readonly WorkProcess[] | null;
+}
+
+/** One running process of a work system no unit runs (WorkUnit.processes). */
+export interface WorkProcess {
+  readonly pid: number;
+  readonly groups: readonly number[];
 }
 
 export type SelinuxMode = 'absent' | 'disabled' | 'permissive' | 'enforcing';
@@ -192,13 +254,15 @@ export interface HostFacts {
   readonly kernel: { readonly release: string; readonly meetsFloor: boolean };
   /**
    * fapolicyd: `installed` = its CLI is a real file (layout.ts FAPOLICYD_CLI — the provisioner's
-   * fact, so the trust unit renders exactly where init judged); `conf` = fapolicyd.conf's `trust`
+   * fact, so the rule file is written exactly where init judged); `conf` = fapolicyd.conf's `trust`
    * backends and `integrity` mode (parse/fapolicyd.ts), null when it could not be read.
    */
   readonly fapolicyd: {
     readonly active: boolean;
     readonly installed: boolean;
     readonly conf: { readonly trust: readonly string[]; readonly integrity: string; readonly filesystemMark: boolean } | null;
+    /** The texts of Dédalo's own rule files in /etc/fapolicyd/rules.d (fapolicyd_rules.ts); absent = not read. */
+    readonly rules?: readonly string[];
   };
   readonly selinux: {
     readonly mode: SelinuxMode;
@@ -238,7 +302,12 @@ export interface HostFacts {
   };
   readonly cpu: { readonly arch: 'x64' | 'aarch64' | 'other'; readonly avx2: boolean; readonly musl: boolean };
   /** `unzip` (bun.install extracts with it); `chattr` (e2fsprogs: provision apply makes the audit trail append-only with it). */
-  readonly tools: { readonly unzip: boolean; readonly chattr: boolean };
+  readonly tools: {
+    readonly unzip: boolean;
+    readonly chattr: boolean;
+    /** `setfacl` (the package acl: absent on Debian 13 and on a minimal Ubuntu): the lines init prints for a media directory need it. */
+    readonly setfacl: boolean;
+  };
   readonly nss: { readonly passwdFilesOnly: boolean; readonly groupFilesOnly: boolean; readonly sssDomains: boolean };
   readonly accounts: { readonly users: readonly PasswdRow[]; readonly groups: readonly GroupRow[] };
   /** /etc/shells entries. */
@@ -264,9 +333,17 @@ export interface HostFacts {
     readonly globalPhpHandler: { readonly file: string; readonly pattern: string; readonly insideIf: boolean } | null;
     /** nginx: conf.d is included inside http{}; null on apache. */
     readonly confDInHttp: boolean | null;
-    /** nginx maps that define our variables. */
+    /** nginx maps that define our variables, outside our files and outside the work system's own (installerMaps). */
     readonly foreignMaps: readonly MapDef[];
+    /** nginx: the work system's own media maps, placed by Dédalo's installer (never moved); empty on apache. */
+    readonly installerMaps: readonly InstallerMap[];
     readonly vhosts: readonly Vhost[];
+    /**
+     * The web server package's own log rotation (parse/logrotate.ts): the file read and the path
+     * patterns of its stanzas. Null/absent: no such file — nothing but this install's own stanza
+     * rotates a web log here.
+     */
+    readonly logRotation?: { readonly file: string; readonly patterns: readonly string[] } | null;
   };
   readonly fpm: readonly FpmInstall[];
   /** Listening TCP ports (/proc/net/tcp{,6}). */
@@ -275,9 +352,54 @@ export interface HostFacts {
    * A LOCAL MariaDB (spec §5.8, the v1 transport): the first MARIADB_SOCKET_CANDIDATES path that is
    * a socket (lstat: not a file, directory or link), or null; and whether anything listens on TCP 3306.
    */
-  readonly mariadb: { readonly socket: string | null; readonly tcp3306: boolean };
+  readonly mariadb: {
+    readonly socket: string | null;
+    readonly tcp3306: boolean;
+    readonly admin: MariadbAdmin;
+    /**
+     * Looked at ONLY with no socket file and nothing on TCP 3306: `absent` — this server has no
+     * MariaDB server (systemd knows none of its unit names: constants.ts MARIADB_UNIT_NAMES, nor an
+     * instance of one); `stopped` — it has one that is not running, `serverUnit` names it.
+     * Not set when a MariaDB was found — a unit of any of those names that RUNS is one, on a socket
+     * file or a port discovery does not look at — or when systemd does not tell (never guessed).
+     */
+    readonly server?: 'absent' | 'stopped';
+    /** With `server: 'stopped'`: the unit systemd has and does not run (no `.service`), to start. */
+    readonly serverUnit?: string;
+    /**
+     * Set ONLY on the facts as a MariaDB still to be installed or started will leave them
+     * (mariadb_prerequisite.ts asIfMariadbInstalled): `socket` is where the distribution's package
+     * puts its socket file once MariaDB runs — NOT a file found on this server (C10 S2 F4). Every
+     * sentence about the socket says which of the two it is.
+     */
+    readonly socketExpected?: true;
+  };
   readonly work: readonly WorkUnit[];
 }
+
+/**
+ * CAN INIT CREATE THE DATABASES AND THE APIs' ACCOUNT ITSELF? (owner decision 2026-11-30.) What the
+ * account init runs as (root) sees of this server's MariaDB through its socket file, with no
+ * password anywhere — read-only questions (exec doors mariadbAdminDatabases / Grants / Accounts,
+ * judged by grants.ts judgeAdmin):
+ *   - `reachable`: it answered AND that account is its administrator (every privilege on every
+ *     database, with the right to grant — or the privileges it needs, one by one): the databases
+ *     that exist, and EVERY account with its host part (MariadbAccountRow);
+ *   - else why not — init then keeps the by-hand path and says this reason.
+ */
+export type MariadbAdmin =
+  | { readonly reachable: true; readonly databases: readonly string[]; readonly accounts: readonly MariadbAccountRow[] }
+  | { readonly reachable: false; readonly reason: MariadbAdminRefusal };
+/**
+ * One account MariaDB holds. `host`: its host part, or null when it is one init cannot write in
+ * a statement (exec_contract.ts MARIADB_HOST_PART): the account exists all the same.
+ */
+export interface MariadbAccountRow {
+  readonly user: string;
+  readonly host: string | null;
+}
+/** `no_socket`: no local socket file. `refused`: root is not let in without a password. */
+export type MariadbAdminRefusal = 'no_socket' | 'no_client' | 'refused' | 'not_administrator' | 'no_answer';
 
 /* ── DeclaredFacts (pass 2: about the declared layout) ───────────────────────────────── */
 
@@ -289,11 +411,21 @@ export interface SecretFileMeta {
   readonly mode: number;
 }
 
+/**
+ * One refusal of the ancestor judge: WHICH directory (`dir`, the structure a consumer keys on) and
+ * the sentence the operator reads (`text`). A consumer never parses `text` — its wording is the
+ * judge's to change.
+ */
+export interface AncestorProblem {
+  readonly dir: string;
+  readonly text: string;
+}
+
 export interface DeclaredFacts {
   /** lstat facts of every declared root write path. */
   readonly paths: ReadonlyMap<string, PathFacts>;
   /** judgeAncestors' refusals per declared path. */
-  readonly ancestorProblems: ReadonlyMap<string, readonly string[]>;
+  readonly ancestorProblems: ReadonlyMap<string, readonly AncestorProblem[]>;
   readonly agentTreeDigest: string | null;
   readonly bunVersion: string | null;
   readonly siblings: readonly Sibling[];
@@ -313,6 +445,17 @@ export interface DeclaredFacts {
     readonly worldReadable: readonly string[];
     readonly worldReadableCount: number;
   };
+  /**
+   * Shared media only (media_access.ts): can the agent's identity reach and list the media root?
+   * Absent/null: no shared root, or the root does not resolve (the mount itself is missing).
+   */
+  readonly mediaAccess?: MediaAccess | null;
+  /**
+   * Shared media only: can the WEB SERVER's account (facts.web.runUser) pass every directory down
+   * to the media root and its markers? `search` at every level (media_access.ts). Absent/null: no
+   * shared root that resolves, or the web server's account is not known.
+   */
+  readonly mediaWebAccess?: (MediaAccess & { readonly user: string }) | null;
   /** `restorecon -n -v` on our targets. */
   readonly selinuxPending: readonly { readonly path: string; readonly from: string; readonly to: string }[];
   readonly hostShared: {
@@ -378,8 +521,12 @@ export interface InitArgs {
   readonly decide: ReadonlyMap<string, string>;
   readonly resume: boolean;
   readonly dryRun: boolean;
+  /** `--questions`: list what would be asked (questions.ts); always a dry run. */
+  readonly questions: boolean;
   readonly pairName: string;
   readonly noPair: boolean;
+  /** `--abort`: forget the answers a run that did not converge kept (answers_pending.ts); nothing else is done. */
+  readonly abort: boolean;
 }
 
 /** One journal line (spec §7): detail holds no secret, ever. */
@@ -404,6 +551,32 @@ export interface CompareCtx {
   /** Journal records of an unfinished run (`begin` without a terminal record). */
   readonly journalOpen: readonly JournalRecord[];
   readonly lock: LockState;
+  /** What run.ts learned about the APIs' MariaDB account before comparing (absent: nothing). */
+  readonly account?: AccountKnown;
+}
+
+/**
+ * WHAT IS KNOWN OF THE APIs' MARIADB ACCOUNT BESIDE THE HOST FACTS (run.ts accountKnown):
+ *   - `refused`: an earlier run sent MariaDB the statements and MariaDB refused them — the
+ *     sentence that run journaled (its error number, never its text), or null;
+ *   - `held`: for an API whose configuration file is already on this server while the other's is
+ *     missing, the account that file names and whether MariaDB lets it in with the password the
+ *     file holds. Never the password.
+ */
+export interface AccountKnown {
+  readonly refused: string | null;
+  readonly held: { readonly v2?: HeldAccount; readonly v1?: HeldAccount };
+  /**
+   * An API configuration file ALREADY on this server, read by root, connects to a MariaDB of THIS
+   * machine (a socket file, or localhost / 127.0.0.1 / ::1): the APIs read from it on every
+   * request, written by this run or not (C11 S3#1). False when no such file was read — never
+   * guessed from a file init could not read.
+   */
+  readonly configuredHere?: 'socket' | 'tcp' | null;
+}
+export interface HeldAccount {
+  readonly user: string;
+  readonly accepted: boolean;
 }
 
 /* ── items (spec §4.1) ───────────────────────────────────────────────────────────────── */
@@ -429,11 +602,17 @@ export interface ItemOption {
   readonly label: string;
   readonly resolves: 'act' | 'skip' | 'manual' | 'relocate' | 'replace';
   /**
-   * 'typed' ⇒ this option edits an operator file, replaces a pairing, removes something, or sets an
-   * SELinux boolean / mount option: a decision offering it is answered only by TYPING an option id —
-   * Enter never takes its default, and it is never resolved as "the only option" (decision_class.ts).
-   * Set by the PRODUCER (compare.ts, pair.ts), never inferred from a label; the agreement with the
-   * action kinds is gated (decision_class.ts typedMarkProblems).
+   * WHAT CHOOSING IT DOES, in the operator's words (item_rules.ts assertExplained: never blank,
+   * never the label again). The terminal prints it under the numbered option.
+   */
+  readonly effect: string;
+  /**
+   * 'typed' ⇒ this option edits a file of the operator's, removes a secret or replaces a pairing
+   * (owner decision 2026-11-28: nothing else): choosing it — by number, by id or by Enter on the
+   * recommended one — asks for a typed `yes` before it counts, and it is never resolved as "the
+   * only option" (decision_class.ts). Set by the PRODUCER (compare.ts, pair.ts), never inferred
+   * from a label; the agreement with the action kinds is gated BOTH ways (decision_class.ts
+   * typedMarkProblems).
    */
   readonly confirm?: 'typed';
 }
@@ -449,8 +628,19 @@ export interface Item {
   readonly facts: readonly string[];
   readonly commands: readonly string[];
   readonly diff?: { readonly path: string; readonly unified: string };
+  /**
+   * WHY IT MATTERS, in the operator's words. Required on every decision (item_rules.ts
+   * assertExplained, checked where the item is built); absent on `right` and `change` items.
+   */
+  readonly why?: string;
   readonly options?: readonly ItemOption[];
+  /** The RECOMMENDED option: marked in the report and the prompt, and what Enter takes. */
   readonly defaultOption?: string;
+  /**
+   * Why init recommends none (it cannot tell which is right from the host alone). A decision
+   * carries EXACTLY ONE of `defaultOption` and this; the terminal prints it and Enter takes nothing.
+   */
+  readonly noRecommendation?: string;
   /** Ids of the items this one runs after. */
   readonly after: readonly string[];
   readonly action?: InitAction;
@@ -487,8 +677,28 @@ export type InitAction =
   | { readonly kind: 'write_declaration'; readonly body: string }
   | { readonly kind: 'provision_apply'; readonly instance: string }
   | { readonly kind: 'unit_restart'; readonly units: readonly string[] }
+  /**
+   * The agent's socket group on one machine (owner decision 2026-11-29): create `group` when it is
+   * absent, add `user` — and no other account — to it, then restart `unit` so that the running
+   * Dédalo has the group (null: no unit runs it; the operator restarts it). Never removes a member.
+   */
+  | {
+      readonly kind: 'engine_group';
+      readonly group: string;
+      readonly user: string;
+      readonly unit: string | null;
+      /** This install's own accounts (agent, v1, v2): `user` is never one of them (the exec door holds the same rule). */
+      readonly installAccounts: readonly string[];
+    }
   /** `socket`: the local MariaDB socket discovery found (facts.mariadb), the typed prompt's default; null = TCP by default. Never a secret. */
-  | { readonly kind: 'v2_env'; readonly sample: string; readonly path: string; readonly deploymentMode: WebServer | 'standalone'; readonly socket: string | null }
+  | {
+      readonly kind: 'v2_env';
+      readonly sample: string;
+      readonly path: string;
+      readonly deploymentMode: WebServer | 'standalone';
+      readonly socket: string | null;
+      readonly account: ApiAccountSource;
+    }
   | {
       readonly kind: 'v1_config';
       readonly sample: string;
@@ -496,7 +706,19 @@ export type InitAction =
       readonly owner: string;
       readonly transport: 'socket' | 'tcp';
       readonly socket: string | null;
+      readonly account: ApiAccountSource;
     }
+  /**
+   * What init creates in MariaDB itself (owner decision 2026-11-30), through the local `socket` as
+   * its administrator: each database the APIs read that is missing, the APIs' read-only account,
+   * SELECT on those databases and nothing else. `account`: `create` (it does not exist: a password
+   * init generates), `reset` (it exists: a new generated password — typed yes only), `keep` (it
+   * exists and keeps its password, which the operator types or another API's file holds). `user`
+   * and `hosts`: the account and the host parts the statements name ('localhost' alone for
+   * `create`; every host part the account already has otherwise). The database names and the
+   * password are the run's (ActContext.secrets.provision), never the action's.
+   */
+  | { readonly kind: 'mariadb_account'; readonly socket: string; readonly account: 'create' | 'reset' | 'keep'; readonly user: string; readonly hosts: readonly string[] }
   | { readonly kind: 'apache_modules'; readonly mods: readonly string[] }
   /** act computes `after` with web_edit.ts, re-read under the TOCTOU check (beforeSha). */
   /**
@@ -504,6 +726,10 @@ export type InitAction =
    * `alsoLines`: the openers of the same site's address-family twins IN THE SAME FILE (draft.ts
    * vhostTwins): one edit of the file, one transaction, so the second insertion never meets a
    * beforeSha the first one already changed. Absent = `line` only.
+   * `removeLines`: the guide's hand-written lines this file also holds, removed in the SAME edit
+   * (their discovery line numbers; the openers are shifted by what fell above them). Two items on
+   * one file would carry the same beforeSha, and the second would always meet "changed since
+   * shown" — the rule compare.ts states for the twins.
    */
   | {
       readonly kind: 'vhost_reference';
@@ -513,6 +739,7 @@ export type InitAction =
       readonly edit: 'reference';
       readonly line: number;
       readonly alsoLines?: readonly number[];
+      readonly removeLines?: readonly number[];
     }
   | {
       readonly kind: 'vhost_manual_removal';
@@ -532,6 +759,20 @@ export type InitAction =
   | { readonly kind: 'pair_package_remove'; readonly path: string };
 
 export type InitActionKind = InitAction['kind'];
+
+/**
+ * WHERE THE MARIADB ACCOUNT WRITTEN INTO AN API CONFIGURATION FILE COMES FROM (compare.ts
+ * accountSettling decides; run.ts apiAccountPlan turns it into the conversation's plan):
+ *   - `init` — init settles it itself (the `mariadb_account` action of the same run says how);
+ *   - `sibling` — the other API's configuration file, already on this server, holds it (and the
+ *     `mariadb_account` action of the same run, when there is one, gives it what it lacks);
+ *   - `by_hand` — asked on the terminal, with the statements; `reason`: why init does not create it here.
+ * Never a name, never a password.
+ */
+export type ApiAccountSource =
+  | { readonly how: 'init' }
+  | { readonly how: 'sibling'; readonly from: 'v2' | 'v1' }
+  | { readonly how: 'by_hand'; readonly reason: string };
 
 /* ── the operator (init/tty.ts) ──────────────────────────────────────────────────────── */
 
@@ -555,6 +796,20 @@ export interface Prompter {
    * shows nothing.
    */
   showOnce(lines: readonly string[]): void;
+  /**
+   * True when `visible(label, defaultValue)` will be answered WITHOUT asking (a kept answer:
+   * answers_pending.ts keptPrompter) — then the question's "Why this is asked" is not said (C10 S3
+   * #5: the paragraph stood above a question that was not asked). Absent: every question is asked.
+   */
+  keeps?(label: string, defaultValue: string | null): boolean;
+  /** A question is open on the terminal now: its Ctrl-C is the question's (stop_signals.ts). Absent: never. */
+  asking?(): boolean;
+  /**
+   * SYNCHRONOUSLY leaves an open question as its Ctrl-C does — the terminal back in cooked mode and
+   * the prompt's line ended — for a stop that ends the process before the question's own `finally`
+   * runs (a TERM/HUP re-raised: stop_signals.ts; C11 S4b F2 review #5). No question open: nothing.
+   */
+  abandon?(): void;
 }
 
 /* ── the I/O doors (init/host_io.ts, spec §2.2) ──────────────────────────────────────── */
@@ -576,6 +831,24 @@ export interface OperatorFile {
 }
 
 /** The provisioner's doors plus init's own, on the same O_NOFOLLOW + assertSafeParent rules. */
+/** How far back init reads the agent's audit trail for a work host's contact: the newest this many bytes (pair.ts trailContact). */
+export const AUDIT_SCAN_BUDGET_BYTES = 8 * 1024 * 1024;
+
+/** "the newest 8 MiB" — that bound in words. */
+export const scanBoundWords = (budgetBytes: number): string => `the newest ${Math.round(budgetBytes / (1024 * 1024))} MiB`;
+
+/** A stage file read as data (host_io.ts readStageFileAt): the text, nothing there, or why it was refused. */
+export type StageRead = { readonly text: string } | { readonly absent: true } | { readonly why: string };
+
+/** install.sh's stage as init found it at its start (rerun_args.ts): its working directory, and the read of a file in it. */
+export interface StageDoor {
+  readonly cwd: string;
+  read(dir: string, name: string, capBytes: number): StageRead;
+}
+
+/** How a backward read ended (InitIo.readRootFileBackward). */
+export type BackwardRead = 'stopped' | 'start' | 'budget';
+
 export interface InitIo extends ProvisionIo {
   /**
    * Temp `<dir>/.<base>.dedalo-init.tmp` (O_EXCL|O_NOFOLLOW), fsync, chown/chmod, rename. `pin`: what
@@ -594,15 +867,51 @@ export interface InitIo extends ProvisionIo {
   appendSync(path: string, text: string): void;
   /** Bytes + owner + mode + sha, one descriptor; capped at READ_CAP_BYTES unless `capBytes` raises it (≤ BINARY_READ_CAP_BYTES: the Bun archive and binary). */
   readOperatorFile(path: string, capBytes?: number): OperatorFile;
-  /** A root-only file's text, or null (absent or unreadable). */
-  readRootFile(path: string): string | null;
+  /**
+   * A root-only file's text, or null (absent or unreadable). A file whose GRANDPARENT is untrusted
+   * (the API files in the agent's `publication_api/<api>/shared/`) is read only through its pinned
+   * parent, as writeBytesAtomic writes it: `pin` states what that parent must be (act.ts sharedPin);
+   * without one, or naming another directory, it is null.
+   */
+  readRootFile(path: string, pin?: PinExpectation): string | null;
+  /**
+   * readRootFile with the REASON when there is no text: `absent` when nothing is at `path`, else
+   * `why` names what refused or failed (the door's own message) — for a caller that must say what it
+   * could not read instead of saying nothing (C10 S2/S3 F1: the re-run's account line was lost silently).
+   */
+  readRootFileOrWhy(path: string, pin?: PinExpectation): { readonly text: string } | { readonly absent: true } | { readonly why: string };
+  /**
+   * Moves the process OUT of the directory it was started in, to `/` (C10 audit): init runs in
+   * install.sh's stage and removes it on success, and a process — or a child it spawns — whose
+   * working directory is gone fails any getcwd. Called once the footgun guards have judged it.
+   */
+  leaveWorkingDirectory(): void;
+  /**
+   * Takes install.sh's hand-over mark (handover.ts) from the working directory, when it is an
+   * install stage: init now owns the staged fapolicyd rule. Returns that stage when a mark was
+   * taken, else null. Called ONCE, by run.ts, right after the
+   * guards and INIT_BASE's ancestry passed (worldOfRun), before leaveWorkingDirectory. `say`: a
+   * mark that could not be removed.
+   */
+  takeHandover(say: (line: string) => void): string | null;
+  /** handover.ts writeRuleKept: init deliberately leaves the installer's rule, said in the stage `dir`. */
+  markRuleKept(dir: string, why: string, say: (line: string) => void): void;
+  /**
+   * A root-only file read FROM ITS END, newest line first, through the same door as readRootFile
+   * (trusted ancestry or the pinned parent, O_NOFOLLOW, a regular file): each complete line is
+   * handed to `visit` until it answers true (stop), the start of the file is reached, or
+   * `budgetBytes` have been read. Never the whole file in memory — for the agent's audit trail,
+   * append-only and never rotated (it passes any whole-file cap on a long-lived host).
+   * null: absent or unreadable — the only case a reader may call "could not read".
+   */
+  readRootFileBackward(path: string, visit: (line: string) => boolean, budgetBytes: number, pin?: PinExpectation): BackwardRead | null;
   /**
    * Removes the operator's file at `path` only when it is still the one confirmed: a regular file
    * (never a link) whose bytes hash to `sha256`, unlinked by name after the descriptor read proved
    * it the same inode. Throws, naming why, and removes nothing otherwise.
    */
   removeOperatorFile(path: string, sha256: string): void;
-  /** /proc/self/*, /proc/net/*, /proc/sys/kernel/{random/boot_id,osrelease}, /proc/locks only. */
+  /** /proc/self/*, /proc/net/*, /proc/sys/kernel/{random/boot_id,osrelease}, /proc/locks, /proc/<pid>/status only. */
   readProcFile(path: string): string | null;
 }
 

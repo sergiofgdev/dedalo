@@ -1,7 +1,9 @@
 /**
- * The publication-host operator page (docs/install/publication_host.md) states what
- * `provision check` and `release.install` actually enforce: an operator who follows it
- * must not meet a refusal the page never warned about.
+ * The publication-host operator pages (docs/install/publication_host*.md, the list in
+ * test/helpers/publication_host_docs.ts) state what `provision check` and `release.install`
+ * actually enforce: an operator who follows them must not meet a refusal the pages never
+ * warned about. And every item init can report has its troubleshooting anchor (clarity plan
+ * principle 5), both directions.
  */
 import { describe, expect, test } from 'bun:test';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
@@ -12,11 +14,43 @@ import {
 	SELINUX_BOOLEANS,
 	SELINUX_READ_ONLY_BOOLEANS,
 } from '../../publication/host_agent/src/provision/exec_contract';
+import {
+	accountHostPart,
+	PASSWORD_PLACEHOLDER,
+	readOnlyAccountStatements,
+} from '../../publication/host_agent/src/provision/init/api_config';
 import { INIT_FLAGS } from '../../publication/host_agent/src/provision/init/args';
-import { DEFAULTS, draftServesV1 } from '../../publication/host_agent/src/provision/init/draft';
+import {
+	ITEM_ID_FAMILIES,
+	ITEM_IDS,
+} from '../../publication/host_agent/src/provision/init/compare';
+import {
+	DEFAULTS,
+	DRAFT_DECISION_IDS,
+	draftServesV1,
+} from '../../publication/host_agent/src/provision/init/draft';
 import { parseDraft } from '../../publication/host_agent/src/provision/init/draft_schema';
+import {
+	DOCS_BASE,
+	helpAnchor,
+	helpUrl,
+	REFUSAL_IDS,
+	TROUBLESHOOTING_URL,
+} from '../../publication/host_agent/src/provision/init/help';
 import { OS_SUPPORT } from '../../publication/host_agent/src/provision/init/parse/os';
-import { rerunCommand } from '../../publication/host_agent/src/provision/init/run';
+import {
+	RECOMMENDED_MARK,
+	TYPED_MARK,
+} from '../../publication/host_agent/src/provision/init/report';
+import {
+	PREREQUISITE_STOP_TAIL,
+	rerunCommand,
+} from '../../publication/host_agent/src/provision/init/run';
+import { TYPED_CONFIRM_PROMPT } from '../../publication/host_agent/src/provision/init/tty';
+import {
+	AUDIT_SCAN_BUDGET_BYTES,
+	scanBoundWords,
+} from '../../publication/host_agent/src/provision/init/types';
 import type { HostDeclaration } from '../../publication/host_agent/src/provision/layout';
 import {
 	BUN_KERNEL_FLOOR,
@@ -47,9 +81,15 @@ import {
 	selinuxModulePath,
 	V2_TREE_TYPE,
 } from '../../publication/host_agent/src/provision/selinux_module';
+import {
+	PUBLICATION_HOST_PAGES,
+	publicationHostDocs,
+	publicationHostPage,
+} from '../helpers/publication_host_docs';
 
 const repoRoot = join(import.meta.dir, '..', '..');
-const page = readFileSync(join(repoRoot, 'docs/install/publication_host.md'), 'utf8');
+/** Every operator page as one text: a fact is held wherever it lives. */
+const page = publicationHostDocs();
 const example = JSON.parse(
 	readFileSync(
 		join(repoRoot, 'publication/host_agent/deploy/examples/instance.example.json'),
@@ -72,12 +112,12 @@ function fragmentText(name: string): string {
 	return readFileSync(found[0] as string, 'utf8');
 }
 
-/** The page between two headings (the end heading excluded). */
-function section(start: string, end: string): string {
-	const from = page.indexOf(start);
-	const to = page.indexOf(end, from + 1);
+/** The text between two markers (the end marker excluded), in `text` (default: every page). */
+function section(start: string, end: string, text: string = page): string {
+	const from = text.indexOf(start);
+	const to = text.indexOf(end, from + 1);
 	if (from < 0 || to < 0) throw new Error(`no section ${start} … ${end}`);
-	return page.slice(from, to);
+	return text.slice(from, to);
 }
 
 function stepTwoDeclaration(): HostDeclaration {
@@ -103,7 +143,13 @@ function rows(text: string): string[][] {
 		.map((line) => line.slice(2, -2).split(' | '));
 }
 
-const GUIDED = section('## Guided install (`provision init`)', '\n## Install\n');
+/**
+ * The guided install's text: its reference page, the one-machine path, the concepts it links to
+ * (the layouts) and the RHEL page. A fact these gates hold must stay on one of them.
+ */
+const GUIDED = (['init', 'oneMachine', 'concepts', 'rhel'] as const)
+	.map((role) => publicationHostPage(role))
+	.join('\n');
 
 describe('publication host operator page', () => {
 	test('every agent URL names an IPv4 literal the schema accepts (the cert SAN), never a hostname', () => {
@@ -243,13 +289,23 @@ describe('publication host operator page', () => {
 });
 
 describe('the guided install (provision init) states what the code does', () => {
-	test('the section exists BEFORE the manual install, with its RHEL subsection', () => {
-		expect(page.indexOf('## Guided install (`provision init`) {#guided-install}')).toBeGreaterThan(
-			0,
+	test('the page set IS the files on disk, and the hub links every page (clarity plan P3)', () => {
+		const onDisk = readdirSync(join(repoRoot, 'docs/install'))
+			.filter((name) => /^publication_host.*\.md$/.test(name))
+			.map((name) => `docs/install/${name}`)
+			.sort();
+		expect(onDisk).toEqual(Object.values(PUBLICATION_HOST_PAGES).sort());
+		const hub = publicationHostPage('hub');
+		for (const path of Object.values(PUBLICATION_HOST_PAGES).filter(
+			(p) => p !== PUBLICATION_HOST_PAGES.hub,
+		)) {
+			expect(hub, `the hub links ${path}`).toContain(`](${path.replace('docs/install/', '')})`);
+		}
+		expect(publicationHostPage('init')).toContain('# Guided install reference (`provision init`)');
+		expect(publicationHostPage('init')).toContain('Whoever can write the source can become root');
+		expect(publicationHostPage('rhel')).toMatch(
+			/^# RHEL, Rocky and Alma \(9 and 10\) \{#rhel-rocky-and-alma\}$/m,
 		);
-		expect(page.indexOf('## Guided install')).toBeLessThan(page.indexOf('### 0. Prepare the site'));
-		expect(GUIDED).toContain('### RHEL, Rocky and Alma (9 and 10) {#rhel-rocky-and-alma}');
-		expect(GUIDED).toContain('Whoever can write the source can become root');
 	});
 
 	test('the flag table IS INIT_FLAGS (order and value placeholders); --declaration is said to be refused', () => {
@@ -269,11 +325,14 @@ describe('the guided install (provision init) states what the code does', () => 
 		expect(GUIDED).toContain('`--declaration` is refused');
 	});
 
-	test('the exit-code table names cli.ts EXIT 0..5, busy for check only', () => {
+	test('the exit-code table names every cli.ts EXIT, busy for check only', () => {
 		const exit = rows(
 			section('| Exit code | Meaning |\n| --- | --- |\n| 0 | done', '| `provision init` flag'),
 		);
-		expect(exit.slice(1).map((cells) => Number(cells[0]))).toEqual(Object.values(EXIT).sort());
+		expect(exit.slice(1).map((cells) => Number(cells[0]))).toEqual(
+			// numeric: the default sort compares as text, and 130 (Ctrl-C at a question) would land after 1
+			Object.values(EXIT).sort((a, b) => a - b),
+		);
 		expect(exit.find((cells) => cells[0] === String(EXIT.BUSY))?.[1]).toMatch(
 			/^`provision check` only/,
 		);
@@ -289,23 +348,123 @@ describe('the guided install (provision init) states what the code does', () => 
 	});
 
 	test('the draft example is a draft parseDraft accepts; the proposed defaults are draft.ts DEFAULTS', () => {
-		const block = section('### The draft', '### The report and its lists').match(
+		const block = section('## The draft', '## The report and its lists').match(
 			/```json\n([\s\S]*?)\n```/,
 		);
 		if (!block?.[1]) throw new Error('the draft section has no json');
 		const draft = parseDraft(JSON.parse(block[1]), 'the guide');
 		expect(INSTANCE_PATTERN.test(draft.instance)).toBe(true);
-		// The first draft is the recommended v2-only one; the second asks for v1 too.
+		// The first draft is the recommended v2-only one; the second asks for v1 too; the third
+		// names the databases the public APIs read (names only: no account, no password).
 		const drafts = [
-			...section('### The draft', '### The report and its lists').matchAll(
+			...section('## The draft', '## The report and its lists').matchAll(
 				/```json\n([\s\S]*?)\n```/g,
 			),
 		].map((m) => parseDraft(JSON.parse(m[1] ?? ''), 'the guide'));
-		expect(drafts.map((d) => draftServesV1(d))).toEqual([false, true]);
+		expect(drafts.map((d) => draftServesV1(d))).toEqual([false, true, true]);
+		expect(drafts.map((d) => d.databases)).toEqual([
+			undefined,
+			undefined,
+			{ v2: ['web_museum', 'web_shop'], v1: 'web_museum' },
+		]);
 		for (const name of [DEFAULTS.agentUser, DEFAULTS.v1User, DEFAULTS.v2User, DEFAULTS.v2Unit]) {
 			expect(GUIDED).toContain(`\`${name(draft.instance)}\``);
 		}
 		expect(GUIDED).toContain(`on port ${DEFAULTS.v2Port}`);
+	});
+
+	test('the read-only account: the statements in the guide are EXACTLY what init prints for those names', () => {
+		const block = section(
+			'### The database account of the public APIs',
+			'### Verified release or unreleased build',
+		).match(/```sql\n([\s\S]*?)\n```/);
+		if (!block?.[1]) throw new Error('the database account section has no sql');
+		const printed = readOnlyAccountStatements(
+			'museum_ro',
+			[accountHostPart({ socket: '/run/mysqld/mysqld.sock', host: 'localhost' })],
+			['web_museum', 'web_shop'],
+		).map((line) => line.replace(PASSWORD_PLACEHOLDER, '<the password>'));
+		expect(block[1].split('\n')).toEqual(printed);
+		// and the reasons the owner asked for are on the page
+		const text = section(
+			'### The database account of the public APIs',
+			'### Verified release or unreleased build',
+		);
+		expect(text).toContain('**not** the one the work system uses');
+		expect(text).toContain('**only read**');
+		expect(text).toContain('could not change or delete what is published');
+		expect(text).toContain("'museum_ro'@'127.0.0.1'");
+	});
+
+	// C11 S2#3: init.md said a run that writes no API configuration "asks MariaDB nothing", while
+	// one_machine.md (and init: run.ts screenAccounts reads the files root holds) check it on every
+	// run. One statement across the pages.
+	// C11 S3#1: a converged host whose MariaDB stopped said "everything is already right". The
+	// prerequisite now holds on a re-run too (run.ts configuredHere); the page says so.
+	// C11 S3#3: the stop's forecast is the next run's questions (run.ts nextRunQuestions, the census),
+	// the confirmation and the typed values included; the re-run line is `then re-run:` (C11 S2#5).
+	test('refused.action: the forecast names the confirmation and the typed values; the command follows `then re-run:`', () => {
+		const text = readFileSync(
+			join(repoRoot, 'docs/install/publication_host_troubleshooting.md'),
+			'utf8',
+		);
+		const entry = text.slice(
+			text.indexOf('{#init-refused-action}'),
+			text.indexOf('{#init-refused-declined}'),
+		);
+		expect(entry).toMatch(
+			/its decisions, the\s+confirmation \(\*Apply these N changes\?\*\) and each value it asks you to type/,
+		);
+		expect(text).not.toContain('`then run:`'); // no stop prints it (run.ts: `then re-run:`)
+		expect(entry).toContain('`then re-run:`');
+	});
+
+	// C11 S3#4: an answered decision (kept, --decide) is not under "needs your decision" (report.ts
+	// renderLists); C11 S2#5: the prerequisite stop's words as run.ts prerequisiteStopLines prints them.
+	test('init.md: an answered decision is shown apart, not counted under "needs your decision"; the stop\'s words are the run\'s', () => {
+		const init = readFileSync(join(repoRoot, 'docs/install/publication_host_init.md'), 'utf8');
+		expect(init).toMatch(/It is shown under \*answered already — not\s+asked\*/);
+		expect(init).not.toContain('do them (the commands are above), then:');
+		// C11 review #5: the run's OWN words (one constant, also asserted on the run's screen in
+		// init_run.test.ts), never a second spelling of them here.
+		expect(init.replace(/\s+/g, ' ')).toContain(
+			`${PREREQUISITE_STOP_TAIL}*, followed by \`then re-run:\``,
+		);
+	});
+
+	// C11 S3#5: the live question shows the change with it (tty.ts choose → decisionLines + itemShownLines).
+	test('one_machine.md: a question about a change to your file shows that change with it', () => {
+		const one = readFileSync(
+			join(repoRoot, 'docs/install/publication_host_one_machine.md'),
+			'utf8',
+		);
+		expect(one).toMatch(
+			/shows that change with it, between `Why:` and the options:\s+its diff and its commands/,
+		);
+	});
+
+	test('host.mariadb: a later run whose MariaDB has stopped stops too — never "already right"', () => {
+		const text = readFileSync(
+			join(repoRoot, 'docs/install/publication_host_troubleshooting.md'),
+			'utf8',
+		);
+		expect(text).toMatch(/The same stop comes on a later run, when MariaDB has stopped since\./);
+		expect(text).toMatch(/never says \*everything is already right\*/);
+	});
+
+	test('the read-only check runs on EVERY run, as every page says (never "asks MariaDB nothing")', () => {
+		expect(page).not.toMatch(/writes no API configuration asks MariaDB nothing/);
+		const init = readFileSync(join(repoRoot, 'docs/install/publication_host_init.md'), 'utf8');
+		const one = readFileSync(
+			join(repoRoot, 'docs/install/publication_host_one_machine.md'),
+			'utf8',
+		);
+		expect(init).toMatch(
+			/The check runs on every run: a later run that writes\s+no API configuration reads the account and its password from the APIs' configuration files/,
+		);
+		expect(one).toMatch(
+			/on every run: a run that typed no\s+account reads it from the APIs' configuration files/,
+		);
 	});
 
 	test('the two layouts are layout.ts layoutPaths; the home command uses HOME_ROOT_MODE', () => {
@@ -422,19 +581,22 @@ describe('the guided install (provision init) states what the code does', () => 
 		// gated in publication/host_agent/tests/init_decision_class.test.ts.
 		const source = (path: string) =>
 			readFileSync(join(repoRoot, 'publication/host_agent/src/provision/init', path), 'utf8');
-		const tty = source('tty.ts');
 		const run = source('run.ts');
 		const draft = source('draft.ts');
+		const tty = source('tty.ts');
+		const report = source('report.ts');
 		// The whole page: the guided-install section AND its troubleshooting rows quote these lines.
 		const flat = page.replace(/\s+/g, ' ');
 		const quoted: [string, string, string][] = [
-			['— type it)', tty, 'tty.ts typed prompt'],
-			['— Enter takes it)', tty, 'tty.ts ordinary prompt'],
-			[
-				'this decision changes your files or the whole host: Enter takes nothing',
-				tty,
-				'tty.ts enterRefusedLine',
-			],
+			// The numbered prompt of the clarity plan's P2 (2026-11-28), quoted by the one-machine
+			// page's "How a decision is asked" and its troubleshooting rows (P3, 2026-11-29).
+			['Your choice [', tty, 'tty.ts numbered prompt'],
+			['no option is recommended', tty, 'tty.ts enterRefusedLine'],
+			['not confirmed: nothing was chosen', tty, 'tty.ts typed answer declined'],
+			['everything is already right: nothing is left to do', report, 'report.ts leftLine'],
+			['to answer it without being asked: --decide', report, 'report.ts decideHint'],
+			['these need your decision before anything is done', run, 'run.ts blocking open refusal'],
+			['init cannot do this for you', run, 'run.ts manual-only refusal'],
 			['auto: the only option —', run, 'run.ts auto line'],
 			['need your action before anything is done', run, 'run.ts blocking needs-action refusal'],
 			[
@@ -448,6 +610,12 @@ describe('the guided install (provision init) states what the code does', () => 
 			expect(flat, `the page quotes ${where}`).toContain(text);
 			expect(code, `${where} still prints it`).toContain(text);
 		}
+		// The marks and the typed confirmation are the modules' own constants, as the page shows
+		// them; the example prompt is the one tty.ts builds for two options, the first recommended.
+		expect(flat).toContain(`(${RECOMMENDED_MARK})`);
+		expect(flat).toContain(`(${TYPED_MARK})`);
+		expect(flat).toContain(`${TYPED_CONFIRM_PROMPT}:`);
+		expect(flat).toContain('Your choice [1-2, Enter = 1]:');
 		// The re-run command the page shows is rerunCommand's, for the page's own example names.
 		expect(flat).toContain(
 			`\`${rerunCommand('museum_org', '/home/museum.org/host_agent', true)}\``.replace(/\s+/g, ' '),
@@ -480,6 +648,11 @@ describe('the manual path follows decision A (the v1 pool) and the host map (Q1)
 		expect(step9).toContain(`IncludeOptional ${layout.instanceDir}/web.apache.conf`);
 		const a2enmod = step9.match(/^a2enmod (.+)$/m)?.[1]?.split(' ') ?? [];
 		expect(new Set(a2enmod)).toEqual(new Set(APACHE_MODULES));
+		// review5: the EL sentence ('`httpd -M` must list …') is a second copy of the list — the same set
+		const elSentence = step9.match(/`httpd -M` must list ([\s\S]+?):/)?.[1] ?? '';
+		const listed = [...elSentence.matchAll(/`(\w+_module)`/g)].map((m) => m[1]);
+		expect(new Set(listed)).toEqual(new Set(APACHE_MODULES.map((m) => `${m}_module`)));
+		expect(listed.length).toBe(APACHE_MODULES.length);
 		expect(step9).toContain(NGINX_MAP_INCLUDE_PATH);
 	});
 
@@ -528,5 +701,102 @@ describe('every page that describes the hand-placed nginx map says when NOT to p
 		);
 		expect(text).toContain('`publication/host_agent/src/rules/host_map_main.ts`');
 		expect(text).toContain(NGINX_MAP_INCLUDE_PATH);
+	});
+});
+
+describe('every item init can report has its troubleshooting anchor, and no anchor is stale (clarity plan principle 5)', () => {
+	const trouble = publicationHostPage('troubleshooting');
+	/**
+	 * The anchor of an id: `init-` + the id, `.` and `_` as `-`; a family drops its trailing dot.
+	 * init's OWN function (init/help.ts helpAnchor): the address it prints under a decision and
+	 * at the end of a refusal is built with it, so the page is held to what is printed.
+	 */
+	const anchorOf = helpAnchor;
+	/** The grouping headings of the section carry `init-items…`, never an item. */
+	const GROUP = /^init-items(?:-|$)/;
+	/** Every `{#init-…}` heading anchor: [anchor, the heading text before it]. */
+	const headings = [...trouble.matchAll(/^#{2,4} (.*?) \{#(init-[a-z0-9-]+)\}$/gm)].map(
+		(m) => [m[2] as string, m[1] as string] as const,
+	);
+	const itemAnchors = headings.filter(([anchor]) => !GROUP.test(anchor));
+	// Items, per-file families, the draft's own decisions — and the refusals (why init stopped).
+	const ids = [...ITEM_IDS, ...ITEM_ID_FAMILIES, ...DRAFT_DECISION_IDS, ...REFUSAL_IDS];
+
+	test('the census is not vacuous, and two ids never share an anchor', () => {
+		expect(ITEM_IDS.length).toBeGreaterThan(50);
+		expect(ITEM_ID_FAMILIES.length).toBeGreaterThan(0);
+		const unique = new Set(ids);
+		expect(new Set([...unique].map(anchorOf)).size).toBe(unique.size);
+		expect(itemAnchors.length).toBeGreaterThan(50);
+	});
+
+	test('ids → anchors: every id init can emit has one (missing = red)', () => {
+		const declared = new Set(itemAnchors.map(([anchor]) => anchor));
+		const missing = [...new Set(ids)].filter((id) => !declared.has(anchorOf(id)));
+		expect(missing, 'add a troubleshooting entry for each').toEqual([]);
+	});
+
+	test('anchors → ids: every init anchor names a live id, once, in its heading (stale = red)', () => {
+		const byAnchor = new Map([...new Set(ids)].map((id) => [anchorOf(id), id]));
+		const stale = itemAnchors.filter(([anchor]) => !byAnchor.has(anchor)).map(([a]) => a);
+		expect(stale, 'an anchor whose id init no longer emits').toEqual([]);
+		const counts = new Map<string, number>();
+		for (const [anchor] of itemAnchors) counts.set(anchor, (counts.get(anchor) ?? 0) + 1);
+		expect([...counts].filter(([, n]) => n > 1)).toEqual([]);
+		for (const [anchor, heading] of itemAnchors) {
+			const id = byAnchor.get(anchor) as string;
+			const shown = id.endsWith('.') ? `\`${id}<sha8>\`` : `\`${id}\``;
+			expect(heading, `${anchor} is headed by its id`).toBe(shown);
+		}
+	});
+
+	test('every refusal id has its entry, in the refusals group; a per-file id resolves to its family', () => {
+		expect(REFUSAL_IDS.length).toBeGreaterThanOrEqual(15);
+		const group = trouble.slice(
+			trouble.indexOf('{#init-items-refused}'),
+			trouble.indexOf('\n## Guided install'),
+		);
+		expect(group.length).toBeGreaterThan(1000);
+		for (const id of REFUSAL_IDS) expect(group, id).toContain(`{#${helpAnchor(id)}}`);
+		for (const family of ITEM_ID_FAMILIES) {
+			expect(helpAnchor(`${family}0123abcd`), family).toBe(helpAnchor(family));
+		}
+	});
+
+	test("the address init prints is the published page: the manual's site_url, directory URLs, that anchor", () => {
+		const siteUrl = /^site_url: (\S+)$/m.exec(
+			readFileSync(join(import.meta.dir, '..', '..', 'mkdocs.yml'), 'utf8'),
+		)?.[1];
+		expect(DOCS_BASE).toBe(siteUrl as string);
+		expect(TROUBLESHOOTING_URL).toBe(
+			`${siteUrl}${PUBLICATION_HOST_PAGES.troubleshooting.replace(/^docs\//, '').replace(/\.md$/, '/')}`,
+		);
+		expect(helpUrl('host.os')).toBe(`${TROUBLESHOOTING_URL}#init-host-os`);
+		// the page tells the reader init prints it
+		expect(publicationHostPage('init')).toContain(helpUrl('refused.locked'));
+		expect(publicationHostPage('init')).toContain(helpUrl('web.vhost.5e816c0f'));
+	});
+
+	test('the anchor rule the page states is the rule this gate applies', () => {
+		expect(trouble).toContain('at the anchor `#init-<id>` with every `.` and `_` written `-`');
+		expect(anchorOf('host.os')).toBe('init-host-os');
+		expect(trouble).toContain('(`host.os` is\n`#init-host-os`)');
+	});
+});
+
+// Review C9-2 #2: the bound init reads the audit trail to is ONE constant; the manual names it by the
+// same words init prints (scanBoundWords), so raising the constant without the doc is red.
+describe('the audit-trail read bound in the manual is the engine constant', () => {
+	test('#init-pair-package names scanBoundWords(AUDIT_SCAN_BUDGET_BYTES)', () => {
+		const trouble = publicationHostPage('troubleshooting');
+		// The section: from its anchor to the NEXT `{#init-` anchor — both found, start before end.
+		const start = trouble.indexOf('{#init-pair-package}');
+		const end = trouble.indexOf('{#init-', start + 1);
+		expect(start).toBeGreaterThan(-1);
+		expect(end).toBeGreaterThan(start);
+		const section = trouble.slice(start, end);
+		expect(section.replace(/\s+/g, ' ')).toContain(
+			`init reads at most ${scanBoundWords(AUDIT_SCAN_BUDGET_BYTES)}`,
+		);
 	});
 });

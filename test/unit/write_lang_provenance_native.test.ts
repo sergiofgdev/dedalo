@@ -295,6 +295,14 @@ const SAVE_DOORS: ReadonlyMap<string, { lang: string; reason: string }> = new Ma
 		},
 	],
 	[
+		'src/core/ontology/hierarchy_state.ts',
+		{
+			lang: 'items',
+			reason:
+				'ensure naming a root term it does not own (RCX-111, principalRootNameWriter): one save PER LANGUAGE the hierarchy name items carry (itemsByLang) — each slice written is the language its own items name, nothing else replaced.',
+		},
+	],
+	[
 		'src/core/media/ingest/companion_writes.ts',
 		{ lang: 'nolan', reason: 'Media companion metadata — structural, never translated.' },
 	],
@@ -343,6 +351,14 @@ const SAVE_DOORS: ReadonlyMap<string, { lang: string; reason: string }> = new Ma
 		{ lang: 'nolan', reason: 'Ontology data import writes DATA_NOLAN.' },
 	],
 	[
+		'src/core/ontology/tld_repair.ts',
+		{
+			lang: 'nolan',
+			reason:
+				'RCX-261 repair_tlds: rewrites ontology7 (the node tld) to the value its <tld>0 section derives — DATA_NOLAN, the shape of every stored tld.',
+		},
+	],
+	[
 		'src/core/tools/import_iri_label.ts',
 		{
 			lang: 'nolan',
@@ -368,6 +384,14 @@ const SAVE_DOORS: ReadonlyMap<string, { lang: string; reason: string }> = new Ma
 			lang: 'nolan',
 			reason:
 				'create_tm_note (T0-4): the one save binds the new note’s Code (TM_NOTES_CODE_TIPO) to the TM row id — a number, lg-nolan (NO_LANG).',
+		},
+	],
+	[
+		'src/core/update/transform/move_identification.ts',
+		{
+			lang: 'items+nolan',
+			reason:
+				'A code-update move’s provenance stamp (RCX-148): the reference record’s literal is saved once per INSTALLED lang the release definition’s value carries (a lang the install lacks is skipped, translations share one id); the stamp on each moved record is a portal locator, saved lg-nolan.',
 		},
 	],
 	[

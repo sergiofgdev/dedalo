@@ -20,11 +20,13 @@
 // Migrated to the generic `test` TLD 2026-08-19: the propagated component is an opaque
 // input_text tipo, so it now names the generic `test52`.
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test';
 import { config } from '../../src/config/config.ts';
 import { sql } from '../../src/core/db/postgres.ts';
 import { termByTipo } from '../../src/core/ontology/labels.ts';
+import { getModelByTipo } from '../../src/core/ontology/resolver.ts';
 import { runWithRequestLangs } from '../../src/core/resolve/request_lang.ts';
+import * as searchStatement from '../../src/core/search/search_statement.ts';
 import type { Principal } from '../../src/core/security/permissions.ts';
 import { getLoadedTool } from '../../src/core/tools/loader.ts';
 import type { ToolActionContext, ToolResponse } from '../../src/core/tools/module.ts';
@@ -146,14 +148,12 @@ describe('propagate_component_data — gates', () => {
 
 	test("'add' is refused on a mono-value model", async () => {
 		const run = await handler();
-		// component_select declares the `monovalue` facet; test2 has no select child,
-		// so use the section's own dd-level select if present — otherwise assert
-		// the guard through a model that IS mono-value on this install.
-		const monoTipo = (await sql`
-			SELECT tipo FROM dd_ontology WHERE model = 'component_text_area' LIMIT 1
-		`) as { tipo: string }[];
-		const tipo = monoTipo[0]?.tipo;
-		expect(typeof tipo).toBe('string');
+		// component_text_area declares the `monovalue` facet. A text area test2
+		// STORES (its own request_config shows test6265 on its record): the
+		// membership refusal runs first, so an arbitrary install text area would
+		// answer `request.invalid_data` instead (WC-2026-11-28-save-section-membership).
+		const tipo = 'test6265';
+		expect(await getModelByTipo(tipo)).toBe('component_text_area');
 		const refusal = await refusalOf(
 			run(contextOf(optionsFor({ component_tipo: tipo, action: 'add' }))),
 		);
@@ -359,5 +359,46 @@ describe('T2-OX7-1a: the section label speaks the REQUEST application lang', () 
 		const data = response.data as { section_label: string; bulk_process_id?: unknown };
 		if (typeof data.bulk_process_id === 'number') mintedBulkIds.push(data.bulk_process_id);
 		expect(data.section_label).toBe(wanted);
+	});
+});
+
+/** The rows the tool's selection handed back (RCX-144): addresses only, never a record's columns. */
+const RECORD_COLUMNS = [
+	'data',
+	'relation',
+	'string',
+	'date',
+	'iri',
+	'geo',
+	'number',
+	'media',
+	'misc',
+	'meta',
+];
+async function selectionRows(run: () => Promise<unknown>): Promise<Record<string, unknown>[]> {
+	const spy = spyOn(searchStatement, 'runSearch');
+	try {
+		await run();
+		const results = await Promise.all(spy.mock.results.map((result) => result.value));
+		return (results as unknown[][]).flat() as Record<string, unknown>[];
+	} finally {
+		spy.mockRestore();
+	}
+}
+
+describe('RCX-144: propagate selects ADDRESSES, not records', () => {
+	test('the selection rows carry section_tipo/section_id and no jsonb column', async () => {
+		const run = await handler();
+		const rows = await selectionRows(async () => {
+			const response = await run(
+				contextOf(optionsFor({ propagate_data_value: [{ lang: LANG, value: 'IDS-ONLY' }] })),
+			);
+			const bulkId = (response.data as { bulk_process_id?: number | null }).bulk_process_id;
+			if (typeof bulkId === 'number') mintedBulkIds.push(bulkId);
+		});
+		expect(rows.length).toBe(IDS.length); // FLOOR: the run selected the matched records
+		for (const row of rows) {
+			expect(Object.keys(row).filter((key) => RECORD_COLUMNS.includes(key))).toEqual([]);
+		}
 	});
 });

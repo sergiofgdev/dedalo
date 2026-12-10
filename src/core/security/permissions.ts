@@ -20,7 +20,7 @@
  * dd774 data or a user's profile assignment changes (clearPermissionsCache).
  */
 
-import { readString } from '../../config/readers.ts';
+import { readNumber } from '../../config/readers.ts';
 import { allComponentModels, getComponentModel } from '../components/registry.ts';
 import { AREA_ONTOLOGY_TIPO, areaBehaviorOf } from '../concepts/area.ts';
 import {
@@ -34,13 +34,14 @@ import {
 } from '../concepts/section.ts';
 import { classifyWireSectionId } from '../concepts/section_id.ts';
 import { readMatrixRecord } from '../db/matrix.ts';
-import { sql } from '../db/postgres.ts';
+import { isInTransaction, sql } from '../db/postgres.ts';
 import { readTimeMachineRow } from '../db/time_machine.ts';
 import { isErrorInDomain } from '../errors/dedalo_error.ts';
 import { createDataCache } from '../ontology/cache_factory.ts';
 import { THESAURUS_SECTION } from '../ontology/ontology_tipos.ts';
 import { getMatrixTableFromTipo, getModelByTipo } from '../ontology/resolver.ts';
 import { scheduleAccountTransitionRevocation } from './revocation.ts';
+import { createSecurityCache } from './security_cache.ts';
 
 /**
  * Bounded-staleness backstop for the per-user caches below. Explicit
@@ -49,7 +50,7 @@ import { scheduleAccountTransitionRevocation } from './revocation.ts';
  * another worker process, whose Map this process cannot reach) can linger.
  * PERMISSIONS_CACHE_TTL_SECONDS=0 disables the TTL (invalidation-only).
  */
-const CACHE_TTL_MS = Math.max(0, Number(readString('PERMISSIONS_CACHE_TTL_SECONDS'))) * 1000;
+const CACHE_TTL_MS = readNumber('PERMISSIONS_CACHE_TTL_SECONDS') * 1000;
 
 interface CacheEntry<V> {
 	value: V;
@@ -82,6 +83,8 @@ export const PROFILES_SECTION = 'dd234';
 export const SECURITY_ACCESS_COMPONENT = 'dd774';
 const PROFILE_SELECT_COMPONENT = 'dd1725';
 const GLOBAL_ADMIN_COMPONENT = 'dd244';
+/** dd133 — component_password of the users section (root's: read-only on its own record, S07-Q1). */
+const ROOT_PASSWORD_COMPONENT = 'dd133';
 const DEVELOPER_COMPONENT = 'dd515';
 const AREA_MAINTENANCE = 'dd88';
 const TOOLS_REGISTER_SECTION = 'dd1324';
@@ -153,9 +156,7 @@ async function readUserRelationTargetId(
  * delete/restore drops it via the event channel, same contract as
  * userProjectsCache; the shared TTL is the missed-invalidation backstop.
  */
-const principalCache = createDataCache<number, CacheEntry<Principal>>((cache, sectionTipo) => {
-	if (sectionTipo === USERS_SECTION) cache.clear();
-});
+const principalCache = createSecurityCache<number, Principal>('principal', [USERS_SECTION]);
 
 export function clearPrincipalCache(userId?: number): void {
 	if (userId === undefined) principalCache.clear();
@@ -172,19 +173,17 @@ export async function resolvePrincipal(userId: number): Promise<Principal> {
 	if (userId === SUPERUSER_ID) {
 		return { userId, isGlobalAdmin: true, isDeveloper: true };
 	}
-	const cached = readFresh(principalCache, userId);
-	if (cached !== undefined) return cached;
-	const [adminTarget, developerTarget] = await Promise.all([
-		readUserRelationTargetId(userId, GLOBAL_ADMIN_COMPONENT),
-		readUserRelationTargetId(userId, DEVELOPER_COMPONENT),
-	]);
-	const principal: Principal = Object.freeze({
-		userId,
-		isGlobalAdmin: adminTarget === 1,
-		isDeveloper: developerTarget === 1,
+	return await principalCache.read(userId, async () => {
+		const [adminTarget, developerTarget] = await Promise.all([
+			readUserRelationTargetId(userId, GLOBAL_ADMIN_COMPONENT),
+			readUserRelationTargetId(userId, DEVELOPER_COMPONENT),
+		]);
+		return Object.freeze({
+			userId,
+			isGlobalAdmin: adminTarget === 1,
+			isDeveloper: developerTarget === 1,
+		});
 	});
-	storeEntry(principalCache, userId, principal);
-	return principal;
 }
 
 /**
@@ -217,9 +216,7 @@ export const FILTER_MASTER_COMPONENT = 'dd170';
 // persistRecordColumns, which bypass the per-component
 // invalidatePermissionsForWrite (S3-18); the TTL below remains only the
 // missed-invalidation backstop.
-const userProjectsCache = createDataCache<number, CacheEntry<number[]>>((cache, sectionTipo) => {
-	if (sectionTipo === USERS_SECTION) cache.clear();
-});
+const userProjectsCache = createSecurityCache<number, number[]>('user_projects', [USERS_SECTION]);
 
 export function clearUserProjectsCache(userId?: number): void {
 	if (userId === undefined) userProjectsCache.clear();
@@ -230,17 +227,15 @@ export function clearUserProjectsCache(userId?: number): void {
 // dd170 bag is unswept jsonb, so a legacy string project address must still
 // resolve (WC-2026-08-10-section-id-int-canonical); the returned ids are ints.
 export async function getUserProjects(userId: number): Promise<number[]> {
-	const cached = readFresh(userProjectsCache, userId);
-	if (cached !== undefined) return cached;
-	const rows = (await sql.unsafe(
-		'SELECT relation->$2 AS items FROM matrix_users WHERE section_tipo = $1 AND section_id = $3 LIMIT 1',
-		[USERS_SECTION, FILTER_MASTER_COMPONENT, userId],
-	)) as { items: { section_id?: string | number }[] | null }[];
-	const projects = (rows[0]?.items ?? [])
-		.map((locator) => Number(locator.section_id))
-		.filter((id) => Number.isFinite(id));
-	storeEntry(userProjectsCache, userId, projects);
-	return projects;
+	return await userProjectsCache.read(userId, async () => {
+		const rows = (await sql.unsafe(
+			'SELECT relation->$2 AS items FROM matrix_users WHERE section_tipo = $1 AND section_id = $3 LIMIT 1',
+			[USERS_SECTION, FILTER_MASTER_COMPONENT, userId],
+		)) as { items: { section_id?: string | number }[] | null }[];
+		return (rows[0]?.items ?? [])
+			.map((locator) => Number(locator.section_id))
+			.filter((id) => Number.isFinite(id));
+	});
 }
 
 /** One dd774 grant. */
@@ -257,10 +252,9 @@ interface SecurityAccessEntry {
  * via the event channel (S3-18; coarse clear, the reverse profile→users
  * mapping is not known here).
  */
-const permissionsTableCache = createDataCache<number, CacheEntry<Map<string, number>>>(
-	(cache, sectionTipo) => {
-		if (sectionTipo === USERS_SECTION || sectionTipo === PROFILES_SECTION) cache.clear();
-	},
+const permissionsTableCache = createSecurityCache<number, Map<string, number>>(
+	'permissions_table',
+	[USERS_SECTION, PROFILES_SECTION],
 );
 
 /** Clear the cache (call after a profile's dd774 data or assignment changes). */
@@ -373,9 +367,11 @@ export function invalidateSecurityCachesForSection(sectionTipo: string): void {
  * has no profile.
  */
 async function getPermissionsTable(userId: number): Promise<Map<string, number>> {
-	const cached = readFresh(permissionsTableCache, userId);
-	if (cached !== undefined) return cached;
+	return await permissionsTableCache.read(userId, () => readPermissionsTable(userId));
+}
 
+/** One uncached read of {@link getPermissionsTable}. */
+async function readPermissionsTable(userId: number): Promise<Map<string, number>> {
 	const table = new Map<string, number>();
 	const profileId = await resolveProfileId(userId);
 	if (profileId !== null) {
@@ -388,7 +384,6 @@ async function getPermissionsTable(userId: number): Promise<Map<string, number>>
 			table.set(`${entry.section_tipo}_${entry.tipo}`, entry.value);
 		}
 	}
-	storeEntry(permissionsTableCache, userId, table);
 	return table;
 }
 
@@ -918,13 +913,25 @@ export function resolveOwnUserRecordPermission(
 
 /** The forced level of one dd128 component on the actor's own record, or null (fall through to the matrix). */
 function ownUserRecordForcedLevel(principal: Principal, tipo: string): number | null {
-	// Order matters: the security-administrator downgrade is UNCONDITIONAL in
-	// PHP — a global admin may not raise their own global-admin flag either.
-	if (tipo === GLOBAL_ADMIN_COMPONENT) return 1;
-	if (SELF_ELEVATION_GUARDED.has(tipo) && principal.isGlobalAdmin === false) return 1;
+	if (ownUserRecordReadOnly(principal, tipo)) return 1;
 	if (SELF_EDITABLE_COMPONENTS.has(tipo)) return 2;
 	if (SELF_READABLE_COMPONENTS.has(tipo)) return 1;
 	return null;
+}
+
+/** The own-record components forced DOWN to read (checked before the self-editable set). */
+function ownUserRecordReadOnly(principal: Principal, tipo: string): boolean {
+	// Order matters: the security-administrator downgrade is UNCONDITIONAL in
+	// PHP — a global admin may not raise their own global-admin flag either.
+	if (tipo === GLOBAL_ADMIN_COMPONENT) return true;
+	if (SELF_ELEVATION_GUARDED.has(tipo) && principal.isGlobalAdmin === false) return true;
+	// ROOT'S OWN PASSWORD IS READ-ONLY (S07-Q1, owner ruling 2026-11-27 —
+	// WC-2026-11-27-root-account-operator). No application door writes it (the
+	// record-write chokepoint refuses it: security/root_password_guard.ts), so the
+	// form shows it read-only instead of editable-then-refused. Changed only by the
+	// operator CLI (`bun run root:password`, security/root_password_reset.ts). Every
+	// other account's own dd133 stays at 2.
+	return tipo === ROOT_PASSWORD_COMPONENT && principal.userId === SUPERUSER_ID;
 }
 
 /**
@@ -960,8 +967,11 @@ function ownUserRecordForcedLevel(principal: Principal, tipo: string): number | 
  * the EFFECTS. This predicate and the level are unchanged (dd133 stays self-editable
  * for every other account, and root's write still passes this door), but the
  * record-write chokepoint refuses dd133 of dd128/-1 for every caller
- * (security/root_password_guard.ts); the password is changed by the documented
- * manual procedure.
+ * (security/root_password_guard.ts). Since S07-Q1 (owner ruling 2026-11-27,
+ * WC-2026-11-27-root-account-operator) root's own dd133 LEVEL is 1
+ * (ownUserRecordForcedLevel), so root's crafted save of it is refused at the
+ * level (perm.denied) before the record gate; the password is changed by the
+ * operator CLI (`bun run root:password`, security/root_password_reset.ts).
  */
 export function isSelfServiceAccountWrite(
 	principal: Principal,
@@ -1069,7 +1079,15 @@ interface TmNoteFacts {
  * (T0-4 fix 7): it is hidden or purged by writes that are no rsc832 write, so a
  * cached "bound section" kept granting the note after its change was gone — one
  * primary-key read per ask instead. TTL backstop as the per-user caches.
+ *
+ * BOUNDED (RCD-47): the key is the note id the CALLER names, so only a note
+ * that EXISTS is kept (an absent id answers "no facts" and is dropped once
+ * settled — its creation is an rsc832 write anyway), and the map is cleared on
+ * reaching {@link TM_NOTE_FACTS_MAX_ENTRIES}. Before, a loop over ids 1..N
+ * grew the heap linearly until the next rsc832 write.
+ * Gate: test/unit/tm_note_facts_cache_bound_native.test.ts.
  */
+export const TM_NOTE_FACTS_MAX_ENTRIES = 5_000;
 const tmNoteFactsCache = createDataCache<number, CacheEntry<Promise<TmNoteFacts>>>(
 	(cache, sectionTipo) => {
 		if (sectionTipo === TM_NOTES_SECTION_TIPO) cache.clear();
@@ -1079,6 +1097,11 @@ const tmNoteFactsCache = createDataCache<number, CacheEntry<Promise<TmNoteFacts>
 /** Clear the TM-note facts cache (tests; the save event is the production eviction). */
 export function clearTmNoteFactsCache(): void {
 	tmNoteFactsCache.clear();
+}
+
+/** The cache's entry count (the RCD-47 bound gate). */
+export function tmNoteFactsCacheSize(): number {
+	return tmNoteFactsCache.size;
 }
 
 /** The first locator's section_id of a relation item list, as an int (else null). */
@@ -1098,12 +1121,15 @@ function firstNumberValue(items: unknown): number | null {
 	return Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 
-/** Read one note record's facts from the db layer (one record read). */
-async function readTmNoteFacts(noteId: number): Promise<TmNoteFacts> {
+/** The facts of a note id naming no record (never cached — RCD-47). */
+const ABSENT_NOTE_FACTS: TmNoteFacts = Object.freeze({ creatorId: null, tmRowId: null });
+
+/** Read one note record's facts from the db layer (one record read); null = no record. */
+async function readTmNoteFacts(noteId: number): Promise<TmNoteFacts | null> {
 	const table = await getMatrixTableFromTipo(TM_NOTES_SECTION_TIPO);
 	const record =
 		table === null ? null : await readMatrixRecord(table, TM_NOTES_SECTION_TIPO, noteId);
-	if (record === null) return { creatorId: null, tmRowId: null };
+	if (record === null) return null;
 	const relation = record.columns.relation as Record<string, unknown> | null | undefined;
 	const numbers = record.columns.number as Record<string, unknown> | null | undefined;
 	return {
@@ -1116,13 +1142,25 @@ async function readTmNoteFacts(noteId: number): Promise<TmNoteFacts> {
 function tmNoteFacts(noteId: number): Promise<TmNoteFacts> {
 	const cached = readFresh(tmNoteFactsCache, noteId);
 	if (cached !== undefined) return cached;
-	const pending = readTmNoteFacts(noteId);
-	storeEntry(tmNoteFactsCache, noteId, pending);
-	// A failed read is not an answer: drop it (only if it is still the entry).
-	pending.catch(() => {
-		if (tmNoteFactsCache.get(noteId)?.value === pending) tmNoteFactsCache.delete(noteId);
+	// A read inside an open transaction may see its own uncommitted rsc832 rows,
+	// and a rollback fires no save event: served, never remembered (the
+	// SecurityCache rule; security_cache_census exemption).
+	if (isInTransaction()) return readTmNoteFacts(noteId).then((facts) => facts ?? ABSENT_NOTE_FACTS);
+	const pending = readTmNoteFacts(noteId).then((facts) => {
+		// No record is no answer worth keeping (the key is caller-chosen).
+		if (facts === null) dropTmNoteFactsEntry(noteId, pending);
+		return facts ?? ABSENT_NOTE_FACTS;
 	});
+	if (tmNoteFactsCache.size >= TM_NOTE_FACTS_MAX_ENTRIES) tmNoteFactsCache.clear();
+	storeEntry(tmNoteFactsCache, noteId, pending);
+	// A failed read is not an answer: drop it.
+	pending.catch(() => dropTmNoteFactsEntry(noteId, pending));
 	return pending;
+}
+
+/** Drop `noteId`'s entry only if it is still `pending` (a newer read keeps its own). */
+function dropTmNoteFactsEntry(noteId: number, pending: Promise<TmNoteFacts>): void {
+	if (tmNoteFactsCache.get(noteId)?.value === pending) tmNoteFactsCache.delete(noteId);
 }
 
 /** A positive int record id, or null (absent / synthetic / garbage → no record). */

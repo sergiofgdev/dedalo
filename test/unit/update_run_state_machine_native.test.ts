@@ -16,10 +16,21 @@
  */
 
 import { afterAll, describe, expect, test } from 'bun:test';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+	cpSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { migrationSha256 } from '../../install/db/migration_ledger.ts';
+import { unitsRefreshClause, unitsRefreshCommand } from '../../src/config/units_refresh_command.ts';
 import { OS_ROWS } from '../../src/core/install/host/os_support.ts';
 import {
 	renderTemplate,
@@ -462,8 +473,7 @@ describe('post-verify', () => {
 	});
 
 	test("host_units (C33): the host's templates vs this release's render — ALWAYS ok; a difference is an OFFER (the root re-render command), never a failure", async () => {
-		const refresh =
-			'sudo /opt/dedalo/bun/1.4.4/bun run /home/ded_zzhu/dedalo/scripts/ops/host_units_refresh.ts --instance zzhu';
+		const refresh = unitsRefreshCommand('zzhu');
 		const of = async (state: HostUnitsState) =>
 			(await verifyRun(journal, reads({ hostUnits: async () => state }))).verdicts.find(
 				(v) => v.id === 'host_units',
@@ -473,14 +483,47 @@ describe('post-verify', () => {
 		expect(none).toMatchObject({ ok: true });
 		expect(none.offer).toBeUndefined();
 		expect(none.detail).toContain('not a production systemd instance');
+		expect(none.notice).toBeUndefined();
 		// current: ok, no offer
 		const current = await of({ kind: 'current', refresh });
 		expect(current.ok).toBe(true);
 		expect(current.offer).toBeUndefined();
+		expect(current.notice).toBeUndefined();
+		// RCX-087: templates current but a media-rule copy nginx serves is stale — ok, the
+		// offer is the same root verb (it copies the rules and reloads nginx), the copies named
+		const staleRules = await of({
+			kind: 'media_rules_stale',
+			refresh,
+			copies: ['/etc/nginx/dedalo/zzhu/media_protection.conf'],
+		});
+		expect(staleRules).toMatchObject({ ok: true, offer: refresh, notice: true });
+		expect(staleRules.detail).toContain('/etc/nginx/dedalo/zzhu/media_protection.conf');
+		expect(staleRules.detail).toContain('keeps serving the old gate');
 		// legacy (pre-C32 instance, templates current or not): ok, the offer IS the derived command
-		const legacy = await of({ kind: 'legacy', refresh, templates: [] });
+		const legacy = await of({
+			kind: 'legacy',
+			instance: 'zzhu',
+			installDir: '/home/ded_zzhu',
+			refresh,
+			templates: [],
+		});
 		expect(legacy.ok).toBe(true);
 		expect(legacy.offer).toBe(refresh);
+		expect(legacy.notice).toBe(true);
+		expect(legacy.detail).not.toContain('could not be read');
+		// the running unit unreadable: the command carries <i> — said and logged, never OFFERED
+		const unnamed = await of({
+			kind: 'legacy',
+			instance: null,
+			installDir: '/home/ded_zzhu',
+			refresh: refresh.replace('--instance zzhu', '--instance <i>'),
+			templates: [],
+		});
+		expect(unnamed.ok).toBe(true);
+		expect(unnamed.offer).toBeUndefined();
+		expect(unnamed.notice).toBe(true);
+		expect(unnamed.detail).toContain('--instance <i>');
+		expect(unnamed.detail).toContain('put the instance name in place of <i>');
 		expect(legacy.detail).toContain('before the writable-roots release');
 		// the sibling law, said where the offer is made: on a multi-instance host the
 		// command keeps a shared template until every instance runs this release, and
@@ -496,11 +539,32 @@ describe('post-verify', () => {
 		});
 		expect(differs.ok).toBe(true);
 		expect(differs.offer).toBe(refresh);
+		expect(differs.notice).toBe(true);
 		expect(differs.detail).toContain('dedalo-ts@.service, dedalo-backup@.timer');
 		expect(differs.detail).toContain('ran as the service user');
-		expect(differs.detail).toContain(refresh);
+		expect(differs.detail).toContain(unitsRefreshClause('zzhu'));
 		expect(differs.detail).toContain('several instances');
 		expect(differs.detail).toContain('update it, then its own re-render');
+		// hand-managed (no installer instance name): ok like legacy, guidance but NO command
+		const hand = await of({
+			kind: 'hand_managed',
+			unit: 'dedalo-ts@master7.dedalo.dev.service',
+			templates: ['dedalo-ts@.service'],
+		});
+		expect(hand.ok).toBe(true);
+		expect(hand.offer).toBeUndefined();
+		// no command, but guidance the operator must read: logged (RED before: only offers were)
+		expect(hand.notice).toBe(true);
+		expect(hand.detail).not.toContain('host_units_refresh');
+		expect(hand.detail).toContain('hand-managed');
+		expect(hand.detail).toContain('never writes /etc/systemd');
+		expect(hand.detail).toContain('ReadWritePaths=');
+		expect(hand.detail).toContain('before adopting');
+		// templates already this release's: the drop-in must ALREADY open them, no "before adopting"
+		const handCurrent = await of({ kind: 'hand_managed', unit: 'x.service', templates: [] });
+		expect(handCurrent.offer).toBeUndefined();
+		expect(handCurrent.detail).toContain('already on this release');
+		expect(handCurrent.detail).not.toContain('before adopting');
 		// the manifest named but unreadable: ok, no command to offer (the engine names the script)
 		const unreadable = await of({
 			kind: 'manifest_unreadable',
@@ -510,7 +574,18 @@ describe('post-verify', () => {
 		expect(unreadable.ok).toBe(true);
 		expect(unreadable.offer).toBeUndefined();
 		expect(unreadable.detail).toContain('not JSON');
-		expect(unreadable.detail).toContain('host_units_refresh.ts');
+		expect(unreadable.detail).toContain('--refresh-units');
+		// RCD-33 review: templates current but the manifest predates `planned` → ok, the
+		// re-render OFFERED (it rewrites the manifest; a boot refusal could not name the value)
+		const predates = await of({
+			kind: 'manifest_predates_plan',
+			path: '/etc/systemd/system/dedalo-ts@zzhu.service.d/dedalo-writable-roots.json',
+			refresh,
+		});
+		expect(predates.ok).toBe(true);
+		expect(predates.offer).toBe(refresh);
+		expect(predates.detail).toContain('predates the plan');
+		expect(predates.detail).toContain(unitsRefreshClause('zzhu'));
 		// a differing host never un-verifies the run: the other predicates decide
 		const run = await verifyRun(
 			journal,
@@ -526,8 +601,11 @@ describe('post-verify', () => {
 	test("readHostUnitsState (C33): no manifest named → not_systemd; the manifest's refresh is the offer; a template absent or of other bytes differs, this release's render (any OS row) is current", async () => {
 		const host = scratchRoot();
 		const manifest = join(host, 'dedalo-writable-roots.json');
-		const refresh =
+		// a manifest rendered BEFORE RCD-04 names a script inside the instance's tree:
+		// the read DERIVES the verb from `instance`, never echoes this (RED before: echoed)
+		const oldInTree =
 			'sudo /opt/dedalo/bun/1.4.4/bun run /home/ded_zzhu/dedalo/scripts/ops/host_units_refresh.ts --instance zzhu';
+		const refresh = unitsRefreshCommand('zzhu');
 		writeFileSync(
 			manifest,
 			JSON.stringify({
@@ -535,7 +613,12 @@ describe('post-verify', () => {
 				instance: 'zzhu',
 				stamp: 'x',
 				read_write_paths: ['/home/ded_zzhu'],
-				refresh,
+				refresh: oldInTree,
+				planned: {
+					MEDIA_PATH: '/srv/dedalo/zzhu/dedalo/media',
+					DEDALO_BACKUP_DIR: '/home/ded_zzhu/backups',
+					SERVER_UNIX_SOCKET: '/run/dedalo-zzhu/dedalo_ts.sock',
+				},
 			}),
 		);
 		// the "host": every template at its /etc/systemd/system path, in a map the read consults
@@ -549,14 +632,57 @@ describe('post-verify', () => {
 			kind: 'not_systemd',
 		});
 		// NO manifest but the installer's templates ON the host: an instance installed
-		// before C32 — `legacy`, the offer derived from the tree (the instance = the
-		// directory the tree lives in), whatever the templates' state (RED before: not_systemd)
+		// before C32 — `legacy`, the offer derived from the tree, whatever the templates'
+		// state (RED before: not_systemd); the instance named from the RUNNING UNIT first,
+		// never the tree's directory (an operator answer: /home/ded_<i>/dedalo,
+		// /home/my_domain.org/dedalo…); unit unreadable (no /proc) and this tree in no host
+		// registry → the instance is left to the operator (the registry map: the RCD-32 test)
 		files.set(join(SYSTEMD_DIR, 'dedalo-ts@.service'), 'an earlier release render');
-		const legacy = await readHostUnitsState({ manifestPath: undefined, readText, source });
-		expect(legacy).toMatchObject({ kind: 'legacy', templates: [...UNIT_TEMPLATES].sort() });
-		expect((legacy as { refresh: string }).refresh).toContain(
-			`${join(source, 'scripts/ops/host_units_refresh.ts')} --instance ${basename(dirname(source))}`,
-		);
+		const legacy = await readHostUnitsState({
+			manifestPath: undefined,
+			readText,
+			listDir: async () => [],
+			source,
+		});
+		expect(legacy).toMatchObject({
+			kind: 'legacy',
+			instance: null,
+			installDir: dirname(source),
+			templates: [...UNIT_TEMPLATES].sort(),
+		});
+		expect((legacy as { refresh: string }).refresh).toBe(unitsRefreshCommand('<i>'));
+		const cgroup = '/proc/self/cgroup';
+		const underUnit = async (unit: string) => {
+			files.set(cgroup, `0::/system.slice/system-dedalo\\x2dts.slice/${unit}\n`);
+			const state = await readHostUnitsState({ manifestPath: undefined, readText, source });
+			files.delete(cgroup);
+			return state;
+		};
+		// an installer unit on a dotted install_dir: still `legacy`, named by the unit
+		expect(await underUnit('dedalo-ts@zzhu.service')).toMatchObject({
+			kind: 'legacy',
+			instance: 'zzhu',
+			refresh: expect.stringContaining('--instance zzhu'),
+		});
+		// a hand-deployed unit (dots — INSTANCE_PATTERN refuses it, so no install record,
+		// no re-render can serve it) or a foreign unit: `hand_managed`, offered NO command
+		expect(await underUnit('dedalo-ts@master7.dedalo.dev.service')).toEqual({
+			kind: 'hand_managed',
+			unit: 'dedalo-ts@master7.dedalo.dev.service',
+			templates: [...UNIT_TEMPLATES].sort(),
+		});
+		expect(await underUnit('dedalo.service')).toMatchObject({
+			kind: 'hand_managed',
+			unit: 'dedalo.service',
+		});
+		// a shell session scope (no service unit): cannot tell — legacy with the placeholder
+		files.set(cgroup, '0::/user.slice/user-1000.slice/session-3.scope\n');
+		expect(await readHostUnitsState({ manifestPath: undefined, readText, source })).toMatchObject({
+			kind: 'legacy',
+			instance: null,
+			refresh: expect.stringContaining('--instance <i>'),
+		});
+		files.delete(cgroup);
 		files.delete(join(SYSTEMD_DIR, 'dedalo-ts@.service'));
 		// the manifest itself is read through the seam: absent → unreadable, said
 		expect(await readHostUnitsState({ manifestPath: manifest, readText, source })).toEqual({
@@ -568,6 +694,15 @@ describe('post-verify', () => {
 		expect(await readHostUnitsState({ manifestPath: manifest, readText, source })).toMatchObject({
 			kind: 'manifest_unreadable',
 			reason: 'not JSON',
+		});
+		// RCD-04 review: an instance that is no instance name cannot be named in a command —
+		// unreadable (said, no offer), never an offer carrying the `<i>` placeholder
+		const real = JSON.parse(readFileSync(manifest, 'utf8')) as Record<string, unknown>;
+		files.set(manifest, JSON.stringify({ ...real, instance: 'Foo_1' }));
+		expect(await readHostUnitsState({ manifestPath: manifest, readText, source })).toEqual({
+			kind: 'manifest_unreadable',
+			path: manifest,
+			reason: "its instance 'Foo_1' is not an instance name",
 		});
 		files.set(manifest, readFileSync(manifest, 'utf8'));
 		// no template on the host: every one differs (absent counts)
@@ -584,6 +719,58 @@ describe('post-verify', () => {
 			kind: 'current',
 			refresh,
 		});
+		// RCX-087: the same host, the media-rule copy nginx includes older than the engine's
+		// rules — the verb is offered, the stale copies named; a current copy (or none) is current
+		const served = (stale: boolean) => (instance: string) =>
+			({
+				kind: 'checked',
+				instance,
+				server: {
+					path: `/etc/nginx/dedalo/${instance}/media_protection.conf`,
+					exists: true,
+					up_to_date: !stale,
+				},
+				map: {
+					path: `/etc/nginx/dedalo/${instance}/media_protection_map.conf`,
+					exists: true,
+					up_to_date: true,
+				},
+				stale,
+			}) as const;
+		const manifestInstance = (JSON.parse(files.get(manifest) as string) as { instance: string })
+			.instance;
+		expect(
+			await readHostUnitsState({
+				manifestPath: manifest,
+				readText,
+				source,
+				servedRules: served(true),
+			}),
+		).toEqual({
+			kind: 'media_rules_stale',
+			refresh,
+			copies: [`/etc/nginx/dedalo/${manifestInstance}/media_protection.conf`],
+		});
+		expect(
+			await readHostUnitsState({
+				manifestPath: manifest,
+				readText,
+				source,
+				servedRules: served(false),
+			}),
+		).toEqual({ kind: 'current', refresh });
+		// RCD-33 review: the same host with a manifest rendered BEFORE `planned` (2026-11-14..27):
+		// the templates alone say current, but the re-render is owed — it writes the plan's
+		// places the boot refusal needs (RED before: `current`, never offered)
+		const withPlan = files.get(manifest) as string;
+		const { planned: _dropped, ...beforePlan } = JSON.parse(withPlan) as Record<string, unknown>;
+		files.set(manifest, JSON.stringify(beforePlan));
+		expect(await readHostUnitsState({ manifestPath: manifest, readText, source })).toEqual({
+			kind: 'manifest_predates_plan',
+			path: manifest,
+			refresh,
+		});
+		files.set(manifest, withPlan);
 		// the placeholder law: a render for ANY PostgreSQL unit name is this release's; another
 		// unit name, or one extra byte, is not (no host fact decides)
 		const serverSource = readFileSync(join(source, 'deploy/systemd/dedalo-ts@.service'), 'utf8');
@@ -620,6 +807,184 @@ describe('post-verify', () => {
 			refresh,
 			templates: ['dedalo-ts@.service'],
 		});
+	});
+
+	test('RCD-10: the IMAGE layout (a tree with no deploy/ — the Dockerfile allowlist omits it, OPS-01) and no manifest → not_systemd, host_units ok; a manifest-named tree missing its templates stays loud', async () => {
+		// the docker image's tree: src/ etc. but NO deploy/ (RED before: readdir ENOENT
+		// → host_units "could not be read" → every docker update run FAILED post-verify)
+		const imageTree = scratchRoot();
+		writeFileSync(join(imageTree, 'package.json'), '{}');
+		const noHost = async () => null;
+		for (const manifestPath of [undefined, '']) {
+			expect(
+				await readHostUnitsState({ manifestPath, readText: noHost, source: imageTree }),
+			).toEqual({ kind: 'not_systemd' });
+		}
+		// the whole predicate run on that layout: host_units is ok and says not systemd
+		const run = await verifyRun(
+			journal,
+			reads({
+				hostUnits: () =>
+					readHostUnitsState({ manifestPath: '', readText: noHost, source: imageTree }),
+			}),
+		);
+		const verdict = run.verdicts.find((v) => v.id === 'host_units');
+		expect(verdict?.ok).toBe(true);
+		expect(verdict?.offer).toBeUndefined();
+		expect(verdict?.detail).not.toContain('could not be read');
+		// only ABSENCE is the image layout: deploy/systemd that is not a directory is a
+		// broken tree, still red (never folded into not_systemd)
+		const brokenTree = scratchRoot();
+		mkdirSync(join(brokenTree, 'deploy'));
+		writeFileSync(join(brokenTree, 'deploy/systemd'), 'not a directory');
+		await expect(
+			readHostUnitsState({ manifestPath: '', readText: noHost, source: brokenTree }),
+		).rejects.toThrow();
+		// a manifest-named (systemd) instance whose tree lacks its templates is NOT the
+		// image layout: never silently not_systemd — the read throws, the predicate is red
+		const manifest = join(imageTree, 'dedalo-writable-roots.json');
+		const manifestText = JSON.stringify({
+			format: 1,
+			instance: 'zzhu',
+			stamp: 'x',
+			read_write_paths: ['/home/ded_zzhu'],
+			refresh: 'sudo x',
+		});
+		const withManifest = async (path: string) => (path === manifest ? manifestText : null);
+		await expect(
+			readHostUnitsState({ manifestPath: manifest, readText: withManifest, source: imageTree }),
+		).rejects.toThrow();
+	});
+
+	test('RCD-32: a pre-C32 instance at the INSTALLER layout (/home/ded_<i>/dedalo) is offered ITS OWN name — the instance the host registry maps the install folder to, never the folder name ded_<i>; unregistered or ambiguous → the name left for the operator, said', async () => {
+		const REGISTRY = '/var/lib/dedalo-install/instances';
+		// a tree that ships this release's templates, at <scratch>/<install dir>/dedalo
+		const treeAt = (installDir: string): string => {
+			const tree = join(installDir, 'dedalo');
+			cpSync(join(REPO_ROOT, 'deploy/systemd'), join(tree, 'deploy/systemd'), { recursive: true });
+			return tree;
+		};
+		const host = scratchRoot();
+		const homeDir = join(host, 'home/ded_rcdi32');
+		const museumDir = join(host, 'srv/museum');
+		const defaultTree = treeAt(homeDir);
+		const customTree = treeAt(museumDir);
+		const loneTree = treeAt(join(host, 'home/ded_rcdi32x'));
+		const entry = (instance: string | null, installDir: string) =>
+			JSON.stringify({ ...(instance === null ? {} : { instance }), install_dir: installDir });
+		const files = new Map<string, string>([
+			// a legacy instance: an installer template on the host, no manifest named
+			[join(SYSTEMD_DIR, 'dedalo-ts@.service'), 'an earlier release render'],
+			[`${REGISTRY}/rcdi32.json`, entry('rcdi32', homeDir)],
+			// an entry without its `instance` field is named by its file
+			[`${REGISTRY}/rcdj32b.json`, entry(null, `${museumDir}/`)],
+			[`${REGISTRY}/rcdj32other.json`, entry('rcdj32other', join(host, 'home/ded_rcdj32other'))],
+			[`${REGISTRY}/broken.json`, '{ not json'],
+		]);
+		const readText = async (path: string) => files.get(path) ?? null;
+		const listDir = async (path: string) =>
+			path === REGISTRY
+				? [...files.keys()].filter((p) => p.startsWith(`${REGISTRY}/`)).map((p) => basename(p))
+				: [];
+		const legacyOf = async (source: string) =>
+			(await readHostUnitsState({ manifestPath: '', readText, listDir, source })) as {
+				kind: string;
+				instance: string | null;
+				refresh: string;
+			};
+		// the installer's default layout: the instance rcdi32, NOT the folder ded_rcdi32
+		// (RED before: --instance ded_rcdi32 — the refresh refuses "no production install record")
+		const atHome = await legacyOf(defaultTree);
+		expect(atHome.kind).toBe('legacy');
+		expect(atHome.instance).toBe('rcdi32');
+		expect(atHome.refresh).toBe(unitsRefreshCommand('rcdi32'));
+		expect(atHome.refresh).not.toContain('--instance ded_');
+		// a custom install folder (any name): the registry's map, trailing slash normalised
+		const atMuseum = await legacyOf(customTree);
+		expect(atMuseum.instance).toBe('rcdj32b');
+		expect(atMuseum.refresh).toBe(unitsRefreshCommand('rcdj32b'));
+		// a tree the registry does not list: no name guessed — the operator's to give, and said
+		const lone = await legacyOf(loneTree);
+		expect(lone.instance).toBeNull();
+		expect(lone.refresh).toBe(unitsRefreshCommand('<i>'));
+		const detailOf = async (source: string) => {
+			const run = await verifyRun(
+				journal,
+				reads({
+					hostUnits: () => readHostUnitsState({ manifestPath: '', readText, listDir, source }),
+				}),
+			);
+			return run.verdicts.find((v) => v.id === 'host_units');
+		};
+		const loneVerdict = await detailOf(loneTree);
+		// the `<i>` command is said, never OFFERED (a pasted `<i>` is a shell redirection)
+		expect(loneVerdict?.offer).toBeUndefined();
+		expect(loneVerdict?.detail).toContain('--instance <i>');
+		expect(loneVerdict?.detail).toContain(REGISTRY);
+		expect(loneVerdict?.detail).toContain(dirname(loneTree));
+		expect((await detailOf(defaultTree))?.offer).toBe(unitsRefreshCommand('rcdi32'));
+		expect((await detailOf(defaultTree))?.detail).not.toContain('<i>');
+		// two entries claiming the same folder: ambiguous — never one of them picked
+		files.set(`${REGISTRY}/rcdj32dup.json`, entry('rcdj32dup', homeDir));
+		const ambiguous = await legacyOf(defaultTree);
+		expect(ambiguous.instance).toBeNull();
+		expect(ambiguous.refresh).toBe(unitsRefreshCommand('<i>'));
+	});
+
+	test('RCD-32 review: the registry match compares the SAME FOLDER, not the same spelling — a symlinked component on either side (the running tree is realpath-resolved, the entry is written as the operator typed it) still names the one instance', async () => {
+		const REGISTRY = '/var/lib/dedalo-install/instances';
+		const host = realpathSync(scratchRoot());
+		// the real folders (realHome = /var/home on Fedora Atomic, a data disk elsewhere)
+		const realInstall = join(host, 'var/home/ded_rcdj32ln');
+		const tree = join(realInstall, 'dedalo');
+		cpSync(join(REPO_ROOT, 'deploy/systemd'), join(tree, 'deploy/systemd'), { recursive: true });
+		// /home -> var/home
+		symlinkSync(join(host, 'var/home'), join(host, 'home'));
+		const linkedInstall = join(host, 'home/ded_rcdj32ln');
+		const files = new Map<string, string>([
+			[join(SYSTEMD_DIR, 'dedalo-ts@.service'), 'an earlier release render'],
+			[
+				`${REGISTRY}/rcdj32ln.json`,
+				JSON.stringify({ instance: 'rcdj32ln', install_dir: linkedInstall }),
+			],
+			// an entry whose folder is not on this disk: compared as written, never matched
+			[
+				`${REGISTRY}/rcdj32gone.json`,
+				JSON.stringify({ instance: 'rcdj32gone', install_dir: join(host, 'gone/x') }),
+			],
+		]);
+		const readText = async (path: string) => files.get(path) ?? null;
+		const listDir = async (path: string) =>
+			path === REGISTRY
+				? [...files.keys()].filter((p) => p.startsWith(`${REGISTRY}/`)).map((p) => basename(p))
+				: [];
+		const stateOf = async (source: string) =>
+			(await readHostUnitsState({ manifestPath: '', readText, listDir, source })) as {
+				kind: string;
+				instance: string | null;
+				refresh: string;
+			};
+		// the running tree is the realpath (import.meta.dir), the entry the symlinked spelling
+		// (RED before: lexical compare → instance null, --instance <i>)
+		const realSide = await stateOf(tree);
+		expect(realSide.kind).toBe('legacy');
+		expect(realSide.instance).toBe('rcdj32ln');
+		expect(realSide.refresh).toBe(unitsRefreshCommand('rcdj32ln'));
+		// the reverse: the entry real, the tree reached through the link
+		files.set(
+			`${REGISTRY}/rcdj32ln.json`,
+			JSON.stringify({ instance: 'rcdj32ln', install_dir: realInstall }),
+		);
+		expect((await stateOf(join(linkedInstall, 'dedalo'))).instance).toBe('rcdj32ln');
+		// control: a symlink to ANOTHER folder is not the same folder
+		const otherInstall = join(host, 'var/home/ded_rcdj32other');
+		mkdirSync(otherInstall, { recursive: true });
+		symlinkSync(otherInstall, join(host, 'other_link'));
+		files.set(
+			`${REGISTRY}/rcdj32ln.json`,
+			JSON.stringify({ instance: 'rcdj32ln', install_dir: join(host, 'other_link') }),
+		);
+		expect((await stateOf(tree)).instance).toBeNull();
 	});
 
 	test('a target model the shipped catalog does not know → data_model red, not VERIFIED', async () => {

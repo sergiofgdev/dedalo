@@ -24,7 +24,7 @@ import { HIERARCHY_IMPORT_DIR } from '../../install/paths.ts';
 import { currentApplicationLang } from '../../resolve/request_lang.ts';
 import type { Principal } from '../../security/permissions.ts';
 import { activeHierarchyRows } from './export_hierarchy.ts';
-import { fromOutcome, type WidgetModule, type WidgetResponse } from './support.ts';
+import { failAction, fromOutcome, type WidgetModule, type WidgetResponse } from './support.ts';
 
 /**
  * The importer SEAM (test injection only; production always takes the default).
@@ -138,6 +138,28 @@ async function addHierarchyGetValue(): Promise<WidgetResponse> {
 }
 
 /**
+ * The batch report → the widget payload. Review warnings (the import fallback's
+ * ambiguous-root link) ride the `warnings` extension key on success; on a FAILED
+ * batch fromOutcome throws and no extension ships, so they are folded into the
+ * refusal's findings instead — a link already committed is never reported nowhere.
+ */
+function batchResponse(r: Awaited<ReturnType<HierarchiesImporter>>): WidgetResponse {
+	const warnings = r.warnings ?? [];
+	if (!r.ok) {
+		// The refusal is THROWN typed (maintenance.action_failed), its findings and
+		// the review warnings folded into the public sentence — the same text
+		// fromOutcome's refusal builds, without hand-spelling a failure literal.
+		const findings = [...r.errors.map(String), ...warnings.map((warning) => `review: ${warning}`)];
+		const sentence = r.msg || 'Error. Request failed';
+		failAction(findings.length === 0 ? sentence : `${sentence} (${findings.join('; ')})`);
+	}
+	return fromOutcome(
+		{ ok: true, msg: r.msg, errors: r.errors },
+		warnings.length === 0 ? {} : { extend: { warnings: [...warnings] } },
+	);
+}
+
+/**
  * Import + activate the selected TLDs (installHierarchies: vendored `.copy.gz`
  * → matrix_hierarchy → consolidate counter → activate). Native to the engine:
  * the writes land in the CONFIGURED database through the runtime connection,
@@ -156,14 +178,14 @@ export async function addHierarchyInstall(
 	const installHierarchies = importer ?? (await realImporter());
 	// NO fourth argument on purpose: `replace` stays false, i.e. additive.
 	const r = await installHierarchies(tlds, undefined, principal.userId);
-	return fromOutcome({ ok: r.ok, msg: r.msg, errors: r.errors });
+	return batchResponse(r);
 }
 
 /**
  * DESTRUCTIVE reset: DELETE each selected tld's existing rows, then re-import from the
  * vendored seed and re-activate (installHierarchies with replace:true — the PHP behavior).
  * Discards any operator edits/additions to those hierarchies' terms; reached only through
- * the explicit, confirmed "Reset to seed" control. ENGINE_NATIVE in update_ownership_tripwire.
+ * the explicit, acknowledged re-import (Import with an installed TLD ticked). ENGINE_NATIVE in update_ownership_tripwire.
  */
 export async function addHierarchyReset(
 	options: Record<string, unknown>,
@@ -173,7 +195,7 @@ export async function addHierarchyReset(
 	const tlds = Array.isArray(options.hierarchies) ? options.hierarchies.map(String) : [];
 	const installHierarchies = importer ?? (await realImporter());
 	const r = await installHierarchies(tlds, undefined, principal.userId, { replace: true });
-	return fromOutcome({ ok: r.ok, msg: r.msg, errors: r.errors });
+	return batchResponse(r);
 }
 
 export const widget: WidgetModule = {

@@ -294,6 +294,63 @@ describe('PUBLICATION HOST SETUP (New publication host)', function () {
 		assert.strictEqual(self.reloads, 1);
 	});
 
+	it('C5 F2: a second Propose keeps what the operator typed (Site home included) and names it; refreshes only its own proposals', async () => {
+		const self = build_widget(value([]));
+		const content = await mount(self);
+		const inputs = inputs_of(content);
+		inputs['site.domain'].value = 'museum.org';
+		self.next_response = { ok: true, data: { name: 'museum_org', draft: ONE_MACHINE_DRAFT } };
+		content.querySelector('.button_propose_draft').click();
+		await settle();
+		assert.strictEqual(inputs.instance.value, 'museum_org');
+		// the operator types
+		inputs.name.value = 'museo_web';
+		inputs['site.home'].value = '/home/www/vhosts/museum.org';
+		inputs['web.server'].value = 'nginx';
+		// Propose again, for another domain
+		inputs['site.domain'].value = 'archive.org';
+		const archive = Object.assign({}, ONE_MACHINE_DRAFT, {
+			instance: 'archive_org',
+			agent_user: 'archive_org_agent',
+			site: { domain: 'archive.org' },
+		});
+		self.next_response = { ok: true, data: { name: 'archive_org', draft: archive } };
+		content.querySelector('.button_propose_draft').click();
+		await settle();
+		assert.strictEqual(inputs.name.value, 'museo_web', 'typed: kept');
+		assert.strictEqual(inputs['site.home'].value, '/home/www/vhosts/museum.org', 'typed: kept');
+		assert.strictEqual(inputs['web.server'].value, 'nginx', 'chosen: kept');
+		assert.strictEqual(inputs.instance.value, 'archive_org', "the panel's own proposal: refreshed");
+		assert.strictEqual(inputs.agent_user.value, 'archive_org_agent');
+		assert.strictEqual(inputs['site.domain'].value, 'archive.org');
+		const console_text = content.querySelector('.body_response').textContent;
+		assert.include(console_text, 'name');
+		assert.include(console_text, 'site.home', 'the answer names what it kept');
+	});
+
+	it('C5 F2: a refused Propose marks the domain field and shows the reason', async () => {
+		const self = build_widget(value([]));
+		const content = await mount(self);
+		const inputs = inputs_of(content);
+		inputs['site.domain'].value = 'not a domain';
+		self.next_response = {
+			ok: false,
+			error: new ApiError({
+				code: 'publication_host_setup.draft_invalid',
+				status: 400,
+				label_key: 'error_publication_host_setup_draft_invalid',
+				message: "Error. The draft was refused:\nsite.domain: 'not a domain' is not a domain name",
+				details: { fields: 'site.domain' },
+				source: 'envelope',
+			}),
+		};
+		content.querySelector('.button_propose_draft').click();
+		await settle();
+		assert.isTrue(inputs['site.domain'].classList.contains('field_error'));
+		assert.include(content.querySelector('.body_response').textContent, 'is not a domain name');
+		assert.strictEqual(inputs.instance.value, '', 'nothing proposed');
+	});
+
 	it('read_draft_form: one machine sends the group and no address; v1 + v2 sends the v1 user; none sends no root', () => {
 		const field = (v) => ({ value: v });
 		const inputs = {
@@ -321,6 +378,116 @@ describe('PUBLICATION HOST SETUP (New publication host)', function () {
 		assert.deepEqual(draft.v1, { user: 'a_b_v1' });
 		assert.deepEqual(draft.media, { mode: 'none' });
 		assert.strictEqual(draft.v2.port, 3101);
+	});
+
+	it('the databases: Propose fills NAMES (and says which exist); Save sends names only; the form has no field for an account or a password', async () => {
+		// Owner decision 2026-11-28: the draft carries only the database names. The account and its
+		// password are asked on the publication server, and are never the work system's.
+		const self = build_widget(value([]));
+		const content = await mount(self);
+		const inputs = inputs_of(content);
+		inputs['site.domain'].value = 'museum.org';
+		inputs.apis.value = 'v1_and_v2';
+		inputs.apis.dispatchEvent(new Event('change'));
+		assert.isFalse(inputs['databases.v1'].closest('label').hidden, 'v1 database shown with v1');
+		const draft = {
+			...DRAFT,
+			apis: 'v1_and_v2',
+			v1: { user: 'museum_org_v1' },
+			databases: { v2: ['web_museum', 'web_shop'], v1: 'web_museum' },
+		};
+		self.next_response = {
+			ok: true,
+			data: { name: 'museum_org', draft: draft, target_databases: ['web_museum', 'web_shop'] },
+		};
+		content.querySelector('.button_propose_draft').click();
+		await settle();
+		assert.strictEqual(inputs['databases.v2'].value, 'web_museum, web_shop');
+		assert.strictEqual(inputs['databases.v1'].value, 'web_museum');
+		const lbl = window.get_label || {};
+		assert.include(
+			content.textContent,
+			`${lbl.publication_hosts_proposed_databases || 'This Dédalo publishes to these MariaDB databases'}: web_museum, web_shop`,
+			'the operator is told which databases exist, to pick the ones that apply',
+		);
+		const help = inputs['databases.v2'].closest('label').querySelector('.host_field_help');
+		assert.strictEqual(
+			help.textContent,
+			lbl.publication_hosts_draft_databases_help ||
+				'Names only. Propose fills in the MariaDB databases this Dédalo publishes to: keep the ones this website serves. Leave it empty and the guided install asks for the names. No account or password goes here: the guided install asks, on the publication server, for a read-only account of its own, never the one Dédalo uses.',
+		);
+		// no input of the form can hold a database credential
+		const credential = Object.keys(inputs).filter((path) =>
+			/pass|secret|token|db_user|account/i.test(path),
+		);
+		assert.deepEqual(credential, []);
+		assert.strictEqual(content.querySelectorAll('.new_host_form input[type=password]').length, 0);
+
+		// the operator keeps only the database this website serves
+		inputs['databases.v2'].value = ' web_museum ,';
+		self.next_response = { ok: true, data: { name: 'museum_org' }, msg: 'OK. Draft saved.' };
+		content.querySelector('.button_save_draft').click();
+		await settle();
+		const save = self.calls[1];
+		assert.deepEqual(save.options.draft.databases, { v2: ['web_museum'], v1: 'web_museum' });
+		assert.deepEqual(Object.keys(save.options.draft.databases).sort(), ['v1', 'v2']);
+	});
+
+	it('the databases: none known → the fields stay empty, the answer says the guided install will ask, and Save sends no block', async () => {
+		const self = build_widget(value([]));
+		const content = await mount(self);
+		const inputs = inputs_of(content);
+		inputs['site.domain'].value = 'museum.org';
+		inputs['listen.kind'].value = 'tls';
+		inputs['listen.kind'].dispatchEvent(new Event('change'));
+		assert.isTrue(
+			inputs['databases.v1'].closest('label').hidden,
+			'no v1 database on a v2-only draft',
+		);
+		self.next_response = {
+			ok: true,
+			data: { name: 'museum_org', draft: DRAFT, target_databases: [] },
+		};
+		content.querySelector('.button_propose_draft').click();
+		await settle();
+		assert.strictEqual(inputs['databases.v2'].value, '');
+		assert.include(
+			content.textContent,
+			(window.get_label || {}).publication_hosts_proposed_databases_none ||
+				'This Dédalo publishes to no MariaDB database yet: the database fields stay empty, and the guided install asks for the names.',
+		);
+		self.next_response = { ok: true, data: { name: 'museum_org' }, msg: 'OK. Draft saved.' };
+		content.querySelector('.button_save_draft').click();
+		await settle();
+		assert.notProperty(self.calls[1].options.draft, 'databases');
+		// a v1 database typed on a v2-only form is never sent
+		inputs['databases.v1'].value = 'web_museum';
+		assert.notProperty(read_draft_form(inputs).draft, 'databases');
+	});
+
+	// C11 S4 (RHEL 10): init proposed web_museo while the panel's Propose left the field empty. A
+	// work system publishing nowhere yet is proposed the NEW name, as the guided install proposes it,
+	// and the form says it is new (never "publishes to" a database that does not exist).
+	it('the databases: publishing nowhere yet → Propose fills the NEW name the guided install would propose, said as new, and Save sends it', async () => {
+		const self = build_widget(value([]));
+		const content = await mount(self);
+		const inputs = inputs_of(content);
+		inputs['site.domain'].value = 'museum.org';
+		self.next_response = {
+			ok: true,
+			data: { name: 'museum_org', draft: { ...DRAFT, databases: { v2: ['web_museo'] } }, target_databases: [], new_database: 'web_museo' },
+		};
+		content.querySelector('.button_propose_draft').click();
+		await settle();
+		assert.strictEqual(inputs['databases.v2'].value, 'web_museo');
+		const said = (window.get_label || {}).publication_hosts_proposed_databases_new ||
+			'This Dédalo publishes to no MariaDB database yet. Proposed, as the guided install proposes it, a new database (the publication server creates it empty; Dédalo fills it once it publishes to a database of that name)';
+		assert.include(content.textContent, `${said}: web_museo`);
+		assert.notInclude(content.textContent, 'the database fields stay empty');
+		self.next_response = { ok: true, data: { name: 'museum_org' }, msg: 'OK. Draft saved.' };
+		content.querySelector('.button_save_draft').click();
+		await settle();
+		assert.deepEqual(self.calls[1].options.draft.databases, { v2: ['web_museo'] });
 	});
 
 	it('a refused save marks the named fields and shows the label and the sentence', async () => {
@@ -450,6 +617,52 @@ describe('PUBLICATION HOST SETUP (New publication host)', function () {
 		content.querySelector('.button_propose_draft').click();
 		await settle();
 		assert.strictEqual(self.calls[0].options.machines, 'one');
+	});
+
+	// The field holds a group of its own (<account>_pubagent). The old label, "Group of the account
+	// that runs Dédalo", invited typing that account's own group back — the one the web server
+	// is in, which the guided install refuses.
+	it('the socket group field says what it is for and carries its help under it; the help hides with the field on two machines', async () => {
+		const self = build_widget(value([]));
+		const content = await mount(self);
+		const inputs = inputs_of(content);
+		const label = inputs.engine_group.closest('label');
+		const lbl = window.get_label || {};
+		assert.include(
+			label.querySelector('.host_field_label').textContent,
+			lbl.publication_hosts_draft_engine_group ||
+				"Group for the publication agent's socket (only the Dédalo account)",
+		);
+		const help = label.querySelector('.host_field_help');
+		assert.isNotNull(help, 'the field has a help text');
+		assert.isAbove(help.textContent.trim().length, 20);
+		assert.notStrictEqual(help.textContent, label.querySelector('.host_field_label').textContent);
+		// one help per field that has one (the layout, the group, the databases), each inside its
+		// own label: this one is inside the label that two machines hide
+		assert.strictEqual(label.querySelectorAll('.host_field_help').length, 1);
+		assert.strictEqual(content.querySelectorAll('.host_field_help').length, 3);
+		assert.isFalse(label.hidden);
+		inputs['listen.kind'].value = 'tls';
+		inputs['listen.kind'].dispatchEvent(new Event('change'));
+		assert.isTrue(label.hidden);
+	});
+
+	// C8 S3 F2: "Layout: /home/<domain> (the site home) | /opt and /srv" said nothing of what
+	// either choice does to the server.
+	it('the Layout choice says, under it, what each option does (which directory becomes root\'s) and what Propose picks', async () => {
+		const content = await mount(build_widget(value([])));
+		const label = inputs_of(content).layout.closest('label');
+		const help = label.querySelector('.host_field_help');
+		assert.isNotNull(help, 'the layout select has a help text');
+		const text = help.textContent;
+		assert.include(text, '/opt', 'the system option is explained');
+		assert.include(text, '/home/<domain>', 'the home option is explained');
+		assert.include(text, 'root', 'the consequence for the site home is said');
+		assert.strictEqual(
+			text,
+			(window.get_label || {}).publication_hosts_draft_layout_help || text,
+			'the catalog label when there is one',
+		);
 	});
 
 	it('an awaiting one-machine draft shows the install block as text (copyable), the kit folded; no package upload', async () => {
@@ -589,6 +802,64 @@ describe('PUBLICATION HOST SETUP (New publication host)', function () {
 		assert.include(text, 'the public URL is not set', 'the probe verdict');
 	});
 
+	it('RELEASE KIND: the setup block says, before Propose and First use, which kind of release this work system pushes; the First use confirm repeats it', async () => {
+		const unreleased = Object.assign(
+			value([
+				draft_row({
+					state: 'paired',
+					paired_as: 'museum_www',
+					install: null,
+					kit: {
+						name: 'museum_org',
+						instance: 'museum_org',
+						release: '7.0.0_a1b2c3d-unreleased',
+						kind: 'unreleased',
+						sha256: 'a'.repeat(64),
+						size: 10,
+						built_at: '2026-11-29T00:00:00.000Z',
+						file_name: 'dedalo_publication_host_kit_museum_org.tar.gz',
+					},
+				}),
+			]),
+			{ api_lockstep: { release_kind: 'unreleased', engine_release: null, rows: [] } },
+		);
+		const self = build_widget(unreleased);
+		const content = await mount(self);
+		assert.include(
+			content.querySelector('.publication_host_draft').textContent,
+			'unreleased build 7.0.0_a1b2c3d-unreleased',
+			"the kit of an unreleased build is named as one on the draft's card",
+		);
+		const note = content.querySelector('.new_publication_host > .release_kind');
+		assert.ok(note, 'the kind is said in the setup block');
+		assert.isTrue(note.classList.contains('release_kind_unreleased'));
+		assert.include(note.textContent, 'UNRELEASED BUILD');
+		const form = content.querySelector('.new_publication_host .new_host_form');
+		assert.ok(
+			note.compareDocumentPosition(form) & Node.DOCUMENT_POSITION_FOLLOWING,
+			'said before the Propose form',
+		);
+		self.confirm_action = (message) => {
+			self.confirms.push(message);
+			return false;
+		};
+		content.querySelector('.button_first_use').click();
+		await settle();
+		assert.include(self.confirms[0], 'UNRELEASED BUILD', 'the confirm names the kind');
+		assert.strictEqual(self.calls.length, 0, 'declined: nothing sent');
+
+		const verified = await mount(
+			build_widget(
+				Object.assign(value([]), {
+					api_lockstep: { release_kind: 'verified', engine_release: null, rows: [] },
+				}),
+			),
+		);
+		const calm = verified.querySelector('.new_publication_host > .release_kind');
+		assert.isTrue(calm.classList.contains('release_kind_verified'));
+		assert.include(calm.textContent, 'VERIFIED RELEASE');
+	});
+
 	it('run_first_use: step states read each answer; declined = nothing sent', async () => {
 		assert.deepEqual(
 			FIRST_USE_STEPS.map((step) => step.action),
@@ -602,16 +873,89 @@ describe('PUBLICATION HOST SETUP (New publication host)', function () {
 			if (action === 'probe_public') return { ok: true, data: { state: 'failed' }, msg: 'Error.' };
 			return { ok: true, data: { host: 'h' }, msg: 'OK. Media rules applied.' };
 		};
+		// C8 S1 F2: the push outlives its bounded answer — First use WAITS for it (re-reading the
+		// value until api_lockstep.running is false) and shows its outcome in place; the probe
+		// runs only after it. Never "reload this panel".
+		const lockstep = (running, rows) => ({ api_lockstep: { running, refused: null, rows } });
+		const reads = [
+			lockstep(true, []),
+			lockstep(false, [
+				{ host: 'pub_a', api: 'v2', state: 'ok', last_push: { state: 'ok', release: '7.0.0_abc1234' } },
+				{ host: 'pub_a', api: 'v1', state: 'not_served', last_push: null },
+				{ host: 'other', api: 'v2', state: 'failed', last_push: { state: 'failed', error: 'x' } },
+			]),
+		];
+		const seen = [];
+		self.push_poll_ms = 1;
+		self.get_value = async () => {
+			seen.push(self.calls.map((call) => call.action).join(','));
+			seen.push(console_node.textContent);
+			return reads.shift();
+		};
 		const outcomes = await run_first_use(self, 'pub_a', console_node, null);
 		assert.deepEqual(
 			outcomes.map((o) => [o.action, o.state]),
 			[
 				['apply_rules', 'ok'],
-				['push_apis', 'running'],
+				['push_apis', 'ok'],
 				['probe_public', 'failed'],
 			],
 		);
-		assert.include(console_node.textContent, 'Running · ');
+		assert.strictEqual(reads.length, 0, 'read until the push ended, no further');
+		assert.strictEqual(seen[0], 'apply_rules,push_apis', 'the probe waits for the push');
+		assert.include(seen[1], 'Running · ', 'while it runs the step reads Running…');
+		assert.include(seen[1], 'Still running: 0 s', '…with the time it has taken');
+		assert.include(outcomes[1].text, 'pub_a · v2: ok 7.0.0_abc1234', "this host's outcome, in place");
+		assert.notInclude(outcomes[1].text, 'other', "another host's rows are not this push's");
+		assert.notInclude(outcomes[1].text, 'v1', 'an API the host does not serve is not a line');
+		assert.include(console_node.textContent, 'OK · ');
+
+		// a push that FAILED after the answer: the step is an error, with the recorded reason
+		const failing = build_widget(value([]));
+		failing.next_response = self.next_response;
+		failing.push_poll_ms = 1;
+		failing.get_value = async () =>
+			lockstep(false, [
+				{
+					host: 'pub_a',
+					api: 'v2',
+					state: 'failed',
+					last_push: { state: 'failed', release: '7.0.0_abc1234', error: 'publication_host.rejected:x' },
+					last_push_reason: 'The host refused the release.',
+				},
+			]);
+		const failed = await run_first_use(failing, 'pub_a', console_node, null);
+		assert.strictEqual(failed[1].state, 'failed');
+		assert.include(failed[1].text, 'The host refused the release.');
+
+		// a wait that gives up says the push goes on — it never claims an outcome
+		const endless = build_widget(value([]));
+		endless.next_response = self.next_response;
+		endless.push_poll_ms = 1;
+		endless.push_wait_max_ms = 3;
+		endless.get_value = async () => lockstep(true, []);
+		const waiting = await run_first_use(endless, 'pub_a', console_node, null);
+		assert.strictEqual(waiting[1].state, 'running');
+		assert.include(waiting[1].text, 'The push goes on');
+
+		// C7/C8: a fresh host has no probe files — the check is optional, never a "Warning"
+		const fresh = build_widget(value([]));
+		fresh.next_response = (action) =>
+			action === 'probe_public'
+				? {
+						ok: true,
+						data: { state: 'unknown' },
+						msg: "Not set up. 'pub_a': no probe files are chosen",
+						set_up: false,
+					}
+				: { ok: true, data: true, msg: 'OK.' };
+		const unset = await run_first_use(fresh, 'pub_a', console_node, null);
+		assert.strictEqual(unset[2].state, 'not_set_up');
+		assert.include(console_node.textContent, 'Not set up (optional) · ');
+		assert.notInclude(console_node.textContent, 'Warning');
+		// any other unknown stays a warning
+		fresh.next_response = () => ({ ok: true, data: { state: 'unknown' }, msg: 'Warning.', set_up: true });
+		assert.strictEqual((await run_first_use(fresh, 'pub_a', console_node, null))[2].state, 'warning');
 
 		const declined = build_widget(value([]));
 		declined.confirm_action = () => false;

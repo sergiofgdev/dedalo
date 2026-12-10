@@ -12,6 +12,7 @@ import { DedaloError } from '../../src/core/errors/dedalo_error.ts';
 import { ERROR_CODES } from '../../src/core/errors/registry.ts';
 import type { AgentStatus, MediaProbe } from '../../src/core/publication_host/agent_client.ts';
 import {
+	attachProbe,
 	buildHostChecks,
 	buildHostPanelRow,
 	DECORATOR_CHECK_IDS,
@@ -26,6 +27,7 @@ import {
 	withNginxMapCheck,
 } from '../../src/core/publication_host/host_status.ts';
 import { publicationHostFingerprint } from '../../src/core/publication_host/pairing.ts';
+import { NEVER_PROBED, PROBE_MAX_AGE_MS } from '../../src/core/publication_host/probe.ts';
 import type { PublicationHostRecord } from '../../src/core/publication_host/registry.ts';
 import { registryError } from '../../src/core/publication_host/wire.ts';
 import { DEDALO_DATA_VERSION, formatVersion } from '../../src/core/update/version.ts';
@@ -86,6 +88,9 @@ function agentStatus(patch: StatusPatch = {}): AgentStatus {
 			read_only: true,
 			pub_readable: true,
 			web_traversable: true,
+			web_account: 'www-data',
+			publication_dir: true,
+			own_filesystem: true,
 			pub_markers: 3,
 			problems: [],
 			...patch.media,
@@ -102,6 +107,7 @@ function healthy(patch: Partial<HostStatusInput> = {}): HostStatusInput {
 		expected: { ok: true, hash: HASH, dropped: [] },
 		engineVersion: ENGINE,
 		bunPin: BUN_PIN,
+		workStore: { present: true, markers: 3 },
 		...patch,
 	};
 }
@@ -360,6 +366,118 @@ describe('media', () => {
 		});
 	});
 
+	/** A shared host that lists its store and counts no marker, against what the work system holds. */
+	const emptyHost = (
+		media: Partial<MediaProbe>,
+		workStore: HostStatusInput['workStore'],
+	): Omit<HostCheck, 'id'> | undefined =>
+		checkOf(
+			healthy({
+				status: {
+					ok: true,
+					status: agentStatus({ media: { pub_readable: true, pub_markers: 0, ...media } }),
+				},
+				workStore,
+			}),
+			'media_mount',
+		);
+
+	test('a shared host nothing was published to yet is OK and says so — ONLY when the work system has published nothing either (C7: it showed BLOCKED pub_unreadable)', () => {
+		expect(emptyHost({}, { present: true, markers: 0 })).toEqual({
+			state: 'ok',
+			detail: 'nothing_published_yet',
+		});
+		// A work system that never logged anyone in has no store at all: still nothing published.
+		expect(
+			emptyHost({ publication_dir: false, own_filesystem: false }, { present: false, markers: 0 }),
+		).toEqual({ state: 'ok', detail: 'nothing_published_yet' });
+		expect(
+			checkOf(withStatus({ media: { pub_readable: true, pub_markers: 3 } }), 'media_mount'),
+		).toEqual({ state: 'ok', detail: '3' });
+		// zero markers never hides a store that cannot be listed
+		expect(
+			checkOf(withStatus({ media: { pub_readable: false, pub_markers: 0 } }), 'media_mount'),
+		).toEqual({ state: 'blocked', detail: 'pub_unreadable' });
+	});
+
+	// Review febefad040 F3: 121a1ee4fe made "pub/ absent" read `nothing_published_yet` on the HOST's
+	// word alone. An unmounted shared export answers exactly that (the mountpoint directory stays,
+	// empty), and so does a wrong media.root: the panel said OK while every published file was a 404.
+	test('THE WORK SYSTEM HAS PUBLISHED and the shared host sees none: BLOCKED, with the count it must be seeing and why it is not', () => {
+		const work = { present: true, markers: 12 };
+		// The mountpoint directory with nothing mounted on it (or, on one machine, a wrong media.root).
+		expect(emptyHost({ publication_dir: false, own_filesystem: false }, work)).toEqual({
+			state: 'blocked',
+			detail: 'no_markers_of_12:root_not_a_mount',
+		});
+		// Something IS mounted there, and it is not this work system's media.
+		expect(emptyHost({ publication_dir: false, own_filesystem: true }, work)).toEqual({
+			state: 'blocked',
+			detail: 'no_markers_of_12:mount_without_the_store',
+		});
+		// The agent could not tell: blocked all the same, the cause said unknown.
+		expect(emptyHost({ publication_dir: null, own_filesystem: null }, work)).toEqual({
+			state: 'blocked',
+			detail: 'no_markers_of_12:mount_unknown',
+		});
+		// Even with a `.publication` of its own (a stale copy, another work system's): 12 are missing.
+		expect(emptyHost({ publication_dir: true, own_filesystem: true }, work)?.state).toBe('blocked');
+	});
+
+	test("nothing published yet, but the work system's store IS there and the host's root has none: the export is not mounted — caught before the first publication", () => {
+		const work = { present: true, markers: 0 };
+		expect(emptyHost({ publication_dir: false, own_filesystem: false }, work)).toEqual({
+			state: 'blocked',
+			detail: 'store_not_seen:root_not_a_mount',
+		});
+		expect(emptyHost({ publication_dir: false, own_filesystem: true }, work)).toEqual({
+			state: 'blocked',
+			detail: 'store_not_seen:mount_without_the_store',
+		});
+		// The host sees the store (or could not look): nothing published is then all there is to say.
+		for (const publication_dir of [true, null]) {
+			expect(emptyHost({ publication_dir, own_filesystem: false }, work)).toEqual({
+				state: 'ok',
+				detail: 'nothing_published_yet',
+			});
+		}
+	});
+
+	test('a work store that could not be listed: "nothing published" is not ours to say — UNKNOWN, never OK', () => {
+		expect(emptyHost({}, { present: true, markers: null })).toEqual({
+			state: 'unknown',
+			detail: 'work_store_unreadable',
+		});
+		expect(emptyHost({}, { present: false, markers: null })).toEqual({
+			state: 'unknown',
+			detail: 'work_store_unreadable',
+		});
+		// …and what the host fails to see is still said first.
+		expect(emptyHost({ publication_dir: false }, { present: true, markers: null })?.state).toBe(
+			'blocked',
+		);
+	});
+
+	test("the work store is a SHARED host's concern alone: a copy host owns its store, and markers the host does count are its answer", () => {
+		const work = { present: true, markers: 12 };
+		const copy = { mode: 'copy' as const, read_only: false, pub_markers: 0 };
+		expect(
+			checkOf(
+				healthy({ status: { ok: true, status: agentStatus({ media: copy }) }, workStore: work }),
+				'media_mount',
+			),
+		).toEqual({ state: 'ok', detail: 'present' });
+		expect(
+			checkOf(
+				healthy({
+					status: { ok: true, status: agentStatus({ media: { pub_markers: 5 } }) },
+					workStore: work,
+				}),
+				'media_mount',
+			),
+		).toEqual({ state: 'ok', detail: '5' });
+	});
+
 	test('an absent root and an unreadable marker store are blocked', () => {
 		expect(
 			checkOf(withStatus({ media: { present: false, read_only: null } }), 'media_mount'),
@@ -380,14 +498,52 @@ describe('media', () => {
 		expect(checks.every((entry) => entry.state === 'ok')).toBe(false);
 	});
 
-	test('a SHARED root without o+x is unknown, not blocked: the web user may reach the export as its owner or group, which the probe cannot see', () => {
+	// C10 (all three VMs, C9 F4): the agent now computes the kernel's answer for the web server's
+	// account (ACL, groups) — a SHARED `false` is that answer, not a guess: blocked, as in copy mode.
+	test("a SHARED tree the web server's account cannot pass (web_traversable false) is blocked: every file 404s", () => {
 		const shared = { mode: 'shared' as const, read_only: true, web_traversable: false };
 		const checks = buildHostChecks(withStatus({ media: shared }));
 		expect(byId(checks).media_web_traversable).toEqual({
-			state: 'unknown',
-			detail: 'unverified_owner_group',
+			state: 'blocked',
+			detail: 'not_web_traversable',
 		});
-		expect(checks.some((entry) => entry.state === 'blocked')).toBe(false);
+	});
+
+	// review2 #3: on a network/FUSE export the agent does not compute (its server decides): null.
+	// The row must then be one a fresh ok public-gate proof can turn ok — never a hard block.
+	test('a SHARED network-FS export (web_traversable null) + a fresh ok public gate → ok proven_by_public_gate', () => {
+		const shared = { mode: 'shared' as const, read_only: true, web_traversable: null };
+		const checks = buildHostChecks(withStatus({ media: shared }));
+		expect(byId(checks).media_web_traversable).toEqual({ state: 'unknown', detail: 'unmeasured' });
+		const now = Date.parse('2026-12-01T12:00:00.000Z');
+		const proof = {
+			...NEVER_PROBED,
+			state: 'ok' as const,
+			at: new Date(now - 60_000).toISOString(),
+			published_status: 200,
+			unpublished_status: 404,
+			detail: null,
+		};
+		const row = attachProbe({ checks }, proof, now, PROBE_MAX_AGE_MS);
+		expect(row.checks.find((check) => check.id === 'media_web_traversable')).toEqual({
+			id: 'media_web_traversable',
+			state: 'ok',
+			detail: 'proven_by_public_gate',
+		});
+	});
+
+	test('the retired detail unverified_owner_group is never produced, in any mode', () => {
+		for (const mode of ['shared', 'copy'] as const)
+			for (const web_traversable of [true, false, null]) {
+				const row = checkOf(
+					withStatus({ media: { mode, read_only: mode === 'shared', web_traversable } }),
+					'media_web_traversable',
+				);
+				expect(row?.detail).not.toBe('unverified_owner_group');
+				expect(row?.state).toBe(
+					web_traversable === true ? 'ok' : web_traversable === false ? 'blocked' : 'unknown',
+				);
+			}
 	});
 
 	test('a traversable tree is ok, an unmeasured one unknown', () => {
@@ -480,6 +636,26 @@ describe('API lockstep (spec §3)', () => {
 			buildHostPanelRow(healthy({ status: { ok: false, code: 'publication_host.unreachable' } }))
 				.served_apis,
 		).toBeNull();
+	});
+
+	test('an UNRELEASED BUILD the agent reports is carried on the row as its marked id, and its check is a WARN that names it — never ok, never dropped as malformed', () => {
+		const marked = `${RELEASE}-unreleased`;
+		const input = withStatus({ apis: { v2: { current: marked, previous: RELEASE } } });
+		expect(buildHostPanelRow(input).apis.v2).toEqual({ current: marked, previous: RELEASE });
+		expect(checkOf(input, 'api_v2')).toEqual({
+			state: 'warn',
+			detail: `unreleased build ${marked}`,
+		});
+		// the verified id of the same version stays ok: only the mark warns
+		expect(
+			checkOf(withStatus({ apis: { v2: { current: RELEASE, previous: null } } }), 'api_v2'),
+		).toEqual({ state: 'ok', detail: RELEASE });
+		// a look-alike mark is not a release id: the value never reaches the row
+		const fake = withStatus({
+			apis: { v2: { current: `${RELEASE}-unreleasedx`, previous: null } },
+		});
+		expect(buildHostPanelRow(fake).apis.v2.current).toBeNull();
+		expect(checkOf(fake, 'api_v2')).toEqual({ state: 'warn', detail: 'malformed' });
 	});
 
 	test('no release installed warns', () => {

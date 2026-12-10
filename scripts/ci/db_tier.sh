@@ -109,6 +109,7 @@ DB_TIER_TRIPWIRES=(
 	test/unit/account_revocation_native.test.ts
 	test/unit/bulk_process_id_tripwire.test.ts
 	test/unit/client_idempotency_tripwire.test.ts
+	test/unit/client_page_globals_census.test.ts
 	test/unit/consultation_only_sections_tripwire.test.ts
 	test/unit/csv_parser_conformance_native.test.ts
 	test/unit/dbread_role_tripwire.test.ts
@@ -184,6 +185,7 @@ DB_TIER_TRIPWIRES=(
 	test/unit/identify_vision_grant_native.test.ts
 	test/unit/mcp_record_door_native.test.ts
 	test/unit/obligation_ledger_native.test.ts
+	test/unit/durable_observer_obligation_native.test.ts
 	test/unit/media_files_info_lost_update_native.test.ts
 	test/unit/duplicate_record_media_verdict_native.test.ts
 	test/unit/portal_locator_door_native.test.ts
@@ -192,6 +194,7 @@ DB_TIER_TRIPWIRES=(
 	test/unit/ontology_registry_row_native.test.ts
 	test/unit/machine_name_outcome_native.test.ts
 	test/unit/machine_name_native.test.ts
+	test/unit/ontology_node_staged_config_native.test.ts
 	test/unit/machine_name_classification_native.test.ts
 	test/unit/machine_name_rung_ratchet_native.test.ts
 	test/unit/machine_name_reconcile_native.test.ts
@@ -211,6 +214,10 @@ DB_TIER_TRIPWIRES=(
 	test/unit/ontology_model_rules_shipped_tripwire.test.ts
 	test/unit/datalist_projects_scope_native.test.ts
 	test/unit/datalist_record_filter_native.test.ts
+	test/unit/security_cache_generation_native.test.ts
+	test/unit/secret_value_never_raw_native.test.ts
+	test/unit/data_cache_generation_native.test.ts
+	test/unit/scope_records_native.test.ts
 )
 
 # ── THE STAGES ARE INDEPENDENT ───────────────────────────────────────────────

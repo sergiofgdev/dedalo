@@ -1,10 +1,12 @@
 import { describe, expect, test } from 'bun:test';
-import { chmodSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import { config } from '../src/config';
 import { ConflictError, HostActionFailedError, ValidationError } from '../src/errors';
+import { parseAccessLists } from '../src/media/web_access';
 import {
   CHILD_PATH,
+  GETFACL,
   type Exec,
   type ExecResult,
   type SpawnOptions,
@@ -16,15 +18,17 @@ import {
   WEB_CONFIGTEST_CANDIDATES,
   createExec,
   rendererExec,
-  trustExec,
+  fapolicydExec,
+  FAGENRULES,
   FAPOLICYD_CLI,
   PROVISION_PATH,
-  TRUST_COMMAND_TIMEOUT_MS,
+  FAPOLICYD_COMMAND_TIMEOUT_MS,
   exec,
   execOverrideAllowed,
   setExecForTests,
   v2ScratchUnit,
 } from '../src/exec';
+import { FAPOLICYD_PROBE_TIMEOUT_MS } from '../src/provision/exec_contract';
 import { V2_SCRATCH_TEMPLATE_SUFFIX } from '../src/provision/layout';
 import { freshScratch } from './fixtures/instance';
 
@@ -210,6 +214,57 @@ describe('the named commands', () => {
     ]);
   });
 
+  // C10: the media probe's access-list reader — the media root's chain only, no route path.
+  test('mediaAccessLists: getfacl --absolute-names --numeric on the media root chain only; any other path refused, nothing run', async () => {
+    const { spawner, calls } = recordingSpawner();
+    const root = await stateTree('ex_getfacl');
+    const media = join(root, 'media');
+    mkdirSync(media);
+    const real = realpathSync(media);
+    const x = createExec({ ...config, MEDIA_MODE: 'shared' as const, MEDIA_ROOT: media }, spawner);
+    for (const outside of ['/etc', `${real}/image`, `${real}/../etc`, 'relative']) {
+      await expect(x.mediaAccessLists(['/', outside])).rejects.toThrow("it is not a directory of the media root's chain");
+    }
+    await expect(x.mediaAccessLists([])).rejects.toThrow('no path');
+    await expect(createExec({ ...config, MEDIA_MODE: 'none' as const }, spawner).mediaAccessLists(['/'])).rejects.toThrow('no media root');
+    expect(calls).toEqual([]);
+    expect(GETFACL).toBe('/usr/bin/getfacl');
+  });
+
+  // review2 #2: both branches hermetic (the existence of getfacl injected), every tier runs them.
+  test('mediaAccessLists with getfacl installed: exactly its argv and env, the chain passed whole (hermetic)', async () => {
+    const { spawner, calls } = recordingSpawner();
+    const media = join(await stateTree('ex_getfacl_on'), 'media');
+    mkdirSync(media);
+    const real = realpathSync(media);
+    const x = createExec({ ...config, MEDIA_MODE: 'shared' as const, MEDIA_ROOT: media }, spawner, path => path === GETFACL);
+    const chain = ['/', real, `${real}/.publication/pub`];
+    expect(await x.mediaAccessLists(chain)).not.toBeNull();
+    expect(calls.map(c => c.argv)).toEqual([[GETFACL, '--absolute-names', '--numeric', '--', ...chain]]);
+    expect(calls[0]?.options.env).toEqual({ PATH: CHILD_PATH, LANG: 'C' });
+  });
+
+  test('mediaAccessLists without getfacl (no acl package): null, nothing run (hermetic)', async () => {
+    const { spawner, calls } = recordingSpawner();
+    const media = join(await stateTree('ex_getfacl_off'), 'media');
+    mkdirSync(media);
+    const x = createExec({ ...config, MEDIA_MODE: 'shared' as const, MEDIA_ROOT: media }, spawner, () => false);
+    expect([await x.mediaAccessLists(['/']), calls]).toEqual([null, []]);
+  });
+
+  // The REAL getfacl: REQUIRED on Linux (owner ruling 2026-12-06 #3: ci/Dockerfile installs acl),
+  // a missing binary is red, never a skip. Skipped only off Linux (the macOS desk has no getfacl).
+  test.if(process.platform === 'linux')('mediaAccessLists runs the REAL getfacl and its output parses for every level (Linux: the acl package is required)', async () => {
+    expect(existsSync(GETFACL), `${GETFACL} missing: the acl package is required on Linux (ci/Dockerfile)`).toBe(true);
+    const media = join(await stateTree('ex_getfacl_real'), 'media');
+    mkdirSync(media);
+    const real = realpathSync(media);
+    const x = createExec({ ...config, MEDIA_MODE: 'shared' as const, MEDIA_ROOT: media });
+    const answered = await x.mediaAccessLists(['/', real]);
+    expect(answered?.code).toBe(0);
+    expect([...parseAccessLists(answered?.stdout ?? '').keys()]).toEqual(['/', real]);
+  });
+
   test('apache configtest runs the configured candidate: apache2ctl (Debian/Ubuntu) or apachectl (RHEL)', async () => {
     for (const bin of ['/usr/sbin/apache2ctl', '/usr/sbin/apachectl']) {
       const { spawner, calls } = recordingSpawner();
@@ -260,6 +315,36 @@ describe('the named commands', () => {
     symlinkSync(join(v2, 'staging', STAGED), join(v2, 'releases', '7.0.4_bbbbbbb'));
     await expect(x.v2ScratchBoot(join(v2, 'releases', '7.0.4_bbbbbbb'), 3200)).rejects.toBeInstanceOf(ValidationError);
     expect(calls).toEqual([]);
+  });
+
+  test('RCX-267 v2ScratchStopOrphans: lists this instance\'s scratch units (unprivileged) and stops exactly those', async () => {
+    const calls: string[][] = [];
+    const listing = [
+      'dedalo-v2-test-scratch@3200.service loaded active running Dédalo v2 scratch',
+      'dedalo-v2-test-scratch@41234.service loaded failed failed Dédalo v2 scratch',
+      'dedalo-v2-other-scratch@3300.service loaded active running another instance',
+      'dedalo-v2-test-scratch@x.service loaded active running not a port',
+      '',
+    ].join('\n');
+    const spawner = {
+      async run(argv: readonly string[]) {
+        calls.push([...argv]);
+        return { code: 0, stdout: argv[1] === 'list-units' ? listing : '', stderr: '' };
+      },
+    };
+    const x = createExec({ ...config, V2_UNIT: 'dedalo-v2-test' }, spawner);
+    expect(await x.v2ScratchStopOrphans()).toEqual(['dedalo-v2-test-scratch@3200.service', 'dedalo-v2-test-scratch@41234.service']);
+    expect(calls).toEqual([
+      [SYSTEMCTL, 'list-units', '--all', '--plain', '--no-legend', 'dedalo-v2-test-scratch@*.service'],
+      [SYSTEMCTL, 'stop', 'dedalo-v2-test-scratch@3200.service'],
+      [SYSTEMCTL, 'stop', 'dedalo-v2-test-scratch@41234.service'],
+    ]);
+    const failing = createExec({ ...config, V2_UNIT: 'dedalo-v2-test' }, {
+      async run(argv: readonly string[]) {
+        return argv[1] === 'list-units' ? { code: 0, stdout: listing, stderr: '' } : { code: 1, stdout: '', stderr: 'denied' };
+      },
+    });
+    await expect(failing.v2ScratchStopOrphans()).rejects.toThrow(/scratch/);
   });
 
   test('v2ScratchBoot STARTS THE TEMPLATE UNIT (v2 user, polkit), never release code as the agent', async () => {
@@ -321,13 +406,14 @@ describe('the named commands', () => {
 });
 
 describe('the host-map commands (spec §13.5)', () => {
-  test('the agent set is closed: exactly these seven commands', () => {
+  test('the agent set is closed: exactly these eight commands', () => {
     expect(Object.keys(createExec(config, recordingSpawner().spawner)).sort()).toEqual([
+      'mediaAccessLists',
       'phpLint',
       'startHostMap',
-      'startTrust',
       'v2Restart',
       'v2ScratchBoot',
+      'v2ScratchStopOrphans',
       'webConfigtest',
       'webReload',
     ]);
@@ -364,48 +450,46 @@ describe('the host-map commands (spec §13.5)', () => {
   });
 });
 
-describe('the fapolicyd trust commands (owner decision 2026-10-09)', () => {
-  test('startTrust takes no argument and starts exactly THIS instance\'s trust oneshot', async () => {
-    const { spawner, calls } = recordingSpawner();
-    const x = createExec({ ...config, TRUST_UNIT: `dedalo-pubhost-trust-${config.INSTANCE}` }, spawner);
-    expect(x.startTrust.length).toBe(0);
-    await x.startTrust();
-    expect(calls.map(c => c.argv)).toEqual([[SYSTEMCTL, 'start', `dedalo-pubhost-trust-${config.INSTANCE}.service`]]);
-    expect(calls[0]?.options.env).toEqual({ PATH: CHILD_PATH, LANG: 'C' });
+describe("fapolicyd's commands (provision apply, root only — C7 campaign 2026-11-30)", () => {
+  test('the agent starts NO fapolicyd unit: the trust oneshot it once started is retired, and its door with it', () => {
+    expect(Object.keys(createExec(config, recordingSpawner().spawner))).not.toContain('startTrust');
   });
 
-  test('startTrust refuses a host without a trust unit, and any other unit name, spawning nothing', () => {
-    const { spawner, calls } = recordingSpawner();
-    expect(() => createExec({ ...config, TRUST_UNIT: undefined }, spawner).startTrust()).toThrow('has no trust unit');
-    expect(() => createExec({ ...config, TRUST_UNIT: 'nginx' }, spawner).startTrust()).toThrow('is not its name');
-    expect(() => createExec({ ...config, TRUST_UNIT: 'dedalo-pubhost-trust-other' }, spawner).startTrust()).toThrow('is not its name');
-    expect(calls).toEqual([]);
-  });
-
-  test("the root oneshot's set: is-active, --update, --dump-db — fixed argv, fixed root PATH, bounded", () => {
+  test("root's set: is-active, fagenrules --load, --update, try-restart — fixed argv, fixed root PATH, bounded, no argument from anyone", () => {
     const calls: { argv: readonly string[]; env: Readonly<Record<string, string>>; timeoutMs?: number }[] = [];
-    const t = trustExec({
+    const t = fapolicydExec({
       run(argv, options) {
         calls.push({ argv, env: options.env, ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }) });
         return { code: 0, stdout: '', stderr: '' };
       },
     });
-    expect(Object.keys(t).sort()).toEqual(['fapolicydActive', 'fapolicydDump', 'fapolicydUpdate', 'sleep']);
+    expect(Object.keys(t).sort()).toEqual(['fapolicydActive', 'fapolicydRestart', 'fapolicydRulesLoad', 'fapolicydRulesLoadBounded', 'fapolicydUpdate']);
     expect(t.fapolicydActive()).toBe(true);
+    t.fapolicydRulesLoad();
     t.fapolicydUpdate();
-    t.fapolicydDump();
-    t.sleep(1);
+    t.fapolicydRestart();
+    const bounded = calls.length;
+    t.fapolicydRulesLoadBounded();
     expect(FAPOLICYD_CLI).toBe('/usr/sbin/fapolicyd-cli');
+    expect(FAGENRULES).toBe('/usr/sbin/fagenrules');
     expect(calls.map(c => c.argv)).toEqual([
       [SYSTEMCTL, 'is-active', '--quiet', 'fapolicyd.service'],
+      [FAGENRULES, '--load'],
       [FAPOLICYD_CLI, '--update'],
-      [FAPOLICYD_CLI, '--dump-db'],
+      [SYSTEMCTL, 'try-restart', 'fapolicyd.service'],
+      [FAGENRULES, '--load'],
     ]);
     for (const c of calls) {
       expect(c.env).toEqual({ PATH: PROVISION_PATH, LC_ALL: 'C' });
-      expect(c.timeoutMs).toBe(TRUST_COMMAND_TIMEOUT_MS);
+      // init's reload before bun.install is bounded like a probe (install.sh's PROBE_S; beta9 review of 8baab869cf #1)
+      expect(c.timeoutMs).toBe(calls.indexOf(c) === bounded ? FAPOLICYD_PROBE_TIMEOUT_MS : FAPOLICYD_COMMAND_TIMEOUT_MS);
     }
-    expect([t.fapolicydActive, t.fapolicydUpdate, t.fapolicydDump].map(fn => fn.length)).toEqual([0, 0, 0]);
+    expect(FAPOLICYD_PROBE_TIMEOUT_MS).toBeLessThan(FAPOLICYD_COMMAND_TIMEOUT_MS);
+    expect([t.fapolicydActive, t.fapolicydRulesLoad, t.fapolicydUpdate, t.fapolicydRestart, t.fapolicydRulesLoadBounded].map(fn => fn.length)).toEqual([0, 0, 0, 0, 0]);
+  });
+
+  test('a daemon that is not active answers false (the exit is the answer)', () => {
+    expect(fapolicydExec({ run: () => ({ code: 3, stdout: '', stderr: '' }) }).fapolicydActive()).toBe(false);
   });
 });
 
@@ -439,8 +523,9 @@ describe('the test override', () => {
       v2Restart: async () => ({ code: 0, stdout: '', stderr: '' }),
       phpLint: async () => ({ code: 0, stdout: '', stderr: '' }),
       v2ScratchBoot: async () => ({ unit: 'stand-in', stop: async () => {} }),
+      v2ScratchStopOrphans: async () => [],
       startHostMap: async () => ({ code: 0, stdout: '', stderr: '' }),
-      startTrust: async () => ({ code: 0, stdout: '', stderr: '' }),
+      mediaAccessLists: async () => null,
     };
     const restore = setExecForTests(standIn);
     expect(exec()).toBe(standIn);

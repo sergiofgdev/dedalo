@@ -20,6 +20,7 @@ import {
   isPrivateV1Config,
   rollbackRelease,
   setInstallSeamsForTests,
+  unreadableDatabases,
 } from '../src/releases/install';
 import { apiLayout, createStaging, currentRelease } from '../src/releases/store';
 import type { ApiName } from '../src/releases/ustar';
@@ -68,12 +69,12 @@ function install(api: ApiName, releaseId: string, tree: BundleTree, sha?: string
   return installRelease({ api, releaseId, sha256: sha ?? sha256Hex(bytes), actor: 'tester', body: streamOf(bytes) });
 }
 
-async function refusal(promise: Promise<unknown>): Promise<{ status: number; reason: unknown; ext: Record<string, unknown> }> {
+async function refusal(promise: Promise<unknown>): Promise<{ status: number; reason: unknown; detail: string; ext: Record<string, unknown> }> {
   try {
     await promise;
   } catch (error) {
     const apiError = error as ApiError;
-    return { status: apiError.status, reason: apiError.extensions?.reason, ext: apiError.extensions ?? {} };
+    return { status: apiError.status, reason: apiError.extensions?.reason, detail: apiError.detail, ext: apiError.extensions ?? {} };
   }
   throw new Error('expected a refusal, the operation succeeded');
 }
@@ -238,6 +239,69 @@ describe('v2 install', () => {
     expect(await stagingEntries('v2')).toEqual([]);
   });
 
+  test("RCX-267: an agent killed mid scratch-health left its scratch running — the next install stops it BEFORE sweeping its release dir", async () => {
+    host.state.scratchHealthy.add(A);
+    host.state.liveHealthy.add(A);
+    // the interrupted install: B committed, its scratch started, the agent died before stop and record
+    const leftover = join(apiLayout('v2').releases, B);
+    await mkdir(join(leftover, 'node_modules'), { recursive: true });
+    const orphan = await host.exec.v2ScratchBoot(leftover, 39_000 + (process.pid % 1000));
+    expect([...host.state.scratchRunning.keys()]).toEqual([orphan.unit]);
+
+    await install('v2', A, V2_TREE);
+    expect(host.state.orphanStops).toEqual([{ unit: orphan.unit, dirExisted: true }]);
+    expect(host.state.scratchRunning.size).toBe(0);
+    expect(await releaseIds('v2')).toEqual([A]);
+  });
+
+  test('no unrecorded release dir: no orphan sweep is asked', async () => {
+    host.state.scratchHealthy.add(A);
+    host.state.liveHealthy.add(A);
+    await install('v2', A, V2_TREE);
+    expect(host.state.orphanStops).toEqual([]);
+  });
+
+  // C6 (Ubuntu 24.04 F1, Debian 13 F1): the database named at init did not exist. The scratch
+  // boot answered 503 naming it, then its own rate limit (429): the refusal said "last: HTTP 429".
+  test('a scratch boot that names a database it cannot read is refused as that, with the names', async () => {
+    host.state.scratchAnswer = () =>
+      Response.json({ status: 'error', databases: { web_museo: 'error', web_other: 'connected', 'bad`name': 'error' } }, { status: 503 });
+
+    const r = await refusal(install('v2', A, V2_TREE));
+    expect(r.status).toBe(422);
+    expect(r.reason).toBe('scratch_database_unreachable');
+    expect(r.ext.databases).toEqual(['web_museo']);
+    expect(r.detail).toContain('web_museo');
+    expect(r.detail).not.toContain('bad`name');
+    expect(currentRelease('v2')).toBeNull();
+    expect(await releaseIds('v2')).toEqual([]);
+  });
+
+  test("the release's own rate limit never replaces the answer that says why it is unhealthy", async () => {
+    host.state.scratchAnswer = (request) =>
+      request <= 2 ? Response.json({ status: 'error', databases: { web_museo: 'error' } }, { status: 503 }) : new Response(null, { status: 429 });
+
+    const r = await refusal(install('v2', A, V2_TREE));
+    expect(r.reason).toBe('scratch_database_unreachable');
+    expect(r.detail).toContain('last: HTTP 503; then its own rate limit, HTTP 429');
+  });
+
+  test('a 503 that names no database stays scratch_health_failed, and says 503 after a 429 too', async () => {
+    host.state.scratchAnswer = (request) => new Response('not json', { status: request === 1 ? 503 : 429 });
+
+    const r = await refusal(install('v2', A, V2_TREE));
+    expect(r.reason).toBe('scratch_health_failed');
+    expect(r.detail).toContain('last: HTTP 503; then its own rate limit, HTTP 429');
+  });
+
+  test('unreadableDatabases reads only names in the plain alphabet, from a JSON object', () => {
+    expect(unreadableDatabases('{"databases":{"b":"error","a":"error","c":"connected"}}')).toEqual(['a', 'b']);
+    expect(unreadableDatabases('{"databases":{"a b":"error","x\\ny":"error"}}')).toEqual([]);
+    expect(unreadableDatabases('{"databases":["a"]}')).toEqual([]);
+    expect(unreadableDatabases('null')).toEqual([]);
+    expect(unreadableDatabases('<html>')).toEqual([]);
+  });
+
   test('a healthy release is promoted, the unit restarted once, health polled', async () => {
     host.state.scratchHealthy.add(A);
     host.state.liveHealthy.add(A);
@@ -292,6 +356,57 @@ describe('the real exec confinement', () => {
     const { spawner, calls } = recordingSpawner();
     await expect(createExec(config, spawner).v2ScratchBoot(staged, 3200)).rejects.toBeInstanceOf(ValidationError);
     expect(calls).toEqual([]);
+  });
+});
+
+describe('an UNRELEASED BUILD (a work system with no verified release built it from its own tree)', () => {
+  const U = '7.0.3_aaaaaaa-unreleased';
+
+  test('is installed under its MARKED id, held and reported as that id, and audited as kind unreleased', async () => {
+    const result = await install('v1', U, V1_TREE);
+    expect(result).toEqual({ api: 'v1', from: null, to: U, reused: false, health: 'ok' });
+    expect(currentRelease('v1')).toBe(U);
+    expect(await releaseIds('v1')).toEqual([U]);
+    const last = (await readAudit()).at(-1);
+    expect(last?.action).toBe('release.install');
+    expect((last?.detail as { to: string; kind: string }).to).toBe(U);
+    expect((last?.detail as { kind: string }).kind).toBe('unreleased');
+  });
+
+  test('a verified id is audited as kind verified — the mark alone decides', async () => {
+    await install('v1', A, V1_TREE);
+    expect(((await readAudit()).at(-1)?.detail as { kind: string }).kind).toBe('verified');
+  });
+
+  test('the marked id and the verified id of the same digest are TWO releases: neither stands in for the other', async () => {
+    await install('v1', A, V1_TREE);
+    const marked = { ...V1_TREE, 'json/index.php': '<?php echo "unreleased";' };
+    await install('v1', U, marked);
+    expect(await releaseIds('v1')).toEqual([A, U].sort());
+    expect(currentRelease('v1')).toBe(U);
+    // promoting A again re-points to the VERIFIED bytes; its recorded sha is its own
+    const bytesA = makeBundle(V1_TREE);
+    const r = await refusal(
+      installRelease({ api: 'v1', releaseId: A, sha256: sha256Hex(makeBundle(marked)), actor: 'tester', body: streamOf(bytesA) }),
+    );
+    expect(r.reason).toBe('sha_mismatch');
+    expect(currentRelease('v1')).toBe(U);
+  });
+
+  test('a tampered unreleased bundle (bytes that do not hash to the declared sha256) is refused, nothing installed', async () => {
+    const r = await refusal(install('v1', U, V1_TREE, 'f'.repeat(64)));
+    expect(r.reason).toBe('sha_mismatch');
+    expect(await releaseIds('v1')).toEqual([]);
+    expect(currentRelease('v1')).toBeNull();
+  });
+
+  test('an id that only LOOKS marked is refused before anything is read', async () => {
+    for (const bad of ['7.0.3_aaaaaaa-unreleased2', '7.0.3_aaaaaaa-UNRELEASED', '7.0.3_aaaaaaa-', '7.0.3-unreleased', '7.0.3_aaaaaaa-unreleased/..']) {
+      const r = await refusal(install('v1', bad, V1_TREE));
+      expect(r.status).toBe(400);
+      expect(r.reason).toBe('release_id_invalid');
+    }
+    expect(await releaseIds('v1')).toEqual([]);
   });
 });
 

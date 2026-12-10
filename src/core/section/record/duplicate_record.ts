@@ -153,6 +153,7 @@ import {
 } from '../../relations/dataframe_slots.ts';
 import { NOLAN } from '../../relations/main_lanes.ts';
 import { assertParentLinkKeysAcyclic, type ParentKeyWrite } from '../../relations/parent.ts';
+import { assertBornParentLinksAllowed } from '../../relations/parent_link_rule.ts';
 import { currentDataLang } from '../../resolve/request_lang.ts';
 import {
 	afterRecordWrite,
@@ -163,6 +164,7 @@ import {
 } from '../../section_record/record_write.ts';
 import type { Principal } from '../../security/permissions.ts';
 import { currentRequestContext } from '../../security/request_context.ts';
+import { assertSectionInWriteScope } from '../../security/write_section_scope.ts';
 import {
 	auditDateItem,
 	auditUserLocator,
@@ -191,11 +193,182 @@ function relationKeyWrites(relation: unknown): ParentKeyWrite[] {
 	}));
 }
 
+/** The users section (DEDALO_SECTION_USERS_TIPO). */
+const USERS_SECTION_TIPO = 'dd128';
+
+/**
+ * The components that ARE one account's login identity: dd132 username, dd133
+ * password hash, dd134 recovery email. Each names ONE person — login resolves
+ * the username to exactly one record, password recovery the username or email
+ * to exactly one — so a clone carrying them would make the name ambiguous (and
+ * a deactivated source's name answerable by its active clone). The clone is a
+ * template: an administrator gives it its own identity.
+ */
+const ACCOUNT_IDENTITY_TIPOS: readonly string[] = ['dd132', 'dd133', 'dd134'];
+
+/** Step 1d's set: a USER's login identity components (dd128 only). */
+function accountIdentityTipos(sectionTipo: string): ReadonlySet<string> {
+	return new Set(sectionTipo === USERS_SECTION_TIPO ? ACCOUNT_IDENTITY_TIPOS : []);
+}
+
+/**
+ * Step 1e. THE CLONE WRITES ONLY WHAT ITS AUTHOR MAY WRITE (RCX-154,
+ * WC-2026-11-30-duplicate-writable-only). A duplicate is a write of every
+ * component it copies, so each copied component needs what a save of it needs:
+ * level 2 on the (section, component) pair for the duplicating user. The door
+ * asked only the section level — a user manager with read on dd244/dd1725 cloned
+ * a global admin and got an admin account with the admin's profile. A
+ * component the user cannot write is NOT copied (with the frames that pair to
+ * it, its media claim and its counter); the clone is a template the user
+ * completes within their own grants. Logged, never silent.
+ */
+async function unwritableCopiedTipos(
+	sectionTipo: string,
+	userId: number,
+	copied: readonly CopiedComponent[],
+): Promise<Set<string>> {
+	const { getPermissions, isFixedDataframeSlot, resolvePrincipal } = await import(
+		'../../security/permissions.ts'
+	);
+	const principal = await resolvePrincipal(userId);
+	const withheld = new Set<string>();
+	const judged = new Set<string>();
+	const judge = async (tipo: string): Promise<void> => {
+		if (judged.has(tipo)) return;
+		judged.add(tipo);
+		if ((await getPermissions(principal, sectionTipo, tipo)) < 2) withheld.add(tipo);
+	};
+	for (const component of copied) {
+		// A FIXED dataframe slot (dd560) is shared, never a child of the section:
+		// no profile names (section, dd560), so its own level is 0 for everyone but
+		// root. It is judged by its MAINS (T0-4) — EVERY main its frames name, copied
+		// or not (W5 review 3 #3: an orphan frame whose main has no copied value was
+		// never judged, so a clone carried frames of a main its author may not
+		// write). A withheld main's frames go (dropOrphanedFrames); a written
+		// main's are kept.
+		if (isFixedDataframeSlot(component.tipo)) {
+			for (const item of component.items) {
+				if (hasNamedMain(item)) await judge(item.main_component_tipo);
+			}
+			continue;
+		}
+		await judge(component.tipo);
+	}
+	return withheld;
+}
+
+/**
+ * Step 1e, the frames no main can vouch for (W5 review 4 #7). A FIXED-slot
+ * (dd560) frame is judged by the main it names (unwritableCopiedTipos); one with
+ * no string `main_component_tipo` names none, so nothing can grant it — it is
+ * NOT copied (fail closed), and logged.
+ */
+async function dropUnpairedFixedFrames(
+	label: string,
+	values: Partial<Record<MatrixJsonbColumn, unknown>>,
+	copied: CopiedComponent[],
+): Promise<void> {
+	// no relation column: no frame, and no copied relation component to follow
+	const relation = (values.relation ?? {}) as Record<string, unknown>;
+	const { isFixedDataframeSlot } = await import('../../security/permissions.ts');
+	for (const [tipo, items] of Object.entries(relation)) {
+		if (isFixedDataframeSlot(tipo)) thinUnpairedFrames(relation, tipo, items, label);
+	}
+	followRelationDrop(copied, relation);
+}
+
+/** One fixed slot: keep its frames that name a main; an emptied slot goes. */
+function thinUnpairedFrames(
+	relation: Record<string, unknown>,
+	tipo: string,
+	items: unknown,
+	label: string,
+): void {
+	if (!Array.isArray(items)) return;
+	const kept = items.filter(hasNamedMain);
+	if (kept.length === items.length) return;
+	console.info(
+		`[duplicate_record] the clone of ${label} does not carry ${items.length - kept.length} '${tipo}' frame(s) naming no main component: no grant can vouch for them`,
+	);
+	if (kept.length === 0) delete relation[tipo];
+	else relation[tipo] = kept;
+}
+
+/** Does a frame name its main by a non-empty string tipo? */
+function hasNamedMain(item: unknown): item is { main_component_tipo: string } {
+	const main = (item as { main_component_tipo?: unknown } | null)?.main_component_tipo;
+	return typeof main === 'string' && main !== '';
+}
+
+/**
+ * Drop `tipos` from every copied column, every frame that pairs to one of them
+ * (`main_component_tipo`), the copied list and the media claims (no history
+ * row, no touched key). Their inherited meta counters go in step 3a
+ * ({@link dropComponentMeta}).
+ */
+function dropCopiedComponents(
+	tipos: ReadonlySet<string>,
+	values: Partial<Record<MatrixJsonbColumn, unknown>>,
+	copied: CopiedComponent[],
+	claimed: Map<string, number>,
+): void {
+	if (tipos.size === 0) return;
+	dropKeysFromColumns(tipos, values);
+	for (const tipo of tipos) claimed.delete(tipo);
+	const kept = copied.filter((component) => !tipos.has(component.tipo));
+	copied.splice(0, copied.length, ...kept);
+	const relation = values.relation as Record<string, unknown> | null | undefined;
+	if (relation === undefined || relation === null) return;
+	dropOrphanedFrames(relation, tipos);
+	followRelationDrop(copied, relation);
+}
+
+/** Delete `tipos` from every jsonb column object of `values`. */
+function dropKeysFromColumns(
+	tipos: ReadonlySet<string>,
+	values: Partial<Record<MatrixJsonbColumn, unknown>>,
+): void {
+	for (const columnData of Object.values(values)) {
+		if (columnData === null || typeof columnData !== 'object') continue;
+		for (const tipo of tipos) delete (columnData as Record<string, unknown>)[tipo];
+	}
+}
+
+/** Remove the frames whose main is a dropped component; an emptied slot goes. */
+function dropOrphanedFrames(relation: Record<string, unknown>, mains: ReadonlySet<string>): void {
+	for (const [tipo, items] of Object.entries(relation)) {
+		if (!Array.isArray(items)) continue;
+		const kept = items.filter(
+			(item) =>
+				!mains.has(String((item as { main_component_tipo?: unknown } | null)?.main_component_tipo)),
+		);
+		if (kept.length === items.length) continue;
+		if (kept.length === 0) delete relation[tipo];
+		else relation[tipo] = kept;
+	}
+}
+
+/**
+ * Step 3a. The meta half of steps 1d/1e: copyMetaAndIndexBase starts the
+ * clone's meta from the SOURCE's whole meta column, so a dropped component's
+ * item counter would survive on a clone holding none of its values. Run after
+ * step 3 (meta is built there); `values.meta` is that fresh object.
+ */
+function dropComponentMeta(
+	tipos: ReadonlySet<string>,
+	values: Partial<Record<MatrixJsonbColumn, unknown>>,
+): void {
+	const meta = values.meta as Record<string, unknown> | undefined;
+	if (meta === undefined || meta === null || tipos.size === 0) return;
+	for (const tipo of tipos) delete meta[tipo];
+	if (Object.keys(meta).length === 0) Reflect.deleteProperty(values, 'meta');
+}
+
 /** Columns whose content is NOT copied wholesale (rebuilt or system-managed). */
 const SKIP_COPY_COLUMNS: ReadonlySet<string> = new Set(['data', 'meta', 'relation_search']);
 
 /** One copied component slice: its column, tipo, and item array. */
-interface CopiedComponent {
+export interface CopiedComponent {
 	column: MatrixJsonbColumn;
 	tipo: string;
 	items: { id?: number; lang?: string }[];
@@ -316,10 +489,38 @@ export async function duplicateSectionRecord(
 		}
 	}
 
+	// 1d. A USER's login identity is never cloned (RCD-19,
+	//     WC-2026-11-28-user-duplicate-identity): see ACCOUNT_IDENTITY_TIPOS.
+	// 1e. Nor any component its author may not write (RCX-154): see
+	//     unwritableCopiedTipos — and no fixed-slot frame without a main to judge
+	//     it by (dropUnpairedFixedFrames).
+	await dropUnpairedFixedFrames(`${sectionTipo}/${sourceSectionId}`, values, copied);
+	const withheld = await unwritableCopiedTipos(sectionTipo, userId, copied);
+	if (withheld.size > 0) {
+		console.info(
+			`[duplicate_record] the clone of ${sectionTipo}/${sourceSectionId} does not carry ${[...withheld].join(',')}: user ${userId} may not write them`,
+		);
+	}
+	const dropped = new Set([...accountIdentityTipos(sectionTipo), ...withheld]);
+	dropCopiedComponents(dropped, values, copied, claimed);
+
 	// 2. Fresh audit metadata: created AND modified stamps (stampDuplicateAudit).
 	await stampDuplicateAudit(values, sectionTipo, userId, now);
 	// 3. meta counters + the source's relation_search as the BASE (copyMetaAndIndexBase).
 	copyMetaAndIndexBase(values, source, copied);
+	// 3a. ...minus the dropped components' counters (steps 1d/1e, meta half).
+	dropComponentMeta(dropped, values);
+
+	// 3a'. THE PARENT-LINK RULE (relations/parent_link_rule.ts, RCD-21 birth
+	//     twin): the clone ADDS every parent link it copies — each must pass the
+	//     grant (level 2 on the parent's section, as the duplicating user) and
+	//     the render check, exactly as an undelete of the same image. Before 3b,
+	//     so a refusal writes nothing at all (no re-minted frame target either).
+	await assertBornParentLinksAllowed(
+		{ principal: undefined, userId },
+		{ table, sectionTipo, sectionId: sourceSectionId },
+		values as Record<string, unknown>,
+	);
 
 	// 3b. Dataframe frame targets: RE-MINT or REFUSE, before the duplicate
 	//     exists. Runs AFTER relation_search is attached so the census covers
@@ -427,7 +628,8 @@ export async function duplicateSectionRecord(
 	//    tool's name AND active flag into the registry: without this the tool
 	//    is wrong in every user's menu until restart (no TTL since the
 	//    cutover). The touched keys are every copied component tipo — a
-	//    duplicated dd128 record carries its source's dd131/dd133, and the
+	//    duplicated dd128 record carries its source's dd131 (never its
+	//    dd132/dd133/dd134 — step 1d), and the
 	//    security reaction judges them exactly as it would a save. Not
 	//    tx-wrapped here, and every obligation self-defers if a caller wraps us
 	//    in one.
@@ -668,19 +870,61 @@ function copyMetaAndIndexBase(
 	source: DuplicateSource,
 	copied: readonly CopiedComponent[],
 ): void {
-	const meta: Record<string, unknown> = {
-		...((source.columns.meta as Record<string, unknown>) ?? {}),
-	};
-	for (const component of copied) {
-		const maxId = component.items.reduce(
-			(max, item) => (typeof item.id === 'number' && item.id > max ? item.id : max),
-			0,
-		);
-		if (maxId > 0) meta[component.tipo] = [{ count: maxId }];
-	}
+	const sourceMeta = (source.columns.meta as Record<string, unknown>) ?? {};
+	const meta: Record<string, unknown> = { ...sourceMeta, ...cloneItemCounters(sourceMeta, copied) };
 	if (Object.keys(meta).length > 0) values.meta = meta;
 	if (source.columns.relation_search != null)
 		values.relation_search = source.columns.relation_search;
+}
+
+/**
+ * THE CLONE NEVER COUNTS BELOW ITS SOURCE (RCX-309, item_id_law.ts). Per copied
+ * component, the clone's item counter is the highest of: the source's own
+ * counter (it may stand far above the surviving ids after removes), the largest
+ * copied id, and the largest id_key a copied frame pairs to that component.
+ * max(copied id) alone handed a retired id to the clone's next item, and an
+ * orphaned frame copied with it re-paired to that new item.
+ */
+export function cloneItemCounters(
+	sourceMeta: Readonly<Record<string, unknown>>,
+	copied: readonly CopiedComponent[],
+): Record<string, [{ count: number }]> {
+	const counters: Record<string, [{ count: number }]> = {};
+	for (const component of copied) {
+		const count = Math.max(
+			counterOf(sourceMeta[component.tipo]),
+			largestItemId(component.items),
+			largestPairedIdKey(copied, component.tipo),
+		);
+		if (count > 0) counters[component.tipo] = [{ count }];
+	}
+	return counters;
+}
+
+/** A stored `meta.<tipo>` counter (`[{count: N}]`), 0 when absent or malformed. */
+function counterOf(entry: unknown): number {
+	const count = Array.isArray(entry) ? Number((entry[0] as { count?: unknown } | null)?.count) : 0;
+	return Number.isSafeInteger(count) && count > 0 ? count : 0;
+}
+
+function largestItemId(items: readonly { id?: unknown }[]): number {
+	return items.reduce<number>((max, item) => {
+		const id = Number(item?.id);
+		return Number.isSafeInteger(id) && id > max ? id : max;
+	}, 0);
+}
+
+/** The largest `id_key` any copied frame (dd490) pairs to the main `mainTipo`. */
+function largestPairedIdKey(copied: readonly CopiedComponent[], mainTipo: string): number {
+	let max = 0;
+	for (const component of copied) {
+		for (const item of component.items as Record<string, unknown>[]) {
+			if (item?.main_component_tipo !== mainTipo) continue;
+			const idKey = Number(item.id_key);
+			if (Number.isSafeInteger(idKey) && idKey > max) max = idKey;
+		}
+	}
+	return max;
 }
 
 /**
@@ -1016,6 +1260,12 @@ async function assertFrameTargetDuplicable(
 			sectionId,
 		);
 	}
+	// THE WRITE-SECTION SCOPE (RCD-30 review, WC-2026-11-28-write-scope-duplicate-frames):
+	// the re-mint BIRTHS a record in the frame target's section, a section no
+	// duplicate request names, so an agent/MCP write allowlist [host] would
+	// otherwise mint rows outside it. Pre-flight like the grant below (every
+	// target before the first mint); outside a scope it is a no-op.
+	assertSectionInWriteScope(target.sectionTipo, 'duplicateSectionRecord.remint');
 	// THE WRITE GRANT ON THE TARGET SECTION. The duplicate doors ask
 	// `getSectionPermissions(principal, sectionTipo) >= 2` on the HOST section
 	// and nothing else (api/handlers/dd_core_api.ts, ai/mcp/tools/fields_write.ts)

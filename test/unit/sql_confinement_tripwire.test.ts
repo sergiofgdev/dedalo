@@ -57,7 +57,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { DdOntologyNode } from '../../src/core/db/dd_ontology.ts';
 import { deleteTldNodes, upsertDdOntologyNode } from '../../src/core/db/dd_ontology.ts';
-import { MATRIX_JSONB_COLUMNS } from '../../src/core/db/matrix.ts';
+import { MATRIX_JSONB_COLUMNS, MATRIX_TABLE_ALLOWLIST } from '../../src/core/db/matrix.ts';
 import {
 	clearOntologyCaches,
 	compareSiblingOrder,
@@ -374,20 +374,20 @@ const T2_DML_OUTSIDE_WRITER: Readonly<Record<string, { writes: number; reason: s
 			'consolidate_table: renumbers the PRIMARY KEY `id` of a whole table (UPDATE … SET id = …), a maintenance shape no record door has — the jsonb columns are untouched.',
 	},
 	'src/core/diffusion_bridge/diffusion_delete.ts': {
-		writes: 4,
+		writes: 5,
 		reason:
-			'activityTable() may resolve to a dedalo_ts_test_* SEAM table that assertMatrixTable refuses by design; all four statements (the dd1758 INSERT, the retention DELETE of SETTLED rows only, the pending→unpublished flip, the PUB-02 retry stamp) are ::text::jsonb / in-SQL jsonb_set (no JS-side read-modify-write).',
+			'activityTable() may resolve to a dedalo_ts_test_* SEAM table that assertMatrixTable refuses by design; all five statements (the dd1758 INSERT, the publication run superseding the owed rows of what it just republished — W7 review 2 #1, the retention DELETE of SETTLED rows only, the pending→unpublished flip, the PUB-02 retry stamp) are ::text::jsonb / in-SQL jsonb_set (no JS-side read-modify-write).',
 	},
 	// --- offline v6→v7 transforms (the engine is not serving) ---------------
 	'src/core/update/transform/lang.ts': {
 		writes: 2,
 		reason:
-			'v6→v7 lang rewrite over EVERY row of a table (matrix_time_machine + `${table}`): a whole-column transform run offline by the update engine, not a record write.',
+			'move_lang: an in-SQL jsonb relabel of ONE component’s v7 items (`${table}`), keyset-paged and locked FOR NO KEY UPDATE in the statement itself, and the matrix_time_machine relabel bound to the addresses that page returned (RCX-149, W9 review); each moved row then runs the record chokepoint’s afterRecordWrite (cache, RAG, observer obligations). No JS read-modify-write.',
 	},
 	'src/core/update/transform/locators.ts': {
 		writes: 3,
 		reason:
-			"v6→v7 locator rewrite: whole-table UPDATEs (matrix_time_machine + `${table}`) inside one transaction, offline; the counter INSERT is the counter gate's.",
+			"locator move: the section's own rows moved by keyset-paged in-SQL UPDATEs (each moved row then a death + birth through afterRecordWrite), then the referencing locators rebased over keyset pages read FOR NO KEY UPDATE (W9 review S2-1: it runs on the serving engine) and written back per row (each a keys write through afterRecordWrite), in the file's transaction; the counter INSERT is the counter gate's.",
 	},
 	'src/core/update/transform/portalize.ts': {
 		writes: 1,
@@ -509,9 +509,9 @@ const T2_PSQL_WRITE_CHANNEL: Readonly<Record<string, { writes: number; reason: s
 			'install-time root password on matrix_users, over the just-persisted connection descriptor (the pool is not bound to it yet); the jsonb is built SERVER-SIDE (jsonb_build_array/object) from a regex-validated argon2 literal shipped on stdin — no encoding hop.',
 	},
 	'src/core/install/hierarchy_import.ts': {
-		writes: 2,
+		writes: 3,
 		reason:
-			"`\\copy matrix_hierarchy FROM STDIN` of a shipped .copy.gz (COPY text is the table's own dump format), the scoped REPLACE pre-DELETE, and the GREATEST counter upsert (counter gate law).",
+			"`\\copy matrix_hierarchy FROM STDIN` of a shipped .copy.gz (COPY text is the table's own dump format), the scoped REPLACE pre-DELETE, the reset's AUDIT — one matrix_time_machine delete row per record that DELETE removed, in the same statement and transaction (resetDeleteSql, RCX-240; the image built server-side with jsonb_build_object, no encoding hop) — and the GREATEST counter upsert (counter gate law). Not counted here (not a matrix table): the unit's epoch upsert on dedalo_ts_record_generation for every term its COPY (re-)created at an address with history, import AND reset (rebornEpochSql, W8b #1/#2, W8b r3 #2), whose text is record_generation.ts openEpochsIfRebornSql — the one statement openEpochIfReborn also runs.",
 	},
 	'src/core/ontology/data_io_import.ts': {
 		writes: 8,
@@ -616,8 +616,6 @@ const T2_BOUND_JSONB_UPDATE = new RegExp(
 const T2_UNLOCKED_RMW_EXEMPT: Readonly<Record<string, string>> = {
 	'src/core/area_maintenance/user_stats.ts':
 		'T4 owner of matrix_stats: the unlocked SELECTs are the report pages; the UPDATE merges values built from the REQUEST (`|| jsonb_build_object`), never from a read-back row.',
-	'src/core/update/transform/locators.ts':
-		'offline v6→v7 transform, single writer while it runs: reads a page of rows, rewrites their locators, writes the page back.',
 	'scripts/migrate_section_id_locators.ts':
 		'the rewrite pair is LOCKED (SELECT … FOR UPDATE at the row, inside withTransaction); the unlocked SELECTs are the candidate census and the post-verify count.',
 };
@@ -649,6 +647,12 @@ describe('T2 — matrix DML confinement (one writer per table family)', () => {
 		expect(matrixWrite).toContain('export async function appendMatrixKeyItems');
 		expect(matrixWrite).toContain('export async function insertMatrixRowSequenceId');
 		expect(matrixWrite).toContain('export async function appendMatrixUpdateRow');
+	});
+
+	test('the identifier allowlist is frozen: nothing in the process can widen it at run time', () => {
+		expect(Object.isFrozen(MATRIX_TABLE_ALLOWLIST)).toBe(true);
+		expect(() => (MATRIX_TABLE_ALLOWLIST as string[]).push('matrix_planted')).toThrow();
+		expect(MATRIX_TABLE_ALLOWLIST).not.toContain('matrix_planted');
 	});
 
 	test('each writer home writes ONLY its own family', () => {
@@ -704,6 +708,49 @@ describe('T2 — matrix DML confinement (one writer per table family)', () => {
 		// Anti-vacuity: the census found the enumerated files (a scanner that
 		// sees nothing would pass a list-only test).
 		expect(counts.size).toBeGreaterThanOrEqual(Object.keys(T2_DML_OUTSIDE_WRITER).length);
+	});
+
+	/**
+	 * RCD-24 (fifth review #2): a module that issues its OWN matrix DML over a set of
+	 * tables holds no table capability, so it may never walk MATRIX_TABLE_ALLOWLIST —
+	 * that list holds the capability-guarded tables (matrix_pending_task) a raw
+	 * rewrite would take out of their owner's reach. It walks
+	 * BULK_WRITABLE_MATRIX_TABLES (db/matrix.ts) instead.
+	 */
+	const namesFullAllowlist = (code: string): boolean =>
+		/(?<![\w$])MATRIX_TABLE_ALLOWLIST(?![\w$])/.test(stripComments(code));
+	test('no raw-DML module walks MATRIX_TABLE_ALLOWLIST (the guarded tables are not theirs to rewrite)', () => {
+		const rawWriters = [
+			...Object.keys(T2_DML_OUTSIDE_WRITER),
+			...Object.keys(T2_PSQL_WRITE_CHANNEL),
+			...Object.keys(T2_UNRESOLVED_OWNER_TARGETS),
+		];
+		const violations = rawWriters.filter(
+			(file) => existsSync(join(REPO_ROOT, file)) && namesFullAllowlist(read(file)),
+		);
+		expect(
+			violations,
+			`walk BULK_WRITABLE_MATRIX_TABLES, never MATRIX_TABLE_ALLOWLIST: ${violations.join(', ')}`,
+		).toEqual([]);
+		// FLOOR: the walks this rule exists for are enumerated raw writers that walk the bulk list
+		for (const file of [
+			'src/core/update/transform/lang.ts',
+			'src/core/update/transform/locators.ts',
+			'src/core/update/transform/tipos.ts',
+			'src/core/update/transform/tables.ts',
+			'scripts/migrate_section_id_locators.ts',
+		]) {
+			expect(rawWriters, `${file} left the raw-writer lists`).toContain(file);
+			// comments stripped: a mention in a comment is not a walk
+			expect(stripComments(read(file)), file).toMatch(
+				/(?<![\w$])BULK_WRITABLE_MATRIX_TABLES(?![\w$])/,
+			);
+		}
+		// planted: an aliased import still spells it; a comment does not count
+		expect(
+			namesFullAllowlist("import { MATRIX_TABLE_ALLOWLIST as all } from '../../db/matrix.ts';"),
+		).toBe(true);
+		expect(namesFullAllowlist('// MATRIX_TABLE_ALLOWLIST is not ours\nconst x = 1;')).toBe(false);
 	});
 
 	test('the enumerated lists stay honest (staleness self-test: shrink-only, exact, owners are T4 owners)', () => {
@@ -919,6 +966,27 @@ describe('T2 — matrix DML confinement (one writer per table family)', () => {
 			),
 		).toBe('dedalo_test_marker');
 		expect(dmlSitesOf('src/core/section/locks.ts')).toEqual([]);
+		// RCD-24: raw DML on matrix_pending_task outside a writer home is a site — a literal
+		// target, and the store's own constant (resolved one import hop) both name it; the
+		// matrix_write doors refuse it at run time without the store's capability
+		// (durable_observer_obligation_native K), this is the raw-SQL half
+		expect(
+			dmlSitesOf('src/zz_planted.ts', [
+				{ text: 'DELETE FROM matrix_pending_task WHERE true', line: 1 },
+			]).map((site) => site.table),
+		).toEqual(['matrix_pending_task']);
+		expect(
+			resolveInterpolatedIdentifier(
+				'src/core/section_record/pending_task_store.ts',
+				'PENDING_TASK_TABLE',
+			),
+		).toBe('matrix_pending_task');
+		expect(
+			dmlSitesOf('src/zz_planted.ts', [
+				{ text: 'UPDATE "${PENDING_TASK_TABLE}" SET misc = NULL', line: 1 },
+			]),
+			'an unresolved interpolated target is still a site (fail-closed)',
+		).toHaveLength(1);
 		// Non-matrix literal targets are never sites.
 		expect(dmlSitesOf('src/zz_planted.ts', [{ text: 'DELETE FROM dedalo_ts_x', line: 1 }])).toEqual(
 			[],

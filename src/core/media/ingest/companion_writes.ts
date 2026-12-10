@@ -49,10 +49,16 @@ import { currentDataLang } from '../../resolve/request_lang.ts';
 import { secondsToTc } from '../../resolve/tr_marks.ts';
 import { saveComponentData } from '../../section/record/save_component.ts';
 import { resolvePrincipal } from '../../security/permissions.ts';
-import { authorizeRecordAccess, type RecordGrant } from '../../security/write_door.ts';
+import {
+	authorizeRecordAccess,
+	isRecordDoorRefusal,
+	type RecordGrant,
+} from '../../security/write_door.ts';
+import { withAvComponentClaim } from '../av_component_claim.ts';
 import { probeFormat } from '../engine/ffmpeg.ts';
+import { assertJobHold } from '../job_scope.ts';
 import { resolveMediaPathOptions } from '../ontology_path.ts';
-import { absoluteFromRelative, buildMediaLocation } from '../path.ts';
+import { absoluteFromRelative, buildMediaLocation, type MediaPathOptions } from '../path.ts';
 
 /** The sibling components an upload writes to, or null where none is declared. */
 export interface MediaCompanionTargets {
@@ -230,24 +236,55 @@ function locateFromFilesInfo(
 	}
 }
 
+/** A stored item's lang as its media identity names it (repair.ts's rule), or null. */
+function itemLangOf(item: unknown): string | null {
+	const lang = (item as { lang?: unknown } | null | undefined)?.lang;
+	return typeof lang === 'string' ? lang : null;
+}
+
 /**
- * The absolute path of a stored media record's DEFAULT-QUALITY file, or null
- * when none is on this server (PHP component_av::get_duration's file). The
- * stored files_info entry locates it first, the deterministic grammar location
- * is the fallback. READ-ONLY: nothing is created, nothing written.
+ * WHICH LANG's default-quality file a locate measures — and so the lang a claim
+ * over that measurement must name (B4-Q2 review). Untranslatable: null, the
+ * component's one slot. Translatable: the first stored item's lang when its
+ * files_info locates the file (the locate's first source), else the request's
+ * data lang (the grammar fallback). A translatable item with no lang names no
+ * slot and is never a source.
  */
-export async function locateDefaultQualityFile(target: StoredMediaTarget): Promise<string | null> {
-	const model = await getModelByTipo(target.componentTipo);
-	const spec = model === null ? null : mediaTypeOf(model);
-	if (spec === null) return null;
-	const pathOpts = await resolveMediaPathOptions(
-		target.componentTipo,
-		target.sectionTipo,
-		target.sectionId,
-	);
-	const stored = locateFromFilesInfo(target.items, spec.defaultQuality, pathOpts.mediaRoot);
+async function measuredLangOf(
+	target: StoredMediaTarget,
+	translatable: boolean,
+	quality: string,
+	mediaRoot: string | undefined,
+): Promise<string | null> {
+	if (!translatable) return null;
+	const first = target.items?.[0];
+	const firstLang = itemLangOf(first);
+	if (firstLang !== null && locateFromFilesInfo([first], quality, mediaRoot) !== null) {
+		return firstLang;
+	}
+	return currentDataLang();
+}
+
+/**
+ * The absolute path of a stored media record's DEFAULT-QUALITY file IN `lang`,
+ * or null when none is on this server. The stored files_info of that lang's
+ * item locates it first (translatable: the first item carrying `lang`;
+ * untranslatable: the first item), the deterministic grammar location in that
+ * lang is the fallback — so the bytes found are ALWAYS `lang`'s, never another
+ * lang's (the claim taken over a measurement covers exactly them). READ-ONLY.
+ */
+async function locateDefaultQualityFileIn(
+	target: StoredMediaTarget,
+	spec: NonNullable<ReturnType<typeof mediaTypeOf>>,
+	translatable: boolean,
+	lang: string | null,
+	pathOpts: MediaPathOptions,
+): Promise<string | null> {
+	const items = translatable
+		? (target.items ?? []).filter((item) => itemLangOf(item) === lang)
+		: target.items;
+	const stored = locateFromFilesInfo(items, spec.defaultQuality, pathOpts.mediaRoot);
 	if (stored !== null) return stored;
-	const lang = (await getTranslatableByTipo(target.componentTipo)) ? currentDataLang() : null;
 	const location = buildMediaLocation(
 		spec,
 		{
@@ -261,6 +298,27 @@ export async function locateDefaultQualityFile(target: StoredMediaTarget): Promi
 		pathOpts,
 	);
 	return existsSync(location.absolutePath) ? location.absolutePath : null;
+}
+
+/**
+ * The absolute path of a stored media record's DEFAULT-QUALITY file, or null
+ * when none is on this server (PHP component_av::get_duration's file). The
+ * stored files_info entry locates it first, the deterministic grammar location
+ * is the fallback (measuredLangOf names the lang). READ-ONLY: nothing is
+ * created, nothing written.
+ */
+export async function locateDefaultQualityFile(target: StoredMediaTarget): Promise<string | null> {
+	const model = await getModelByTipo(target.componentTipo);
+	const spec = model === null ? null : mediaTypeOf(model);
+	if (spec === null) return null;
+	const pathOpts = await resolveMediaPathOptions(
+		target.componentTipo,
+		target.sectionTipo,
+		target.sectionId,
+	);
+	const translatable = await getTranslatableByTipo(target.componentTipo);
+	const lang = await measuredLangOf(target, translatable, spec.defaultQuality, pathOpts.mediaRoot);
+	return await locateDefaultQualityFileIn(target, spec, translatable, lang, pathOpts);
 }
 
 /**
@@ -330,26 +388,83 @@ function rememberMeasurement(stamp: string, pending: Promise<string | null>): vo
  * posture); an empty array = written, or nothing declared. No file on this
  * server = nothing to measure: nothing written, nothing reported (the files_info
  * refresh already states the absence).
+ *
+ * UNDER THE AV COMPONENT CLAIM (owner ruling B4-Q2, 2026-11-27): locate +
+ * measure + write run as ONE body holding the component (av_component_claim.ts),
+ * so the value written is always a measurement of the bytes present while no
+ * upload, build or other av operation can replace them. A component another
+ * holder owns writes NOTHING (one message); a claim another instance reclaimed
+ * while ffprobe ran publishes nothing (assertJobHold, right before the save).
+ * The write OVERWRITES — file truth, not fill-empty; the prior value stays in
+ * Time Machine (a bulk revert restores it). The claim is taken HERE, at the
+ * operation's entry, never in writeDuration: the ingest runs that shared core
+ * under its own upload claim and would refuse itself.
  */
 export async function rewriteDurationCompanion(
 	target: StoredMediaTarget & { userId: number; bulkProcessId?: number | null },
 ): Promise<string[]> {
 	const { durationTipo } = await resolveMediaCompanionTargets(target.componentTipo);
 	if (durationTipo === null) return [];
-	const file = await locateDefaultQualityFile(target);
-	if (file === null) return [];
-	return await writeDuration(
-		{
-			componentTipo: target.componentTipo,
-			sectionTipo: target.sectionTipo,
-			sectionId: target.sectionId,
-			userId: target.userId,
-			originalFileName: '',
-			mediaFilePath: file,
-			bulkProcessId: target.bulkProcessId ?? null,
-		},
-		durationTipo,
+	const spec = await mediaSpecOfComponent(target.componentTipo);
+	if (spec === null) return [];
+	// The claim names the lang whose bytes are measured (B4-Q2 review): a
+	// translatable av's stored item may hold another lang than the request's,
+	// and a holder of lang A is refused only by lang A's key (jobs.ts probeKeys).
+	// Inside the claim the locate is pinned to that lang, so a file re-indexed
+	// meanwhile can never hand it another lang's bytes.
+	const pathOpts = await resolveMediaPathOptions(
+		target.componentTipo,
+		target.sectionTipo,
+		target.sectionId,
 	);
+	const translatable = await getTranslatableByTipo(target.componentTipo);
+	const lang = await measuredLangOf(target, translatable, spec.defaultQuality, pathOpts.mediaRoot);
+	const identity = {
+		componentTipo: target.componentTipo,
+		sectionTipo: target.sectionTipo,
+		sectionId: target.sectionId,
+		lang,
+	};
+	try {
+		return await withAvComponentClaim(spec, identity, 'duration', async () => {
+			const file = await locateDefaultQualityFileIn(target, spec, translatable, lang, pathOpts);
+			if (file === null) return [];
+			const measured = await measureDuration(file);
+			if (typeof measured === 'string') {
+				return [`target_duration '${durationTipo}': ${measured} — nothing was written`];
+			}
+			assertJobHold(); // the publication re-check: a lost claim writes nothing
+			return await saveCompanionValue(
+				{
+					componentTipo: target.componentTipo,
+					sectionTipo: target.sectionTipo,
+					sectionId: target.sectionId,
+					userId: target.userId,
+					originalFileName: '',
+					mediaFilePath: file,
+					bulkProcessId: target.bulkProcessId ?? null,
+				},
+				durationTipo,
+				secondsToTc(measured),
+				'target_duration',
+			);
+		});
+	} catch (error) {
+		if (isDedaloError(error) && error.code === 'media.build_running') {
+			return [
+				`target_duration '${durationTipo}': a build or another operation holds the av component — nothing was written`,
+			];
+		}
+		throw error;
+	}
+}
+
+/** The media type spec of a component's model (null = no node / not a media model). */
+async function mediaSpecOfComponent(
+	componentTipo: string,
+): Promise<ReturnType<typeof mediaTypeOf>> {
+	const model = await getModelByTipo(componentTipo);
+	return model === null ? null : mediaTypeOf(model);
 }
 
 /**
@@ -407,10 +522,7 @@ async function companionGrant(
 			{ mode: 'write', level: 2, sectionFloor: 1, door: `media_ingest.${role}` },
 		);
 	} catch (error) {
-		if (
-			isDedaloError(error) &&
-			(error.code.startsWith('perm.') || error.code === 'request.invalid')
-		) {
+		if (isRecordDoorRefusal(error)) {
 			return `${role} '${targetTipo}': not writable by the uploader (${error.code}) — nothing was written`;
 		}
 		throw error;

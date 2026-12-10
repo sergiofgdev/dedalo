@@ -17,9 +17,93 @@
  *   - the prototype is wired with the common + tool-specific lifecycle methods.
  *
  * This is the locked client template (layer 1: module-load + construct + wiring).
+ *
+ * Plus the "Assign speakers" person-tag scan (collect_person_tags): it runs
+ * tr's LINEAR `person_tag` mark, not the inline lazy regex that was O(n²) on a
+ * line of unterminated openers and froze the tab. Pinned two ways: a hostile
+ * line stays under a time bound the old regex misses (~860 ms on 190 KB), and
+ * on benign seeded texts the scan equals the old regex VERBATIM (the oracle).
  */
 
-import {tool_transcription} from '../../../tools/tool_transcription/js/tool_transcription.js'
+import {event_manager} from '../../../core/common/js/event_manager.js'
+import {ui} from '../../../core/common/js/ui.js'
+import {begin_transcription_run, confirm_replace_transcription, render_automatic_transcription, run_browser_transcription, set_lang_locked } from '../../../tools/tool_transcription/js/render_tool_transcription.js'
+import * as transcription_module from '../../../tools/tool_transcription/js/tool_transcription.js'
+
+const {tool_transcription} = transcription_module
+
+// the retired inline scan, verbatim (assign_speakers before the linear mark)
+const OLD_TAG_RE_SOURCE = /\[person-([a-z])-([0-9]{1,6})-([^-]{0,22}?)-data:(.*?):data\]/g
+
+// the retired loop, verbatim, over the oracle regex
+const old_collect = function( value ) {
+	const TAG_RE	= new RegExp(OLD_TAG_RE_SOURCE.source, OLD_TAG_RE_SOURCE.flags)
+	const found		= new Map()
+	let match
+	while ((match = TAG_RE.exec( value ))!==null) {
+		const tag = match[0]
+		let entry = found.get( tag )
+		if (!entry) {
+			entry = { tag: tag, label: match[3], data: match[4], count: 0, indexes: [] }
+			found.set( tag, entry )
+		}
+		entry.count++
+		if (entry.indexes.length<2) {
+			entry.indexes.push( match.index )
+		}
+	}
+	return found
+}
+
+// seeded benign texts (mulberry32): real tags, placeholders, near-misses
+const mulberry32 = (seed) => {
+	let state = seed >>> 0
+	return () => {
+		state = (state + 0x6d2b79f5) >>> 0
+		let t = state
+		t = Math.imul(t ^ (t >>> 15), t | 1)
+		t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+	}
+}
+const PIECES = [
+	"[person-a-1-P1-data::data]",
+	"[person-a-2-P2-data::data]",
+	"[person-a-1-Ana-data:{'section_tipo':'test3','section_id':'1'}:data]",
+	"[person-b-12-Joan Ros-data:{'section_tipo':'test3','section_id':'2'}:data]",
+	"[person-a-123456-" + 'L'.repeat(22) + "-data:x:data]",
+	"[person-a-1-" + 'L'.repeat(23) + "-data:x:data]",
+	"[person-a-1234567-X-data::data]",
+	"[person-a--X-data::data]",
+	"[person-A-1-X-data::data]",
+	"[person-a-1-a-b-data::data]",
+	"[person-a-1--data::data]",
+	"[person-a-1-X-data:a]b:data]",
+	"[person-a-1-X-data:",
+	":data]",
+	"[TC_00:01:02.500_TC]",
+	"<p>",
+	"</p>",
+	" texto ",
+	"-",
+	"[",
+	"]",
+	"\n",
+]
+const seeded_texts = (seed, count) => {
+	const random = mulberry32(seed)
+	const texts = []
+	for (let i = 0; i < count; i++) {
+		let text = ''
+		const pieces = 1 + Math.floor(random() * 14)
+		for (let j = 0; j < pieces; j++) {
+			text += PIECES[Math.floor(random() * PIECES.length)]
+		}
+		texts.push(text)
+	}
+	return texts
+}
+const as_rows = (found) => [...found.values()].map( e => [e.tag, e.label, e.data, e.count, ...e.indexes] )
 
 
 
@@ -68,6 +152,342 @@ describe('TOOL_TRANSCRIPTION CLIENT TEST', function() {
 		assert.equal(typeof tool_transcription.prototype.automatic_transcription, 'function', 'expected automatic_transcription defined')
 		assert.equal(typeof tool_transcription.prototype.automatic_transcription_server, 'function', 'expected automatic_transcription_server defined')
 		assert.equal(typeof tool_transcription.prototype.check_server_transcriber_status, 'function', 'expected check_server_transcriber_status defined')
+	})
+
+	it('collect_person_tags equals the retired regex on benign seeded texts', function() {
+		const collect = transcription_module.collect_person_tags
+		assert.equal(typeof collect, 'function', 'expected collect_person_tags exported')
+		let matched = 0
+		for (const text of seeded_texts(20261128, 3000)) {
+			const expected = as_rows(old_collect(text))
+			assert.deepEqual(as_rows(collect(text)), expected, `scan differs on ${JSON.stringify(text)}`)
+			matched += expected.length
+		}
+		// a dead scan (nothing ever matched) must not pass as "equal"
+		assert.isAbove(matched, 1000, 'expected the seeded texts to carry real tags')
+	})
+
+	it('"Assign speakers" scan is linear on a line of unterminated person openers', async function() {
+		const BOUND_MS	= 300
+		const hostile	= '[person-a-1-x-data:'.repeat(10000) // 190 KB, no closer
+		const self		= { transcription_component: { data: { tags_persons: [], entries: [] } } }
+		const start		= performance.now()
+		const result	= await tool_transcription.prototype.assign_speakers.call(self, { value: hostile })
+		const elapsed	= performance.now() - start
+		assert.strictEqual(result, false, 'no tag closes: nothing to offer')
+		assert.isBelow(elapsed, BOUND_MS, `assign_speakers took ${Math.round(elapsed)} ms on ${hostile.length} chars`)
+	})
+
+	describe('RCX-038: speaker bindings apply in ONE pass', function() {
+
+		const ANA	= "[person-a-1-Ana-data:{'section_tipo':'test3','section_id':'1'}:data]"
+		const JUAN	= "[person-a-2-Juan-data:{'section_tipo':'test3','section_id':'2'}:data]"
+		const P1	= '[person-a-1-P1-data::data]'
+		const {apply_speaker_bindings} = transcription_module
+
+		it('a swap keeps two people (the chained split/join gave both turns to one)', function() {
+			const text = `<p>${ANA} hola</p><p>${JUAN} adiós</p>`
+			const out = apply_speaker_bindings(text, [{from: ANA, to: JUAN}, {from: JUAN, to: ANA}])
+			assert.equal(out, `<p>${JUAN} hola</p><p>${ANA} adiós</p>`)
+		})
+
+		it('a placeholder bound onto a tag another row moves is not moved again', function() {
+			const text = `${P1} uno ${ANA} dos`
+			const out = apply_speaker_bindings(text, [{from: P1, to: ANA}, {from: ANA, to: JUAN}])
+			assert.equal(out, `${ANA} uno ${JUAN} dos`)
+		})
+
+		it('replaces every occurrence, leaves other text, and treats $ literally', function() {
+			const to = "[person-a-3-$&$1-data::data]"
+			const out = apply_speaker_bindings(`${P1} a ${P1} b ${ANA}`, [{from: P1, to}])
+			assert.equal(out, `${to} a ${to} b ${ANA}`)
+		})
+
+		it('no bindings returns the text unchanged', function() {
+			assert.equal(apply_speaker_bindings('x', []), 'x')
+		})
+	})
+
+	describe('RCX-037: a run saves into the language it transcribed, and asks first', function() {
+
+		const make = (lang, entries) => {
+			const instance = new tool_transcription()
+			const calls = []
+			instance.transcription_component = {
+				lang	: lang,
+				data	: { entries },
+				change_value : (options) => { calls.push(options); return Promise.resolve(true) }
+			}
+			return { instance, calls }
+		}
+
+		it('save_transcription refuses when the shown language is not the run language', async function() {
+			const { instance, calls } = make('lg-eng', [])
+			let error = null
+			try { await instance.save_transcription('<p>x</p>', 'lg-spa') } catch (e) { error = e }
+			assert.ok(error instanceof Error, 'rejects with the reason')
+			assert.equal(calls.length, 0, 'nothing written')
+		})
+
+		it('save_transcription writes item 1 of the run language when it is shown', async function() {
+			const { instance, calls } = make('lg-spa', [])
+			await instance.save_transcription('<p>x</p>', 'lg-spa')
+			assert.equal(calls.length, 1)
+			assert.equal(calls[0].changed_data[0].value.lang, 'lg-spa')
+			assert.equal(calls[0].changed_data[0].id, 1)
+		})
+
+		it('has_transcription_text: tags/markup/whitespace alone are not text', function() {
+			assert.equal(make('lg-spa', []).instance.has_transcription_text(), false)
+			assert.equal(make('lg-spa', [{id:1, lang:'lg-spa', value:'<p>[TC_00:00:01.000_TC] &nbsp; </p>'}]).instance.has_transcription_text(), false)
+			assert.equal(make('lg-spa', [{id:1, lang:'lg-spa', value:'<p>[TC_00:00:01.000_TC] hola</p>'}]).instance.has_transcription_text(), true)
+		})
+
+		it('set_lang_locked disables and re-enables the selector', function() {
+			const instance = new tool_transcription()
+			instance.lang_selector_node = document.createElement('select')
+			set_lang_locked(instance, true)
+			assert.equal(instance.lang_selector_node.disabled, true)
+			set_lang_locked(instance, false)
+			assert.equal(instance.lang_selector_node.disabled, false)
+			set_lang_locked(new tool_transcription(), true) // no selector: no throw
+		})
+
+		it('save_transcription refuses a call that does not state the language', async function() {
+			const { instance, calls } = make('lg-spa', [])
+			let error = null
+			try { await instance.save_transcription('<p>x</p>') } catch (e) { error = e }
+			assert.ok(error instanceof Error, 'rejects')
+			assert.equal(calls.length, 0, 'nothing written')
+		})
+
+		// the RUN (the button's browser case): lock for the run, release on
+		// settle (rejection included), save into the language transcribed
+		const run_instance = (lang, run) => {
+			const { instance, calls } = make(lang, [])
+			instance.lang_selector_node = document.createElement('select')
+			instance.automatic_transcription = run
+			return { instance, calls }
+		}
+
+		it('run: the selector is locked while the run works and released after; the save names the run language', async function() {
+			let locked_during = null
+			const { instance, calls } = run_instance('lg-spa', async () => {
+				locked_during = instance.lang_selector_node.disabled
+				return ['<p>hola</p>']
+			})
+			const seen = []
+			const { saved } = await run_browser_transcription(instance, {}, 'lg-spa', (response) => seen.push(response))
+			await saved
+			assert.equal(locked_during, true, 'locked during the run')
+			assert.equal(instance.lang_selector_node.disabled, false, 'released after')
+			assert.equal(seen.length, 1, 'before_save ran')
+			assert.equal(calls.length, 1)
+			assert.equal(calls[0].changed_data[0].value.lang, 'lg-spa')
+			assert.equal(calls[0].changed_data[0].value.value, '<p>hola</p>')
+		})
+
+		it('run: a language switch during the run writes nothing (the save rejects)', async function() {
+			const { instance, calls } = run_instance('lg-spa', async () => {
+				instance.transcription_component.lang = 'lg-eng' // the other language is shown now
+				return ['<p>hola</p>']
+			})
+			const { saved } = await run_browser_transcription(instance, {}, 'lg-spa')
+			let error = null
+			try { await saved } catch (e) { error = e }
+			assert.ok(error instanceof Error, 'the save rejected with the reason')
+			assert.equal(calls.length, 0, 'the other language was not overwritten')
+		})
+
+		it('run: a rejected run releases the selector and saves nothing', async function() {
+			const { instance, calls } = run_instance('lg-spa', async () => { throw new Error('engine died') })
+			let error = null
+			try { await run_browser_transcription(instance, {}, 'lg-spa') } catch (e) { error = e }
+			assert.ok(error instanceof Error)
+			assert.equal(instance.lang_selector_node.disabled, false, 'released on rejection')
+			assert.equal(calls.length, 0)
+		})
+
+		it('run: a run that produced nothing saves nothing', async function() {
+			const { instance, calls } = run_instance('lg-spa', async () => false)
+			const { saved } = await run_browser_transcription(instance, {}, 'lg-spa')
+			assert.equal(saved, null)
+			assert.equal(calls.length, 0)
+		})
+
+		it('confirm: asked only when the shown language has text, and its answer decides', async function() {
+			const original_confirm = ui.confirm
+			const asked = []
+			let answer = false
+			ui.confirm = (options) => { asked.push(options); return Promise.resolve(answer) }
+			try {
+				const empty = make('lg-spa', []).instance
+				empty.get_tool_label = () => null
+				assert.equal(await confirm_replace_transcription(empty), true, 'no text: go ahead')
+				assert.equal(asked.length, 0, 'no text: not asked')
+
+				const full = make('lg-spa', [{id:1, lang:'lg-spa', value:'<p>hola</p>'}]).instance
+				full.get_tool_label = () => null
+				assert.equal(await confirm_replace_transcription(full), false, 'cancelled: nothing starts')
+				assert.equal(asked.length, 1, 'text: asked')
+				answer = true
+				assert.equal(await confirm_replace_transcription(full), true, 'accepted: the run starts')
+			} finally {
+				ui.confirm = original_confirm
+			}
+		})
+
+		// THE RUN SITE (review #1): the REAL panel, the REAL button. Only the
+		// engine, the save and the server probes are stubbed.
+		const render_panel = (instance) => {
+			instance.context = {config: {transcriber_engine: {value: [{name: 'whisper', type: 'browser'}]}, transcriber_quality: false}}
+			instance.get_tool_label = () => null
+			instance.media_component = {section_tipo: 'test3', section_id: 1, id: 'w12_media', model: 'component_av'}
+			instance.get_model_sources = async () => ({ok: true, data: {}})
+			instance.get_background_job_status = async () => ({ok: true, data: null})
+			const node = render_automatic_transcription({self: instance})
+			document.body.appendChild(node)
+			return node
+		}
+		const until = async (predicate, ms=4000) => {
+			const end = Date.now() + ms
+			while (!predicate() && Date.now() < end) await new Promise(r => setTimeout(r, 20))
+		}
+
+		it('click: the real button locks the selector for the run and saves into the run language', async function() {
+			const original_confirm = ui.confirm
+			ui.confirm = () => Promise.resolve(true)
+			const { instance } = make('lg-spa', [{id:1, lang:'lg-spa', value:'<p>viejo</p>'}])
+			instance.lang_selector_node = document.createElement('select')
+			let locked_during = null
+			let runs = 0
+			instance.automatic_transcription = async () => {
+				runs++
+				locked_during = instance.lang_selector_node.disabled
+				// the shown language moves while the engine works (a refresh, a
+				// second door): the save must still name the TRANSCRIBED one
+				instance.transcription_component.lang = 'lg-eng'
+				return ['<p>hola</p>']
+			}
+			const saves = []
+			instance.save_transcription = (html, lang) => { saves.push({html, lang}); return Promise.resolve(true) }
+			const node = render_panel(instance)
+			try {
+				node.querySelector('.button_automatic_transcription').click()
+				await until(() => saves.length > 0)
+				assert.equal(runs, 1, 'the run started')
+				assert.equal(locked_during, true, 'the selector was locked while the engine worked')
+				assert.equal(instance.lang_selector_node.disabled, false, 'released after')
+				assert.deepEqual(saves.map(s => s.lang), ['lg-spa'], 'the save names the run language')
+			} finally {
+				ui.confirm = original_confirm
+				node.remove()
+			}
+		})
+
+		it('click: a declined replace question means the engine is never called', async function() {
+			const original_confirm = ui.confirm
+			let asked = 0
+			ui.confirm = () => { asked++; return Promise.resolve(false) }
+			const { instance } = make('lg-spa', [{id:1, lang:'lg-spa', value:'<p>viejo</p>'}])
+			instance.lang_selector_node = document.createElement('select')
+			let runs = 0
+			instance.automatic_transcription = async () => { runs++; return ['<p>x</p>'] }
+			instance.save_transcription = () => Promise.resolve(true)
+			const node = render_panel(instance)
+			try {
+				node.querySelector('.button_automatic_transcription').click()
+				await until(() => asked > 0)
+				await new Promise(r => setTimeout(r, 200))
+				assert.equal(asked, 1, 'asked')
+				assert.equal(runs, 0, 'declined: automatic_transcription never called')
+				assert.equal(instance.lang_selector_node.disabled, false, 'nothing locked')
+			} finally {
+				ui.confirm = original_confirm
+				node.remove()
+			}
+		})
+
+		// ASSIGN SPEAKERS (review #6): the save names the language READ when the
+		// dialog opened; a failed save is reported once
+		const P1_TAG	= '[person-a-1-P1-data::data]'
+		const ANA_TAG	= "[person-a-2-Ana-data:{'section_tipo':'test3','section_id':'1'}:data]"
+		const open_and_apply = async (instance, switch_to=null) => {
+			instance.get_tool_label = () => null
+			instance.transcription_component.tags_to_html = () => ''
+			const pending = instance.assign_speakers({
+				value	: `<p>${P1_TAG} hola</p>`,
+				persons	: [{full_name: 'Ana', tag: ANA_TAG, data: {section_tipo: 'test3', section_id: 1}}],
+				lang	: 'lg-spa'
+			})
+			if (switch_to) instance.transcription_component.lang = switch_to // the user switched the selector
+			const dialog = [...document.querySelectorAll('.transcription_speakers_map')].pop()
+			assert.ok(dialog, 'the speaker dialog opened')
+			dialog.querySelector('select').value = '0'
+			const modal = dialog.closest('dd-modal')
+			;[...(modal || document).querySelectorAll('.button_apply_speakers')].pop().click()
+			return pending
+		}
+		const notifications = () => {
+			const seen = []
+			const token = event_manager.subscribe('notification', (data) => seen.push(data))
+			return { seen, stop: () => event_manager.unsubscribe(token) }
+		}
+
+		it('assign_speakers: the binding is saved into the language it was opened on', async function() {
+			const { instance, calls } = make('lg-spa', [])
+			const changed = await open_and_apply(instance)
+			assert.equal(changed, true)
+			await until(() => calls.length > 0, 1000)
+			assert.equal(calls.length, 1)
+			assert.equal(calls[0].changed_data[0].value.lang, 'lg-spa')
+			assert.include(calls[0].changed_data[0].value.value, ANA_TAG)
+		})
+
+		it('assign_speakers: switched to another language before applying → nothing written there, ONE error notification', async function() {
+			const { instance, calls } = make('lg-spa', [])
+			const watch = notifications()
+			try {
+				await open_and_apply(instance, 'lg-eng')
+				await until(() => watch.seen.length > 0, 1000)
+				assert.equal(calls.length, 0, 'the lg-eng transcription was not overwritten')
+				assert.equal(watch.seen.length, 1, 'the failed save is reported once')
+				assert.equal(watch.seen[0].type, 'error')
+			} finally {
+				watch.stop()
+			}
+		})
+
+		it('begin: the click starts a run only past the replace question, for every engine type', async function() {
+			const original_confirm = ui.confirm
+			const asked = []
+			let answer = false
+			ui.confirm = (options) => { asked.push(options); return Promise.resolve(answer) }
+			const engines = [{name:'whisper', type:'browser'}, {name:'remote', type:'server'}]
+			try {
+				const full = make('lg-spa', [{id:1, lang:'lg-spa', value:'<p>hola</p>'}]).instance
+				full.get_tool_label = () => null
+				for (const engine_name of ['whisper', 'remote']) {
+					answer = false
+					assert.isNull(await begin_transcription_run(full, {active:true, engines, engine_name}), `${engine_name}: cancelled, no run`)
+					answer = true
+					assert.equal((await begin_transcription_run(full, {active:true, engines, engine_name}))?.name, engine_name, `${engine_name}: accepted, runs`)
+				}
+				assert.equal(asked.length, 4, 'asked on every click over text')
+
+				asked.length = 0
+				assert.isNull(await begin_transcription_run(full, {active:false, engines, engine_name:'whisper'}), 'inactive: nothing')
+				assert.isNull(await begin_transcription_run(full, {active:true, engines, engine_name:'nope'}), 'unknown engine: nothing')
+				assert.equal(asked.length, 0, 'nor is anything asked')
+
+				const empty = make('lg-spa', []).instance
+				empty.get_tool_label = () => null
+				assert.equal((await begin_transcription_run(empty, {active:true, engines, engine_name:'whisper'}))?.name, 'whisper', 'no text: runs unasked')
+				assert.equal(asked.length, 0)
+			} finally {
+				ui.confirm = original_confirm
+			}
+		})
 	})
 
 })

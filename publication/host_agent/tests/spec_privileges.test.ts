@@ -19,9 +19,9 @@
 import { describe, expect, test } from 'bun:test';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { initExec, provisionExec, trustExec } from '../src/exec';
+import { auditAttrExec, fapolicydExec, initExec, provisionExec } from '../src/exec';
 import { EXIT } from '../src/provision/cli';
-import { HOST_MAP_UNIT, MODES, PUBHOST_GROUP, TRUST_UNIT_PREFIX } from '../src/provision/layout';
+import { HOST_MAP_UNIT, MODES, PUBHOST_GROUP } from '../src/provision/layout';
 import { INIT_BASE, LOCK_WAIT_MS } from '../src/provision/lock';
 import { ARTIFACT_KINDS, ARTIFACT_VALIDATORS } from '../src/provision/render/types';
 
@@ -92,7 +92,7 @@ describe('spec §9 (provision init) states what the code is', () => {
   test('§9.4: every artifact kind and validator the table names is in the census', () => {
     const table = specSubsection(4);
     const kinds = [...table.matchAll(/^\| `([a-z0-9_]+)` \|/gm)].map(m => m[1]);
-    expect(kinds).toEqual(['web_include', 'fpm_pool', 'nginx_map_include', 'host_map_unit', 'logrotate', 'trust_unit', 'logrotate_v1']);
+    expect(kinds).toEqual(['web_include', 'fpm_pool', 'nginx_map_include', 'host_map_unit', 'logrotate', 'logrotate_v1']);
     expect(table).toContain(`${['One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight'][kinds.length - 1]} artifact kinds join`);
     for (const kind of kinds) expect(ARTIFACT_KINDS as readonly string[]).toContain(kind as string);
     for (const validator of ['web', 'fpm']) expect(ARTIFACT_VALIDATORS as readonly string[]).toContain(validator);
@@ -120,11 +120,44 @@ describe('spec §9 (provision init) states what the code is', () => {
     expect(specItem(5).replace(/\s+/g, ' ')).toContain(`\`start\` of \`${HOST_MAP_UNIT}.service\``);
   });
 
-  test('item 5 names the one polkit pair fapolicyd adds; §9.3 names the trust set and its three commands', () => {
-    expect(specItem(5).replace(/\s+/g, ' ')).toContain(`\`start\` of \`${TRUST_UNIT_PREFIX}<instance>.service\``);
+  test('item 5: fapolicyd adds NO polkit pair (the retired trust oneshot is named nowhere in it); §9.3 names its closed set and its five commands', () => {
+    const item = specItem(5).replace(/\s+/g, ' ');
+    expect(item).toContain('fapolicyd adds NO pair');
+    expect(item).not.toContain('dedalo-pubhost-trust');
     const text = specSubsection(3).replace(/\s+/g, ' ');
-    expect(Object.keys(trustExec()).filter(key => key !== 'sleep')).toHaveLength(3);
-    for (const command of ['`systemctl is-active --quiet fapolicyd.service`', '`fapolicyd-cli --update`', '`fapolicyd-cli --dump-db`']) expect(text).toContain(command);
+    expect(Object.keys(fapolicydExec())).toHaveLength(5);
+    expect(text).toContain('`fagenrules --load` bounded by `FAPOLICYD_PROBE_TIMEOUT_MS`');
+    for (const command of ['`systemctl is-active --quiet fapolicyd.service`', '`fagenrules --load`', '`fapolicyd-cli --update`', '`systemctl try-restart fapolicyd.service`']) expect(text).toContain(command);
+    expect(text).not.toContain('--dump-db');
+  });
+
+  test("§9.3 names root's audit rotation set: auditAttrExec's two keys, its four flips, its one user", () => {
+    const text = specSubsection(3).replace(/\s+/g, ' ');
+    expect(Object.keys(auditAttrExec()).sort()).toEqual(['appendOnly', 'immutable']);
+    expect(text).toContain("`auditAttrExec()`, used by `src/audit_rotate_main.ts` alone: the four flips `chattr -a|+a|-i|+i -- <absolute path>`");
+    // who can REACH the door, not who spells its call (review of f625296fa1 #5): the name anywhere
+    // (an aliased import names it), or the whole exec module — a namespace import, a star re-export,
+    // or loaded dynamically by import()/require() (review of 047266ae2d #3)
+    const EXEC = String.raw`['"\`][^'"\`]*\/exec(?:\.ts)?['"\`]`;
+    const reaches = (text: string): boolean =>
+      /\bauditAttrExec\b/.test(text) ||
+      new RegExp(String.raw`\b(?:import|export)\s+\*(?:\s+as\s+\w+)?\s+from\s+${EXEC}`).test(text) ||
+      new RegExp(String.raw`\b(?:import|require)\s*\(\s*${EXEC}`).test(text);
+    const users = [...new Bun.Glob('src/**/*.ts').scanSync(PACKAGE)].filter(file => file !== 'src/exec.ts' && reaches(readFileSync(join(PACKAGE, file), 'utf8'))).sort();
+    expect(users).toEqual(['src/audit_rotate_main.ts']);
+    for (const planted of [
+      "import { auditAttrExec as attrDoor } from './exec';\nattrDoor().appendOnly(p, false);",
+      "import * as exec from '../exec';\nexec['audit' + 'AttrExec']();",
+      'const door = deps.auditAttrExec;',
+      "const exec = await import('./exec');\nexec['audit' + 'AttrExec']();",
+      "const { [name]: door } = await import(\n  '../exec.ts');",
+      "const exec = require('./exec');",
+      'const exec = await import(`../exec`);',
+      "export * from './exec';",
+    ])
+      expect([planted, reaches(planted)]).toEqual([planted, true]);
+    expect(reaches("import { provisionExec } from './exec';")).toBe(false);
+    expect(reaches("const m = await import('./exec_contract');\nimport { x } from './executor';")).toBe(false);
   });
 });
 

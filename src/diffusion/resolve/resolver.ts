@@ -47,17 +47,19 @@ import type { Sqo } from '../../core/concepts/sqo.ts';
 import { isDataframeEntry } from '../../core/concepts/subdatum.ts';
 import type { MatrixRecord } from '../../core/db/matrix.ts';
 import { sql } from '../../core/db/postgres.ts';
+import {
+	findSectionComponentByModel,
+	isFlaggedPublishable,
+} from '../../core/diffusion_bridge/publication_flag.ts';
 import { DedaloError } from '../../core/errors/index.ts';
 import { refuseLabelNode } from '../../core/ontology/label_node_guard.ts';
 import {
-	findFirstDescendantTipoByModel,
 	getAncestorSectionTipo,
 	getColumnNameByModel,
 	getMatrixTableFromTipo,
 	getModelByTipo,
 	getNode,
 	getPropertiesByTipo,
-	getSectionRealTipo,
 	hasLangVersions,
 	tipoBelongsToSection,
 } from '../../core/ontology/resolver.ts';
@@ -80,6 +82,8 @@ import {
 	readComponentItems,
 	readStoredComponentItems,
 } from '../../core/resolve/component_data.ts';
+import { scanMarks } from '../../core/resolve/tr_mark_scan.ts';
+import { REFERENCE_SHAPE } from '../../core/resolve/tr_marks.ts';
 import {
 	findInverseReferenceLocators,
 	findInverseReferences,
@@ -140,6 +144,7 @@ import {
 	recordKey,
 } from './frontier_ledger.ts';
 import { type InfoPublicationEnv, infoPublicationAtoms } from './info_value.ts';
+import { LocatorRunMemo } from './locator_memo.ts';
 import { buildRdfRecordGraph, type RdfGraphEnv, rdfReportSentence } from './rdf_graph.ts';
 import type { RdfGraph, RdfRecordDocument } from './rdf_graph_ir.ts';
 import type { FieldIR, RecordIR, ResolvedLink } from './record_ir.ts';
@@ -311,18 +316,24 @@ export interface RunContext {
 	parentTipoCache: Map<string, string | null>;
 	/** `${section_tipo}:${section_id}` → loaded record (bounded, see loadRecords). */
 	recordCache: Map<string, MatrixRecord | null>;
-	/** `${section_tipo}:${section_id}` → per-lang term record (parents chains). */
+	/** `${section_tipo}:${section_id}` → per-lang term record (parents chains).
+	 * BOUNDED (setBoundedRunMemo, RECORD_CACHE_LIMIT — RCD-35 review): keyed per
+	 * distinct target record, so a run over hundreds of thousands of thesaurus
+	 * targets would otherwise grow it for the whole run. */
 	termCache: Map<string, Record<string, string | null> | undefined>;
-	/** `${section_tipo}:${section_id}` → ancestor chain (memoized, cycle-safe). */
+	/** `${section_tipo}:${section_id}` → ancestor chain (memoized, cycle-safe).
+	 * BOUNDED like termCache (per distinct target record). */
 	ancestorCache: Map<string, ResolvedLink[]>;
 	/** `${record}|${section_filter}|${component_filter}` → inverse-ref locators
 	 * (relation_list::get_data — every mint/type column of one coin repeats
-	 * the SAME related-mode query, so this cache is load-bearing). */
-	relationListCache: Map<string, StoredLocator[]>;
+	 * the SAME related-mode query, so this cache is load-bearing). BOUNDED in
+	 * entries AND total locators (LocatorRunMemo, RCD-35) — like the two below. */
+	relationListCache: LocatorRunMemo<StoredLocator>;
 	/** `${section_tipo}|${section_id}` → hierarchy1 root-term parent id (null = none).
 	 * RUN-SCOPED on purpose: a module-level Map would outlive an edit to the
 	 * hierarchy45 root-term portal and serve a stale parent for the process's
-	 * whole life (and trips the module-state tripwire, WS-B/DEC-13). */
+	 * whole life (and trips the module-state tripwire, WS-B/DEC-13). BOUNDED
+	 * like termCache (per distinct record). */
 	rootHierarchyParentCache: Map<string, number | null>;
 	/** `${hop_tipo}|${owner_section_tipo}` → resolved inverse-question config
 	 * (relation type + target sections). resolveIndexConfig rebuilds the FULL
@@ -335,12 +346,12 @@ export interface RunContext {
 	 * Keyed per hop tipo AND resolved filters: unlike relation_list, the query
 	 * depends on the component (a section can carry several index components
 	 * with different relation types / target scopes). */
-	relationIndexCache: Map<string, StoredLocator[]>;
+	relationIndexCache: LocatorRunMemo<StoredLocator>;
 	/** `${record}|${hop_tipo}` → computed child locators (relation_children
 	 * hops — see relationChildrenLocators). Load-bearing, not cosmetic:
 	 * getChildren sibling-orders IN PROCESS (one record read per child) when
 	 * the section_map declares a thesaurus order. */
-	relationChildrenCache: Map<string, StoredLocator[]>;
+	relationChildrenCache: LocatorRunMemo<StoredLocator>;
 	/** section_tipo → section_map thesaurus 'model' element tipo (typology). */
 	typologyElementCache: Map<string, { tipo: string; model: string } | null>;
 	/** section_tipo → dd_ontology term translations (section-label hop fn). */
@@ -542,36 +553,6 @@ function takeLedger(ctx: RunContext): RunLedgerEvent[] {
 // Ontology lookups (cached per run; per-run maps, not module state)
 // ---------------------------------------------------------------------------
 
-/**
- * First descendant component of `model` inside a section subtree — PHP
- * section::get_ar_children_tipo_by_model_name_in_section. The bounded subtree
- * walk is the canonical accessor (S2-19/T3: findFirstDescendantTipoByModel,
- * strict own-subtree mode); the virtual-section fallback stays LOCAL because
- * this module's semantics are stricter than the accessor default: chained
- * virtual sections resolve up to 3 hops and every hop validates that both the
- * virtual node and its getSectionRealTipo target are model 'section'.
- */
-async function findSectionComponentByModel(
-	sectionTipo: string,
-	model: string,
-	depth = 0,
-): Promise<string | null> {
-	const found = await findFirstDescendantTipoByModel(sectionTipo, model, {
-		virtualFallback: false,
-	});
-	if (found !== null) return found;
-	if (depth >= 3) return null;
-
-	// Virtual-section fallback through the ONE law (getSectionRealTipo: the
-	// first relation of model 'section'); this module additionally requires the
-	// virtual node itself to be a section.
-	const node = await getNode(sectionTipo);
-	if (node?.model !== 'section') return null;
-	const realTipo = await getSectionRealTipo(sectionTipo);
-	if (realTipo === sectionTipo) return null;
-	return findSectionComponentByModel(realTipo, model, depth + 1);
-}
-
 async function publicationTipoOf(ctx: RunContext, sectionTipo: string): Promise<string | null> {
 	const cached = ctx.publicationTipoCache.get(sectionTipo);
 	if (cached !== undefined) return cached;
@@ -658,30 +639,13 @@ async function loadRecords(
 // Publication gate (fail-closed)
 // ---------------------------------------------------------------------------
 
-/** PHP DEDALO_SECTION_SI_NO_TIPO / NUMERICAL_MATRIX_VALUE_YES (dd_tipos.php:83). */
-const YES_NO_SECTION_TIPO = 'dd64';
-const MATRIX_VALUE_YES = 1;
-
 /**
- * Live gate on a LOADED record (diffusion_utils::get_component_publication_
- * bool_value :105-126): publishable ⇔ first publication locator is dd64/yes.
- * Sections without a component_publication are always publishable (:80-84).
+ * Live gate on a LOADED record: the ONE flag rule (core/diffusion_bridge/
+ * publication_flag.ts — shared with the unpublish verdict, record_verdict.ts),
+ * with this run's memoized publication-component lookup.
  */
 async function isRecordPublishable(ctx: RunContext, record: MatrixRecord): Promise<boolean> {
-	const publicationTipo = await publicationTipoOf(ctx, record.section_tipo);
-	if (publicationTipo === null) return true;
-	// RAW stored locators: section_id stays union-typed (unswept string form /
-	// external remote id) — WC-2026-08-10-section-id-int-canonical.
-	const items =
-		(readComponentItems(record, publicationTipo, 'component_publication') as
-			| { section_tipo?: string; section_id?: number | string }[]
-			| null) ?? [];
-	const first = items[0];
-	return (
-		first !== undefined &&
-		first.section_tipo === YES_NO_SECTION_TIPO &&
-		Number(first.section_id) === MATRIX_VALUE_YES
-	);
+	return isFlaggedPublishable(record, await publicationTipoOf(ctx, record.section_tipo));
 }
 
 /**
@@ -744,7 +708,8 @@ async function termRecordOf(
 	sectionId: number | string,
 ): Promise<Record<string, string | null> | undefined> {
 	const key = RECORD_KEY(sectionTipo, sectionId);
-	if (ctx.termCache.has(key)) return ctx.termCache.get(key);
+	// has() first: a stored `undefined` (no term) is a hit.
+	if (ctx.termCache.has(key)) return getBoundedRunMemo(ctx.termCache, key);
 	let term: Record<string, string | null> | undefined;
 	const items = await getTermDataByLocator(
 		{ section_tipo: sectionTipo, section_id: sectionId },
@@ -773,7 +738,7 @@ async function termRecordOf(
 			for (const [lang, values] of byLang) term[lang] = values.join(', ');
 		}
 	}
-	ctx.termCache.set(key, term);
+	setBoundedRunMemo(ctx.termCache, key, term, RECORD_CACHE_LIMIT);
 	return term;
 }
 
@@ -866,7 +831,7 @@ async function typologyTermIdOf(
  */
 async function ancestorChainOf(ctx: RunContext, link: ResolvedLink): Promise<ResolvedLink[]> {
 	const selfKey = RECORD_KEY(link.sectionTipo, link.sectionId);
-	const cached = ctx.ancestorCache.get(selfKey);
+	const cached = getBoundedRunMemo(ctx.ancestorCache, selfKey);
 	if (cached !== undefined) return cached;
 
 	const nodeOf = async (sectionTipo: string, sectionId: number | string): Promise<ResolvedLink> => {
@@ -883,7 +848,7 @@ async function ancestorChainOf(ctx: RunContext, link: ResolvedLink): Promise<Res
 		if (typeof ancestor.section_tipo !== 'string' || ancestor.section_id === undefined) continue;
 		chain.push(await nodeOf(ancestor.section_tipo, ancestor.section_id));
 	}
-	ctx.ancestorCache.set(selfKey, chain);
+	setBoundedRunMemo(ctx.ancestorCache, selfKey, chain, RECORD_CACHE_LIMIT);
 	return chain;
 }
 
@@ -1129,16 +1094,6 @@ export async function resolveComponentFnAtoms(
 	}
 }
 
-/**
- * v6/v5 REFERENCE TAG PATTERN — TR::get_mark_pattern('reference', true)
- * (v7_php_frozen shared/class.TR.php :61+). Matches the IN tag and the OUT tag
- * (`\/{0,1}`) alike, which is what makes the oracle's even/odd pairing work:
- * match 0 is an in-tag, match 1 its out-tag, and so on.
- * Groups: 1 mark · 2 state letter · 3 tag id · 5 label · 6 data.
- */
-const REFERENCE_TAG_PATTERN =
-	/\[\/{0,1}(reference)-([a-z])-([0-9]{1,6})(-([^-]{0,22})-data:(.*?):data)?\]/g;
-
 /** A stored tags_reference locator: the companion portal's saved rows. */
 interface ReferenceTagLocator {
 	tag_id?: unknown;
@@ -1198,10 +1153,13 @@ async function v5ReferencesHtmlAtoms(
 
 		let value = raw;
 		if (tagsReferenceTipo !== null) {
-			const matches = [...raw.matchAll(REFERENCE_TAG_PATTERN)];
+			// TR::get_mark_pattern('reference', true): the IN tag and the OUT tag
+			// (`\/{0,1}`) alike, which is what makes the oracle's even/odd pairing
+			// work — match 0 an in-tag, match 1 its out-tag (linear scan, RCD-02b).
+			const matches = scanMarks(raw, REFERENCE_SHAPE);
 			for (let index = 0; index < matches.length; index += 2) {
 				const inMatch = matches[index];
-				const tagId = inMatch?.[3];
+				const tagId = inMatch?.id;
 				if (inMatch === undefined || tagId === undefined) continue;
 				const locator = locators.find(
 					(candidate) =>
@@ -1225,13 +1183,13 @@ async function v5ReferencesHtmlAtoms(
 				}
 				const dataString = JSON.stringify(publishedLocator).replaceAll('"', "'");
 				value = value.replace(
-					inMatch[0],
+					inMatch.mark,
 					`[reference-n-${tagId}-reference ${tagId}-data:[${dataString}]:data]`,
 				);
 				const outMatch = matches[index + 1];
-				if (outMatch?.[0].startsWith('[/reference') === true) {
+				if (outMatch?.mark.startsWith('[/reference') === true) {
 					value = value.replace(
-						outMatch[0],
+						outMatch.mark,
 						`[/reference-n-${tagId}-reference ${tagId}-data:[${dataString}]:data]`,
 					);
 				}
@@ -1669,7 +1627,7 @@ async function rootHierarchyParentId(
 	sectionId: number | string,
 ): Promise<number | null> {
 	const key = `${sectionTipo}|${sectionId}`;
-	const cached = ctx.rootHierarchyParentCache.get(key);
+	const cached = getBoundedRunMemo(ctx.rootHierarchyParentCache, key);
 	if (cached !== undefined) return cached;
 	const idInt = Number.parseInt(String(sectionId), 10);
 	const probeInt = JSON.stringify([{ section_tipo: sectionTipo, section_id: idInt }]);
@@ -1685,7 +1643,7 @@ async function rootHierarchyParentId(
 		[sectionTipo, probeInt, probeStr],
 	)) as { section_id: number }[];
 	const found = rows.length > 0 ? Number(rows[0]?.section_id) : null;
-	ctx.rootHierarchyParentCache.set(key, found);
+	setBoundedRunMemo(ctx.rootHierarchyParentCache, key, found, RECORD_CACHE_LIMIT);
 	return found;
 }
 
@@ -1754,7 +1712,7 @@ async function relationListLocators(
  * inverse index computed per read from matrix_relation_index ("who points at
  * me?"), so the stored-slice read yields [] and the field would publish NULL
  * silently. This is the SAME computed flow the read path runs
- * (readRelationIndexData, core/relations/models/relation_index.ts :310-333 —
+ * (readRelationIndexData, core/relations/models/relation_index.ts —
  * PHP class.component_relation_index.php get_data :160 /
  * search_related::get_referenced_locators :489), reusing its two engines:
  * resolveIndexConfig for the component's inverse question (relation type =
@@ -3014,11 +2972,11 @@ export async function* resolvePublication(
 		recordCache: new Map(),
 		termCache: new Map(),
 		ancestorCache: new Map(),
-		relationListCache: new Map(),
+		relationListCache: new LocatorRunMemo(),
 		rootHierarchyParentCache: new Map(),
 		relationIndexConfigCache: new Map(),
-		relationIndexCache: new Map(),
-		relationChildrenCache: new Map(),
+		relationIndexCache: new LocatorRunMemo(),
+		relationChildrenCache: new LocatorRunMemo(),
 		typologyElementCache: new Map(),
 		sectionLabelCache: new Map(),
 		geoPairCache: new Map(),

@@ -64,6 +64,14 @@ export interface UpdateRunFacts {
 	owns_boot: boolean;
 	/** This process runs the tree the run installs (executor.ts runsTargetTree). */
 	on_target: boolean;
+	/**
+	 * The run is OVER (run/states.ts isTerminal) — the server's own verdict, so a
+	 * poller never derives "finished" from a state list or a deadline of its own
+	 * (RCX-040: the panel declared an update done while a long phase still ran).
+	 */
+	terminal: boolean;
+	/** The phase executing now (its step kind + when it started), or null between phases. */
+	phase: { kind: string; started: string } | null;
 }
 
 interface BootStateFacts {
@@ -221,12 +229,11 @@ export function dataVersionAdviceFacts(state: DataVersionState): DataVersionAdvi
 }
 
 /**
- * Re-read and record the data version state. `read` is the strict reader
- * (backup.ts readInstalledDataVersionStrict); a read failure records `unknown`.
- * Called at boot and after a committed data rung, so /health follows "Update
- * data" without a restart.
+ * Read and classify the installed data version WITHOUT recording or reporting it
+ * — the boot's decision input, taken before any migration runs (RCX-069,
+ * run/boot.ts bootRunDecision). A read failure classifies as `unknown`.
  */
-export async function refreshDataVersionState(
+export async function readDataVersionState(
 	read: () => Promise<number[]>,
 	code: readonly number[] = DEDALO_DATA_VERSION,
 ): Promise<DataVersionState> {
@@ -237,7 +244,20 @@ export async function refreshDataVersionState(
 		console.error('[boot] installed data version unreadable (reported as unknown):', error);
 		installed = null;
 	}
-	const state = classifyDataVersion(installed, code);
+	return classifyDataVersion(installed, code);
+}
+
+/**
+ * Re-read and record the data version state. `read` is the strict reader
+ * (backup.ts readInstalledDataVersionStrict); a read failure records `unknown`.
+ * Called at boot and after a committed data rung, so /health follows "Update
+ * data" without a restart.
+ */
+export async function refreshDataVersionState(
+	read: () => Promise<number[]>,
+	code: readonly number[] = DEDALO_DATA_VERSION,
+): Promise<DataVersionState> {
+	const state = await readDataVersionState(read, code);
 	bootState.data = state;
 	if (state.state === 'pending') {
 		console.warn(

@@ -31,6 +31,7 @@
  * the DB layer without changing call sites.
  */
 
+import { trimEndChars } from '../core/concepts/linear_text.ts';
 import { legacyAwareDefaultDir, parseMediaWebBase } from './catalog/media.ts';
 import { declaredDataLangs, NO_LANG, resolveCurrentDataLang } from './data_langs.ts';
 import { readEnv } from './env.ts';
@@ -207,6 +208,8 @@ export interface ExternalServicesConfig {
 	readonly breakerCooldownMs: number;
 	readonly maxEntryChars: number;
 	readonly maxEntries: number;
+	/** Bytes the external row memory may hold (DEDALO_EXTERNAL_ROW_CACHE_BYTES, RCX-076). */
+	readonly rowCacheBytes: number;
 	/** Undefined = the Zenon request carries no authorization header (its public API needs none). */
 }
 
@@ -656,6 +659,13 @@ export interface OpsConfig {
 	readonly idleTimeoutSeconds: number;
 	/** Graceful-shutdown drain budget in ms (SERVER_SHUTDOWN_GRACE_MS). */
 	readonly shutdownGraceMs: number;
+	/** API JSON body cap, bytes, for a request WITHOUT a live session, checked before the
+	 * body is read or parsed (SERVER_MAX_JSON_BODY_ANON_BYTES; RCX-001 / D2). */
+	readonly apiJsonBodyAnonBytes: number;
+	/** The same cap for a request WITH a live session (SERVER_MAX_JSON_BODY_AUTH_BYTES). */
+	readonly apiJsonBodyAuthBytes: number;
+	/** The wall-clock deadline for the whole API JSON body (SERVER_JSON_BODY_READ_TIMEOUT_MS). */
+	readonly apiJsonBodyReadMs: number;
 	/** Backup directory override (DEDALO_BACKUP_DIR); default derives from privateDir. */
 	readonly backupDir: string | undefined;
 	/** Directory holding pg_dump (DEDALO_PG_BIN_PATH); default probes Homebrew + PATH. */
@@ -701,6 +711,12 @@ export interface OpsConfig {
 	readonly exportPreviewPageSize: number;
 	/** Export jobs one user may have queued or running at once, >= 1 (DEDALO_EXPORT_JOBS_PER_USER). */
 	readonly exportJobsPerUser: number;
+	/** Most characters one record's export output may hold, >= 1 Mi (DEDALO_EXPORT_RECORD_MAX_CHARS). */
+	readonly exportRecordMaxChars: number;
+	/** Most entries a copy-mode publication host's media manifest may hold, >= 10 000 (DEDALO_PUBLICATION_MEDIA_MANIFEST_MAX_ENTRIES). */
+	readonly mediaManifestMaxEntries: number;
+	/** Most path + checksum chars that manifest may hold in all, >= 16 Mi (DEDALO_PUBLICATION_MEDIA_MANIFEST_MAX_CHARS). */
+	readonly mediaManifestMaxChars: number;
 }
 
 /**
@@ -768,13 +784,6 @@ export interface DedaloConfig {
 	 * denies raw reads of it. Config-driven so a reconfigured install stays covered.
 	 */
 	readonly usersSectionTipo: string;
-	/**
-	 * Map tile backend for component_geolocation (PHP DEDALO_GEO_PROVIDER, default
-	 * 'VARIOUS'). Emitted in the geolocation edit context as features.geo_provider;
-	 * the client map widget selects its Leaflet tile layer from it. An instance
-	 * properties.geo_provider overrides it per component.
-	 */
-	readonly geoProvider: string;
 	/**
 	 * Opening CAMERA of the geolocation map when the record has no coordinate
 	 * (DEDALO_GEO_DEFAULT_LAT/LON/ZOOM, default world view 20/0/2). Emitted in the
@@ -866,7 +875,7 @@ function buildMediaConfig(): MediaConfig {
 	const exportBaseRaw = readEnv('DEDALO_MEDIA_EXPORT_BASE');
 	const exportBase =
 		exportBaseRaw !== undefined && exportBaseRaw !== ''
-			? exportBaseRaw.replace(/\/+$/, '')
+			? trimEndChars(exportBaseRaw, '/')
 			: undefined;
 	return Object.freeze({
 		rootPath: mediaRoot,
@@ -1192,7 +1201,6 @@ export const config: DedaloConfig = Object.freeze({
 	entity: requireString('ENTITY'),
 	mainSection: readString('MAIN_SECTION'),
 	mediaDir: readString('DEDALO_MEDIA_DIR'),
-	geoProvider: readString('DEDALO_GEO_PROVIDER'),
 	geoDefaultView: Object.freeze({
 		lat: readNumber('DEDALO_GEO_DEFAULT_LAT'),
 		lon: readNumber('DEDALO_GEO_DEFAULT_LON'),
@@ -1309,6 +1317,7 @@ export const config: DedaloConfig = Object.freeze({
 		breakerCooldownMs: readNumber('DEDALO_EXTERNAL_BREAKER_COOLDOWN_MS'),
 		maxEntryChars: readNumber('DEDALO_EXTERNAL_MAX_ENTRY_CHARS'),
 		maxEntries: readNumber('DEDALO_EXTERNAL_MAX_ENTRIES'),
+		rowCacheBytes: readNumber('DEDALO_EXTERNAL_ROW_CACHE_BYTES'),
 	}),
 	update: Object.freeze({
 		codeServers: secureServerList(
@@ -1354,6 +1363,9 @@ export const config: DedaloConfig = Object.freeze({
 		tmCountCacheTtlMs: Math.max(0, readNumber('TM_COUNT_CACHE_TTL_MS')),
 		idleTimeoutSeconds: Math.min(255, Math.max(1, readNumber('SERVER_IDLE_TIMEOUT_S'))),
 		shutdownGraceMs: Math.max(0, readNumber('SERVER_SHUTDOWN_GRACE_MS')),
+		apiJsonBodyAnonBytes: readNumber('SERVER_MAX_JSON_BODY_ANON_BYTES'),
+		apiJsonBodyAuthBytes: readNumber('SERVER_MAX_JSON_BODY_AUTH_BYTES'),
+		apiJsonBodyReadMs: readNumber('SERVER_JSON_BODY_READ_TIMEOUT_MS'),
 		backupDir: readEnv('DEDALO_BACKUP_DIR'),
 		pgBinPath: readEnv('DEDALO_PG_BIN_PATH'),
 		backupTimeRangeHours: Math.max(0, readNumber('DEDALO_BACKUP_TIME_RANGE')),
@@ -1371,6 +1383,9 @@ export const config: DedaloConfig = Object.freeze({
 		exportArtifactsMinFreeBytes: readNumber('DEDALO_EXPORT_ARTIFACTS_MIN_FREE_BYTES'),
 		exportPreviewPageSize: readNumber('DEDALO_EXPORT_PREVIEW_PAGE_SIZE'),
 		exportJobsPerUser: readNumber('DEDALO_EXPORT_JOBS_PER_USER'),
+		exportRecordMaxChars: readNumber('DEDALO_EXPORT_RECORD_MAX_CHARS'),
+		mediaManifestMaxEntries: readNumber('DEDALO_PUBLICATION_MEDIA_MANIFEST_MAX_ENTRIES'),
+		mediaManifestMaxChars: readNumber('DEDALO_PUBLICATION_MEDIA_MANIFEST_MAX_CHARS'),
 	}),
 	errorReport: Object.freeze({
 		email: readEnv('DEDALO_ERROR_REPORT_EMAIL')?.trim() || undefined,

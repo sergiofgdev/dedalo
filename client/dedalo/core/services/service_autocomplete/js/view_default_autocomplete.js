@@ -941,7 +941,7 @@ export const run_search = async function(self) {
 * @param {Object} self - The service_autocomplete instance
 * @returns {HTMLElement} The populated filters_container div
 */
-const render_filters_selector = function(self) {
+export const render_filters_selector = function(self) {
 
 	const ar_id = []
 
@@ -1046,6 +1046,10 @@ const render_filters_selector = function(self) {
 							path			: path,
 							format 			: 'relation'
 						},
+						// a datalist label is RECORD text built from the TARGET
+						// section's show ddos (datalist.ts resolveDdoLabel, joined
+						// ' | '): always TEXT. The filter component's own
+						// render_class says nothing about those values (RCD-41)
 						label	: current_datalist.label,
 						change	: function(input_node){
 
@@ -1222,6 +1226,7 @@ const safe_json_parse = function(key) {
 *
 * @param {Object} self          - The service_autocomplete instance
 * @param {Object} datalist_item - Filter item descriptor with id, value, label, change
+*   (the label is record text: always escaped)
 * @returns {HTMLElement} The assembled `<li>` element
 */
 const render_option_checkbox = function(self, datalist_item) {
@@ -1236,10 +1241,11 @@ const render_option_checkbox = function(self, datalist_item) {
 			element_type : 'li'
 		})
 
-	// label
+	// label. A filter_by_list label is a target RECORD's value (RCD-41): it
+	// enters the sink through the ONE escaper, never raw
 		const section_label = ui.create_dom_element({
 			element_type	: 'label',
-			inner_html		: label,
+			text_content	: String(label ?? ''),
 			title			: label,
 			parent			: li
 		})
@@ -1394,7 +1400,7 @@ const render_inputs_list = function(self) {
 			// label
 			ui.create_dom_element({
 				element_type	: 'label',
-				inner_html		: component_label,
+				text_content	: component_label,
 				parent			: input_group
 			})
 

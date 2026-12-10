@@ -27,7 +27,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { updateMatrixRecord } from '../../src/core/db/matrix_write.ts';
 import { sql, withTransaction } from '../../src/core/db/postgres.ts';
 import type { RegistryRow, ToolRecord } from '../../src/core/tools/register.ts';
-import { writeRegistryRecord } from '../../src/core/tools/register.ts';
+import { readRegistryByName, writeRegistryRecord } from '../../src/core/tools/register.ts';
 import { cleanScratchTipo } from '../helpers/test_data.ts';
 
 const TARGET = { table: 'matrix_test', sectionTipo: 'zztws2' } as const;
@@ -251,5 +251,90 @@ describe('S1-07 — writeRegistryRecord round-trip on the scratch target', () =>
 			TARGET,
 		);
 		expect(await activeId()).toBe('1');
+	}, 30000);
+});
+
+describe('RCX-294 — one registry row per tool name, whatever the concurrency', () => {
+	beforeAll(clean);
+	afterAll(clean);
+
+	const rowsNamed = async (name: string) =>
+		(await sql.unsafe(
+			`SELECT section_id FROM matrix_test WHERE section_tipo = $1
+			   AND string->'dd1326'->0->>'value' = $2 ORDER BY section_id`,
+			[TARGET.sectionTipo, name],
+		)) as { section_id: number }[];
+
+	test('five CONCURRENT first-imports of one tool (each read "absent") land ONE row', async () => {
+		await Promise.all(
+			Array.from({ length: 5 }, (_, index) =>
+				writeRegistryRecord(
+					'tool_scratch_race',
+					toolRecord('tool_scratch_race', `1.${index}`),
+					null,
+					{ ...TARGET },
+				),
+			),
+		);
+		expect(await rowsNamed('tool_scratch_race')).toHaveLength(1);
+	}, 30000);
+
+	/** The row's dd1327 version. */
+	const versionOf = async (sectionId: unknown) =>
+		(
+			(await sql.unsafe(
+				`SELECT string->'dd1327'->0->>'value' AS v FROM matrix_test WHERE section_tipo = $1 AND section_id = $2`,
+				[TARGET.sectionTipo, sectionId],
+			)) as { v: string }[]
+		)[0]?.v;
+
+	/** A raw registry row (the way the race used to plant a twin), at an explicit id. */
+	const plantRaw = (sectionId: number, name: string) =>
+		sql.unsafe(
+			`INSERT INTO matrix_test (section_id, section_tipo, string)
+			 VALUES ($1, $2, $3::text::jsonb)`,
+			[
+				sectionId,
+				TARGET.sectionTipo,
+				JSON.stringify({ dd1326: [{ id: 1, lang: 'lg-nolan', value: name }] }),
+			],
+		);
+
+	// W9 review2 S3-12/19: each leg BUILDS its own row under its own name — no
+	// leg reads what an earlier one left behind.
+	test('a stale hint (the row exists, the caller read absent) UPDATES it, never inserts a twin', async () => {
+		await writeRegistryRecord('tool_scratch_hint', toolRecord('tool_scratch_hint', '1.0'), null, {
+			...TARGET,
+		});
+		expect(await rowsNamed('tool_scratch_hint')).toHaveLength(1);
+		await writeRegistryRecord('tool_scratch_hint', toolRecord('tool_scratch_hint', '9.9'), null, {
+			...TARGET,
+		});
+		const rows = await rowsNamed('tool_scratch_hint');
+		expect(rows).toHaveLength(1);
+		expect(await versionOf(rows[0]?.section_id)).toBe('9.9');
+	}, 30000);
+
+	test('a legacy duplicate: every reader and writer addresses the LOWEST section_id — not the first-inserted', async () => {
+		const [top] = (await sql.unsafe(
+			'SELECT COALESCE(MAX(section_id), 0)::int AS n FROM matrix_test WHERE section_tipo = $1',
+			[TARGET.sectionTipo],
+		)) as { n: number }[];
+		const base = Number(top?.n ?? 0);
+		// The HIGH row first, the LOW twin after: heap order and id order DISAGREE,
+		// so a reader without ORDER BY section_id meets the high one first.
+		await plantRaw(base + 2000, 'tool_scratch_dupe');
+		await plantRaw(base + 1000, 'tool_scratch_dupe');
+		expect((await rowsNamed('tool_scratch_dupe')).map((row) => Number(row.section_id))).toEqual([
+			base + 1000,
+			base + 2000,
+		]);
+		const registry = await readRegistryByName({ ...TARGET });
+		expect(registry.get('tool_scratch_dupe')?.sectionId).toBe(base + 1000);
+		await writeRegistryRecord('tool_scratch_dupe', toolRecord('tool_scratch_dupe', '10.0'), null, {
+			...TARGET,
+		});
+		expect(await versionOf(base + 1000)).toBe('10.0');
+		expect(await versionOf(base + 2000)).not.toBe('10.0');
 	}, 30000);
 });

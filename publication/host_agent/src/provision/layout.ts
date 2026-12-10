@@ -18,6 +18,7 @@
  * tests/provision_zero_dep.test.ts holds both. Written to compile under the engine's
  * `noUncheckedIndexedAccess`.
  */
+import { createHash } from 'node:crypto';
 import { isIPv4, isIPv6 } from 'node:net';
 import { join, normalize } from 'node:path';
 import {
@@ -37,6 +38,37 @@ export { INSTANCE_MARKER, markerContent };
 /** Same grammar as AgentConfig.INSTANCE (src/config.ts). Pinned equal by tests/provision_layout.test.ts. */
 export const INSTANCE_PATTERN = /^[a-z][a-z0-9_]{1,31}$/;
 export const UNIX_NAME_PATTERN = /^[a-z_][a-z0-9_-]{0,31}$/;
+/**
+ * THE AGENT'S SOCKET GROUP ON ONE MACHINE (owner decision 2026-11-29). The socket is 0660
+ * <agent>:<engine_group>, so that group must hold the account that runs Dédalo and nobody else.
+ * The work system's installer puts the web server's account in that account's own group
+ * (measured, Debian 13: www-data in ded_museo), so the account's group can never be it: it gets a
+ * group of its own, `<account>_pubagent`, which `provision init` creates. ONE spelling: the work
+ * system's panel proposes it (src/core/publication_host), init's draft completion fills it, and
+ * the exec door (src/exec.ts) admits no other name.
+ */
+export const ENGINE_GROUP_SUFFIX = '_pubagent';
+/** A group name is at most 32 characters: what is left for the account's part. */
+const ENGINE_GROUP_STEM_MAX = 32 - ENGINE_GROUP_SUFFIX.length;
+/** Hex characters of sha256(account) a shortened stem ends with. */
+const ENGINE_GROUP_HASH_LENGTH = 6;
+
+/**
+ * The account's part of the group name: the account itself when it fits; else its start plus a
+ * short hash of the WHOLE name, so two long accounts that share a start never get one group (a
+ * plain cut would put both in it, and each could then reach the other's agent).
+ */
+function engineGroupStem(account: string): string {
+  if (account.length <= ENGINE_GROUP_STEM_MAX) return account;
+  const digest = createHash('sha256').update(account).digest('hex').slice(0, ENGINE_GROUP_HASH_LENGTH);
+  return `${account.slice(0, ENGINE_GROUP_STEM_MAX - ENGINE_GROUP_HASH_LENGTH - 1)}_${digest}`;
+}
+
+/** `<account>_pubagent` (a long account shortened, see engineGroupStem), or null when `account` is not a unix account name (or is root). */
+export function dedicatedEngineGroup(account: string): string | null {
+  if (!UNIX_NAME_PATTERN.test(account) || account === 'root') return null;
+  return `${engineGroupStem(account)}${ENGINE_GROUP_SUFFIX}`;
+}
 /** A systemd unit name WITHOUT the `.service` suffix. Same grammar as AgentConfig's UNIT_PATTERN
  *  (WEB_UNIT/V2_UNIT, src/config.ts), pinned equal by tests/provision_layout.test.ts: a unit
  *  derive() accepts is always one the agent's config resolves. */
@@ -189,6 +221,14 @@ export const RELEASES_RETAINED_DEFAULT = 3;
 export const RELEASES_RETAINED_MIN = 2;
 export const RELEASES_RETAINED_MAX = 20;
 
+/**
+ * The audit trail's rotated segments are KEPT (heritage audit trail, owner ruling 2026-12-06 #5):
+ * `audit_retention_months` absent = keep all. Declared, a segment sealed that many months ago or
+ * more is deleted, leaving a tombstone (audit_chain.ts pruneSegments). The floor keeps a year.
+ */
+export const AUDIT_RETENTION_MONTHS_MIN = 12;
+export const AUDIT_RETENTION_MONTHS_MAX = 1200;
+
 export type WebServer = 'apache' | 'nginx';
 export type MediaMode = 'shared' | 'copy' | 'none';
 export type ProvisionApi = 'v1' | 'v2';
@@ -252,23 +292,53 @@ export const HOST_MAP_RENDERER_DIR = `${HOST_BASE}/map_renderer`;
 /** The root oneshot that renders the host-wide nginx map (spec §13.5), a bare unit name. */
 export const HOST_MAP_UNIT = 'dedalo-pubhost-map';
 /**
- * FAPOLICYD (owner decision 2026-10-09, spec §9.11). On a host where fapolicyd is INSTALLED (its
+ * FAPOLICYD (spec §9.11; C7 campaign 2026-11-30, S4). On a host where fapolicyd is INSTALLED (its
  * CLI is a real file: derive()'s DeriveHost.fapolicyd, the one host probe) each instance gets ONE
- * trust file, `<FAPOLICYD_TRUST_DIR>/dedalo_<instance>`, root-written by the trust program
- * (fapolicyd_trust.ts: derived from the declaration, never from an argument), and the root oneshot
- * `dedalo-pubhost-trust-<instance>.service` that rewrites it (render/trust_unit.ts) — the one unit
- * the agent may `start` after a release install or rollback (render/polkit.ts). Its result record
- * is `<config_base>/<instance>/fapolicyd_trust.json` (root 0644: the agent reads it for status).
+ * RULE FILE, `/etc/fapolicyd/rules.d/40-dedalo-pubhost-<instance>.rules`, root-written by
+ * `provision apply` (fapolicyd_instance.ts renders it through the one renderer, fapolicyd_rules.ts):
+ * the agent's pinned Bun directory may run, and open the agent's code and the releases — BY
+ * DIRECTORY. Nothing is added to fapolicyd's trust database: the trust file this instance used to
+ * get (`trust.d/dedalo_<instance>`, one line per file of every release) reached 40 713 lines for
+ * ONE v2 release and overflowed the database (`MDB_MAP_FULL`, default 15 MiB) — the release was
+ * refused `trust_failed` at the first push. That file, the root oneshot that rewrote it
+ * (`dedalo-pubhost-trust-<instance>.service`) and its result record are RETIRED: the provision
+ * record names the first two (retire.ts), the plan removes the third (LEGACY_TRUST_RESULT_NAME).
  */
 export const FAPOLICYD_CLI = '/usr/sbin/fapolicyd-cli';
+/** fapolicyd's rule compiler: `--load` compiles rules.d and has a running daemon read the result. */
+export const FAGENRULES = '/usr/sbin/fagenrules';
 export const FAPOLICYD_CONF = '/etc/fapolicyd/fapolicyd.conf';
-export const FAPOLICYD_TRUST_DIR = '/etc/fapolicyd/trust.d';
 export const FAPOLICYD_UNIT = 'fapolicyd.service';
-export const TRUST_UNIT_PREFIX = 'dedalo-pubhost-trust-';
-export const TRUST_RESULT_NAME = 'fapolicyd_trust.json';
-/** The trust file's name in FAPOLICYD_TRUST_DIR (never `dedalo`: the name of the old hand-run lines' file). */
-export function trustFileName(instance: string): string {
-  return `dedalo_${instance}`;
+/** fapolicyd's own group: the group its package gives the files under /etc/fapolicyd (root:fapolicyd). */
+export const FAPOLICYD_GROUP = 'fapolicyd';
+/** The retired trust oneshot's record in `<config_base>/<instance>/`: removed by the plan when found. */
+export const LEGACY_TRUST_RESULT_NAME = 'fapolicyd_trust.json';
+/**
+ * WHAT FAPOLICYD LOADED, AS THE PROVISIONER KNOWS IT (review febefad040 F1): `<config_base>/<instance>/
+ * fapolicyd_rules.loaded` holds the sha256 of the rule file's bytes at the last `fagenrules --load`
+ * that exited 0 — written by apply AFTER that exit, never before. The plan loads whenever a running
+ * daemon's record is not the digest of the file as rendered: a file written by a run whose load
+ * failed (or whose earlier action failed, the load being in the tail) is loaded by the next run.
+ */
+export const FAPOLICYD_LOADED_NAME = 'fapolicyd_rules.loaded';
+/** The rule set's name (fapolicyd_rules.ts FAPOLICYD_RULES_NAME): the file is `40-dedalo-pubhost-<instance>.rules`. */
+export function fapolicydRulesName(instance: string): string {
+  return `pubhost-${instance}`;
+}
+/**
+ * The rule set of the guided install's own staged Bun (deploy/install.sh `fapolicyd_gate`): the file is
+ * `40-dedalo-pubhost-init-<instance>.rules`, written by install.sh, removed by init with the stage.
+ */
+export function initFapolicydRulesName(instance: string): string {
+  return `pubhost-init-${instance}`;
+}
+/**
+ * Where that rule set lives. Spelled here, not imported: fapolicyd_rules.ts is the renderer's
+ * module and this file is in root's host-map renderer closure (host_map_renderer.ts), which must
+ * not grow by it. tests/provision_fapolicyd.test.ts holds this EQUAL to fapolicydRulesPath().
+ */
+export function instanceFapolicydRulesPath(instance: string): string {
+  return `/etc/fapolicyd/rules.d/40-dedalo-${fapolicydRulesName(instance)}.rules`;
 }
 /** The group every agent unit gets through SupplementaryGroups= (spec S11). Created only by init (D2). */
 export const PUBHOST_GROUP = 'dedalo_pubhost';
@@ -325,6 +395,12 @@ export const FPM_POOL_DIRS: Readonly<Record<FpmFlavor, string>> = Object.freeze(
 export type LayoutKind = 'home' | 'system';
 /** The directory names of the per-site home layout (decision B), and their relocations (S6). */
 export const HOME_LAYOUT_NAMES = Object.freeze({ stateRoot: 'dedalo', agentDir: 'host_agent', bunDir: '.bun' });
+
+/**
+ * How a plan refusal names the account that runs Dédalo: the declaration does not carry it.
+ * `provision init` knows the account and puts its name there (init/compare.ts applyItems).
+ */
+export const ENGINE_ACCOUNT_PLACEHOLDER = '<that account>';
 
 /**
  * THE SITE'S WEB SERVER LOGS (owner decision 1(c), 2026-10-09): OUTSIDE the home, in the
@@ -450,6 +526,8 @@ export interface HostDeclaration {
     readonly health_url: string;
   };
   readonly releases_retained?: number;
+  /** Absent: every sealed audit segment is kept. Declared: deleted after this many months (tombstoned). */
+  readonly audit_retention_months?: number;
   /** Host-directory overrides. Production omits it; the scratch-root tests use it. */
   readonly paths?: {
     readonly config_base?: string;
@@ -479,6 +557,17 @@ export interface DeclaredSite {
   readonly home?: string;
   /** Required for a v2-only site (no FPM flavour to derive it from); else it must agree with site.fpm.flavor. */
   readonly os_family?: OsFamily;
+  /**
+   * WHERE THE SITE'S WEB SERVER LOGS ARE ROTATED (home layout; C7 campaign 2026-11-30). Absent:
+   * provision apply creates the site's own log directory (`<web_log_base>/<domain>`) and renders
+   * its rotation — for a vhost that logs there, or that should (init's `web.logs` offers the
+   * move). `'elsewhere'`: every log file the vhost names is already rotated by another rotation
+   * (the web server package's own, `/var/log/apache2/*.log`), or the vhost names none of its
+   * own — so NEITHER is provisioned: an empty directory and a stanza that matches nothing were
+   * what every stock host got. A STATED fact, not read by apply: apply never parses the
+   * operator's vhost (init does, and writes what it read here: init/web_logs.ts).
+   */
+  readonly web_logs?: 'elsewhere';
   /** Default DEFAULT_API_PATHS. `v1` only with the v1 block. */
   readonly api_paths?: { readonly v1?: string; readonly v2: string };
   /** The FPM install the dedicated v1 pool runs in. Required with `v1`, refused without it. */
@@ -655,6 +744,11 @@ export interface SiteLayout {
    * created by provision apply in the home layout, rotated by render/logrotate.ts. Never under the home.
    */
   readonly webLogsDir: string;
+  /**
+   * `site_dir`: webLogsDir and its rotation are provisioned (home layout). `elsewhere`
+   * (site.web_logs): they are not — the vhost's logs are rotated by another rotation.
+   */
+  readonly webLogs: 'site_dir' | 'elsewhere';
   readonly v2ApiPath: string;
   /** null on a v2-only instance. */
   readonly v1: SiteV1Layout | null;
@@ -685,14 +779,15 @@ export interface HostPaths {
 }
 
 /** What an instance on a fapolicyd host owns of it (layout.ts FAPOLICYD_*). */
-export interface TrustLayout {
-  /** `dedalo-pubhost-trust-<instance>` (bare). */
-  readonly unit: string;
-  readonly unitPath: string;
-  /** `<FAPOLICYD_TRUST_DIR>/dedalo_<instance>`. */
-  readonly file: string;
-  /** `<config_base>/<instance>/fapolicyd_trust.json`. */
-  readonly result: string;
+export interface FapolicydLayout {
+  /** `pubhost-<instance>` (fapolicydRulesName). */
+  readonly rulesName: string;
+  /** `/etc/fapolicyd/rules.d/40-dedalo-pubhost-<instance>.rules`. */
+  readonly rules: string;
+  /** `<config_base>/<instance>/fapolicyd_trust.json`: the retired trust oneshot's record, removed when found. */
+  readonly legacyResult: string;
+  /** `<config_base>/<instance>/fapolicyd_rules.loaded`: the digest of the rule file fapolicyd last loaded through apply (FAPOLICYD_LOADED_NAME). */
+  readonly loaded: string;
 }
 
 export interface AgentLayout {
@@ -741,6 +836,8 @@ export interface AgentLayout {
   readonly media: { readonly mode: MediaMode; readonly root: string | null; readonly selinuxLabel: boolean };
   readonly v2: { readonly unit: string; readonly port: number; readonly healthUrl: string };
   readonly releasesRetained: number;
+  /** The declared audit retention; null = keep every sealed segment (the default). */
+  readonly auditRetentionMonths: number | null;
   readonly configBase: string;
   readonly instanceDir: string;
   readonly credentialsDir: string;
@@ -773,10 +870,10 @@ export interface AgentLayout {
     readonly auditFile: string;
   };
   /**
-   * fapolicyd is installed on this host (DeriveHost.fapolicyd): the trust unit, its trust file and
-   * its result record. null = no fapolicyd: nothing of it is rendered (and a recorded one is retired).
+   * fapolicyd is installed on this host (DeriveHost.fapolicyd): the instance's rule file.
+   * null = no fapolicyd: nothing of it is rendered (and a rule file an earlier apply wrote is retired).
    */
-  readonly trust: TrustLayout | null;
+  readonly fapolicyd: FapolicydLayout | null;
   /** Every directory the plan ensures, sorted so a parent precedes its children. */
   readonly directories: readonly DirSpec[];
   /** The agent's env file (src/config.ts's env-file keys only), rendered by render/env.ts. */
@@ -1028,6 +1125,7 @@ export const DECLARATION_KEY_ORDER: KeyOrder = Object.freeze({
     domain: null,
     home: null,
     os_family: null,
+    web_logs: null,
     api_paths: Object.freeze({ v1: null, v2: null }),
     fpm: Object.freeze({ flavor: null, version: null }),
   }),
@@ -1038,6 +1136,7 @@ export const DECLARATION_KEY_ORDER: KeyOrder = Object.freeze({
   bun_bin: null,
   v2: Object.freeze({ unit: null, user: null, group: null, port: null, health_url: null }),
   releases_retained: null,
+  audit_retention_months: null,
   paths: Object.freeze({
     config_base: null,
     unit_dir: null,
@@ -1088,15 +1187,30 @@ export interface DeriveHost {
   readonly anyHomeBound?: boolean;
   /**
    * fapolicyd is INSTALLED (FAPOLICYD_CLI is a real file; active or not): the instance gets its
-   * trust unit and trust file (AgentLayout.trust). The CLI and init pass it; absent = no fapolicyd.
+   * rule file (AgentLayout.fapolicyd). The CLI and init pass it; absent = no fapolicyd.
    */
   readonly fapolicyd?: boolean;
 }
 
+/**
+ * The ONE check of an API mount path. The v2 path becomes v2's BASE_PATH (render/unit_v2.ts), and
+ * v2 refuses at boot anything outside its own grammar (server_api/v2 basePathSchema): every path
+ * accepted here must be accepted there, so no empty, `.` or `..` segment (`/a//b`, `/a/./b`), no
+ * trailing '/'. Gate: server_api/v2/tests/docs-mount-path.test.ts holds the two grammars together.
+ */
+export function apiPathProblem(path: string): string | null {
+  if (!API_PATH_PATTERN.test(path)) return 'must be /segment[/segment…] of letters, digits, . _ -';
+  if (path.endsWith('/')) return 'must not end with \'/\'';
+  const segments = path.slice(1).split('/');
+  if (segments.includes('..')) return "must not contain '..'";
+  if (segments.some(segment => segment === '' || segment === '.')) return "must not contain an empty or '.' segment";
+  return null;
+}
+
 function apiPath(field: string, value: unknown): string {
   const path = matches(API_PATH_PATTERN, field, value);
-  if (path.split('/').includes('..')) throw new LayoutError(field, `'${path}' must not contain '..'`);
-  if (path.endsWith('/')) throw new LayoutError(field, `'${path}' must not end with '/'`);
+  const problem = apiPathProblem(path);
+  if (problem !== null) throw new LayoutError(field, `'${path}' ${problem}`);
   return path;
 }
 
@@ -1173,6 +1287,7 @@ function deriveSite(
     home,
     family,
     webLogsDir: join(logBase, domain),
+    webLogs: site.web_logs === 'elsewhere' ? 'elsewhere' : 'site_dir',
     v2ApiPath,
     v1,
   });
@@ -1329,6 +1444,19 @@ export function derive(decl: HostDeclaration, host: DeriveHost = {}): AgentLayou
   }
   const v2Port = tcpPort('v2.port', decl.v2.port);
   const v2HealthUrl = healthUrl(decl.v2.health_url, v2Port);
+  // On a site v2 runs with BASE_PATH = the site's v2 path (render/unit_v2.ts): it answers its own
+  // `/health` and `<v2 path>/health`, nothing else. A health path under another prefix (v2.env's
+  // old default, `/publication/server_api/v2/health`) answered before and 404s after the next
+  // apply, failing every release install: refused here, with the two that work.
+  if (site !== null) {
+    const healthPath = new URL(v2HealthUrl).pathname;
+    if (healthPath !== '/health' && healthPath !== `${site.v2ApiPath}/health`) {
+      throw new LayoutError(
+        'v2.health_url',
+        `path '${healthPath}' is not served: v2 runs under site.api_paths.v2 '${site.v2ApiPath}', so use http://127.0.0.1:${v2Port}/health or http://127.0.0.1:${v2Port}${site.v2ApiPath}/health`,
+      );
+    }
+  }
 
   const releasesRetained = decl.releases_retained ?? RELEASES_RETAINED_DEFAULT;
   if (
@@ -1339,6 +1467,17 @@ export function derive(decl: HostDeclaration, host: DeriveHost = {}): AgentLayou
     throw new LayoutError(
       'releases_retained',
       `'${String(releasesRetained)}' must be an integer ${RELEASES_RETAINED_MIN}-${RELEASES_RETAINED_MAX}`,
+    );
+  }
+
+  const auditRetentionMonths = decl.audit_retention_months ?? null;
+  if (
+    auditRetentionMonths !== null &&
+    (!Number.isInteger(auditRetentionMonths) || auditRetentionMonths < AUDIT_RETENTION_MONTHS_MIN || auditRetentionMonths > AUDIT_RETENTION_MONTHS_MAX)
+  ) {
+    throw new LayoutError(
+      'audit_retention_months',
+      `'${String(auditRetentionMonths)}' must be an integer ${AUDIT_RETENTION_MONTHS_MIN}-${AUDIT_RETENTION_MONTHS_MAX} (omit it to keep every sealed segment)`,
     );
   }
 
@@ -1479,6 +1618,7 @@ export function derive(decl: HostDeclaration, host: DeriveHost = {}): AgentLayou
     media: Object.freeze({ mode: mediaMode, root: mediaRoot, selinuxLabel: selinuxLabel === true }),
     v2: Object.freeze({ unit: v2Unit, port: v2Port, healthUrl: v2HealthUrl }),
     releasesRetained,
+    auditRetentionMonths,
     configBase,
     instanceDir,
     credentialsDir,
@@ -1506,13 +1646,13 @@ export function derive(decl: HostDeclaration, host: DeriveHost = {}): AgentLayou
     }),
     directories: Object.freeze(directories.map(d => Object.freeze(d))),
     envVars: Object.freeze(envVars),
-    trust:
+    fapolicyd:
       host.fapolicyd === true
         ? Object.freeze({
-            unit: `${TRUST_UNIT_PREFIX}${instance}`,
-            unitPath: join(unitDir, `${TRUST_UNIT_PREFIX}${instance}.service`),
-            file: join(FAPOLICYD_TRUST_DIR, trustFileName(instance)),
-            result: join(instanceDir, TRUST_RESULT_NAME),
+            rulesName: fapolicydRulesName(instance),
+            rules: instanceFapolicydRulesPath(instance),
+            legacyResult: join(instanceDir, LEGACY_TRUST_RESULT_NAME),
+            loaded: join(instanceDir, FAPOLICYD_LOADED_NAME),
           })
         : null,
   });

@@ -22,7 +22,7 @@
  */
 
 import { dbExecute } from '../db/pool';
-import { validateTableName } from '../db/query-builder';
+import { projectedColumn, temporalColumnsOf, validateTableName } from '../db/query-builder';
 import { TTLCache } from '../db/schema-cache';
 import { NotFoundError } from '../errors';
 import type { TableInfo, ColumnInfo } from '../db/types';
@@ -32,6 +32,9 @@ import type { DbRow } from '../db/types';
 // database, and two databases may well publish a table of the same name.
 const allTablesCache = new TTLCache<TableInfo[]>(30);
 const tableCache = new TTLCache<TableInfo>(30);
+const columnCache = new TTLCache<ColumnInfo[]>(30);
+const keyCache = new TTLCache<string[]>(30);
+const fulltextCache = new TTLCache<string[]>(30);
 
 /**
  * The whole schema in two queries, never one per table: the columns of EVERY table are
@@ -43,17 +46,22 @@ const tableCache = new TTLCache<TableInfo>(30);
  * `COUNT(*)` per table. `getTable` pays for the exact count on the one table asked about.
  */
 export async function listTables(db: string): Promise<TableInfo[]> {
-  const cached = allTablesCache.get(db);
-  if (cached) return cached;
+  return allTablesCache.getOrFill(db, () => fetchAllTables(db));
+}
 
+async function fetchAllTables(db: string): Promise<TableInfo[]> {
   const tables = await dbExecute<DbRow[]>(
     db,
     `SELECT TABLE_NAME, TABLE_ROWS FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME`,
+    [],
+    'bounded',
   );
 
   const allColumns = await dbExecute<DbRow[]>(
     db,
     `SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME, ORDINAL_POSITION`,
+    [],
+    'bounded',
   );
 
   const columnsByTable = new Map<string, ColumnInfo[]>();
@@ -69,61 +77,130 @@ export async function listTables(db: string): Promise<TableInfo[]> {
     row_count: row.TABLE_ROWS ?? 0,
   }));
 
-  allTablesCache.set(db, tableInfos);
   return tableInfos;
 }
 
 /**
- * One table's columns and its exact row count.
+ * One table's columns — the EXISTENCE PROBE for the whole API (RCX-269).
  *
- * This doubles as the existence probe for the whole API. INFORMATION_SCHEMA does not
- * error on an unknown table — it simply returns no rows — so "zero columns" IS the
- * not-found signal, and it must be raised before the `COUNT(*)` below, which
- * interpolates the table name and would otherwise hit a nonexistent table.
+ * INFORMATION_SCHEMA does not error on an unknown table — it simply returns no rows — so
+ * "zero columns" IS the not-found signal. Existence is ONLY this lookup: it used to share a
+ * cache entry with an exact `COUNT(*)`, so every read path paid a full-table count on each
+ * 30 s miss, and a table whose count outran the statement bound answered 504 on its records,
+ * search and fragments routes although the read itself was cheap. The count now belongs to
+ * getTable alone (GET /tables/:table, the MCP get_schema tool).
+ *
+ * Single-flight (TTLCache.getOrFill): N concurrent requests on a cold table issue one
+ * lookup. An empty answer is not cached, so a table published a moment later is found.
  */
-export async function getTable(db: string, table: string): Promise<TableInfo> {
+async function getTableColumns(db: string, table: string): Promise<ColumnInfo[]> {
   validateTableName(table);
+  const columns = await columnCache.getOrFill(
+    `${db}:${table}`,
+    () => fetchTableColumns(db, table),
+    (found) => found.length > 0,
+  );
+  if (columns.length === 0) {
+    throw new NotFoundError(`Unknown table: ${table}`);
+  }
+  return columns;
+}
 
-  const cacheKey = `${db}:${table}`;
-  const cached = tableCache.get(cacheKey);
-  if (cached) return cached;
-
+async function fetchTableColumns(db: string, table: string): Promise<ColumnInfo[]> {
   const columns = await dbExecute<DbRow[]>(
     db,
     `SELECT COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION`,
     [table],
+    'bounded',
   );
-
-  const columnInfos: ColumnInfo[] = (columns as Array<{ COLUMN_NAME: string; DATA_TYPE: string }>).map(
+  return (columns as Array<{ COLUMN_NAME: string; DATA_TYPE: string }>).map(
     row => ({ name: row.COLUMN_NAME, type: row.DATA_TYPE }),
   );
-
-  if (columnInfos.length === 0) {
-    throw new NotFoundError(`Unknown table: ${table}`);
-  }
-
-  // Safe to interpolate: the name matched the identifier regex above, and the query
-  // just proved the table exists. A table name can never be a bound parameter.
-  const countRows = await dbExecute<DbRow[]>(
-    db,
-    `SELECT COUNT(*) as total FROM \`${table}\``,
-  );
-  const total = (countRows as Array<{ total: number }>)[0]?.total ?? 0;
-
-  const result: TableInfo = { name: table, columns: columnInfos, row_count: total };
-
-  tableCache.set(cacheKey, result);
-  return result;
 }
 
 /**
- * The guard every read path calls first. It is `getTable` under a name that says what
- * it is FOR: the caller wants the 404-or-throw, not the schema. Cheap after the first
- * call in a 30 s window, which is why services can afford to assert unconditionally.
+ * One table's columns and its EXACT row count — the GET /tables/:table answer, and the only
+ * caller that pays for the count. The existence probe runs first, so the name interpolated
+ * into the COUNT has matched the identifier regex AND been proven to exist (a table name can
+ * never be a bound parameter). Single-flight like the probe.
  */
-export async function assertTableExists(db: string, table: string): Promise<TableInfo> {
-  validateTableName(table);
-  return getTable(db, table);
+export async function getTable(db: string, table: string): Promise<TableInfo> {
+  const columns = await getTableColumns(db, table);
+  return tableCache.getOrFill(`${db}:${table}`, async () => {
+    const countRows = await dbExecute<DbRow[]>(db, `SELECT COUNT(*) as total FROM \`${table}\``, [], 'bounded');
+    const total = (countRows as Array<{ total: number }>)[0]?.total ?? 0;
+    // `fulltext`: the column a `?column=` search may name (TODO-110).
+    const fulltext = await fulltextColumns(db, table);
+    return { name: table, columns: columns.map(c => ({ ...c, fulltext: fulltext.includes(c.name) })), row_count: total };
+  });
+}
+
+/**
+ * The guard every read path calls first. It is the existence probe under a name that says
+ * what it is FOR: the caller wants the 404-or-throw. One cached, single-flight
+ * INFORMATION_SCHEMA lookup per table per 30 s — never a row count (RCX-269).
+ */
+export async function assertTableExists(db: string, table: string): Promise<void> {
+  await getTableColumns(db, table);
+}
+
+/**
+ * The table's column names, in order — the projection of a `SELECT *` row read, which
+ * db/pool.ts needs to measure that read before it is sent (W7 review #5). The same cached
+ * existence lookup (an unknown table is the NotFoundError).
+ */
+export async function tableColumnNames(db: string, table: string): Promise<string[]> {
+  return (await getTableColumns(db, table)).map(column => column.name);
+}
+
+/**
+ * A ROW READ of a published table's columns — THE door that gives the read and its result-size
+ * probe ONE projection (W7 review 2 #3). `read` builds its statement from `columns` (an
+ * EXPLICIT list, never `SELECT *`), and the pool probes exactly that list: what the probe
+ * measures is what the read returns, whatever the table became since the lookup was cached.
+ *
+ * The list is the cached lookup (30 s). A table republished inside that window with a column
+ * DROPPED makes the explicit read fail (errno 1054) at its probe, before any row is read: the
+ * entry is dropped and the read is built ONCE more from the live list. A column ADDED inside
+ * the window is simply not read until the entry expires — never read unmeasured.
+ */
+export async function withTableProjection<T>(
+  db: string,
+  table: string,
+  read: (columns: readonly string[], temporal: ReadonlySet<string>) => Promise<T>,
+): Promise<T> {
+  // `temporal`: the DATE/DATETIME/TIMESTAMP columns, which every projection reads as text
+  // (projectedColumn, TODO-106) — the lookup that names the columns also types them.
+  const readFrom = (columns: ColumnInfo[]) => read(columns.map(column => column.name), temporalColumnsOf(columns));
+  try {
+    return await readFrom(await getTableColumns(db, table));
+  } catch (error) {
+    if ((error as { errno?: unknown } | null)?.errno !== ER_BAD_FIELD) throw error;
+    columnCache.invalidate(`${db}:${table}`);
+    return readFrom(await getTableColumns(db, table));
+  }
+}
+
+/** MariaDB ER_BAD_FIELD_ERROR: an unknown column in the statement. */
+const ER_BAD_FIELD = 1054;
+
+/**
+ * One projection list, back-tick quoted (each name already allowlisted by the caller's
+ * lookup); a `temporal` column is read as its stored text (projectedColumn, TODO-106).
+ */
+export function quotedColumns(columns: readonly string[], qualifier?: string, temporal?: ReadonlySet<string>): string {
+  return columns.map(column => projectedColumn(column, temporal, qualifier)).join(', ');
+}
+
+/** Whether the table exists — the same cached lookup, answered instead of thrown. */
+export async function tableExists(db: string, table: string): Promise<boolean> {
+  try {
+    await getTableColumns(db, table);
+    return true;
+  } catch (error) {
+    if (error instanceof NotFoundError) return false;
+    throw error;
+  }
 }
 
 /**
@@ -133,11 +210,76 @@ export async function assertTableExists(db: string, table: string): Promise<Tabl
  * even meaningful, and to keep `lang` in the projection.
  */
 export async function tableHasColumn(db: string, table: string, column: string): Promise<boolean> {
-  const info = await getTable(db, table);
-  return info.columns.some(col => col.name === column);
+  const columns = await getTableColumns(db, table);
+  return columns.some(col => col.name === column);
+}
+
+/**
+ * Whether `column` is a RECORD KEY of `table`: the SOLE column of a UNIQUE index — one value,
+ * one row, so one record. A UNIQUE (column, lang) index is NOT one (W7 last-match review #3):
+ * it lets each language row carry the value for a DIFFERENT record, so an id can name several
+ * records; such a column is resolved like any non-key one (last match wins, with an alert).
+ * `section_id` never asks: it is the record key by definition.
+ *
+ * A resolve target names the column ids are matched against, and the caller chooses it. A
+ * non-key column (a TINYINT flag, a year) matches most of the table per id; that is the
+ * question this answers before any such statement is built. Read from
+ * INFORMATION_SCHEMA.STATISTICS, cached and single-flight like the column lookup.
+ */
+export async function columnIsRecordKey(db: string, table: string, column: string): Promise<boolean> {
+  // Existence first: the key cache then only ever holds tables that EXIST, so a caller
+  // naming random tables cannot grow it (the column lookup never caches an empty answer).
+  await getTableColumns(db, table);
+  const keys = await keyCache.getOrFill(`${db}:${table}`, () => fetchRecordKeys(db, table));
+  return keys.includes(column);
+}
+
+/** The columns that ALONE make up a UNIQUE index of the table. */
+async function fetchRecordKeys(db: string, table: string): Promise<string[]> {
+  const rows = await dbExecute<DbRow[]>(
+    db,
+    `SELECT INDEX_NAME, COLUMN_NAME FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND NON_UNIQUE = 0`,
+    [table],
+    'bounded',
+  );
+  const columnsByIndex = new Map<string, string[]>();
+  for (const row of rows as Array<{ INDEX_NAME: string; COLUMN_NAME: string }>) {
+    columnsByIndex.set(row.INDEX_NAME, [...(columnsByIndex.get(row.INDEX_NAME) ?? []), row.COLUMN_NAME]);
+  }
+  return [...columnsByIndex.values()]
+    .filter(columns => columns.length === 1)
+    .map(([column]) => column);
+}
+
+/**
+ * The columns `MATCH(col)` can search ALONE (TODO-110): each the sole column of a FULLTEXT
+ * index (MATCH must name an index's exact column list — a composite index is 1191 for one
+ * of its columns). In table column order. Existence first, as columnIsRecordKey.
+ */
+export async function fulltextColumns(db: string, table: string): Promise<string[]> {
+  const columns = await getTableColumns(db, table);
+  const indexed = await fulltextCache.getOrFill(`${db}:${table}`, () => fetchFulltextColumns(db, table));
+  return columns.map(column => column.name).filter(name => indexed.includes(name));
+}
+
+async function fetchFulltextColumns(db: string, table: string): Promise<string[]> {
+  const rows = await dbExecute<DbRow[]>(
+    db,
+    `SELECT INDEX_NAME, COLUMN_NAME FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_TYPE = 'FULLTEXT'`,
+    [table],
+    'bounded',
+  );
+  const columnsByIndex = new Map<string, string[]>();
+  for (const row of rows as Array<{ INDEX_NAME: string; COLUMN_NAME: string }>) {
+    columnsByIndex.set(row.INDEX_NAME, [...(columnsByIndex.get(row.INDEX_NAME) ?? []), row.COLUMN_NAME]);
+  }
+  return [...columnsByIndex.values()].filter(columns => columns.length === 1).map(([column]) => column);
 }
 
 export function invalidateSchemaCache(): void {
   allTablesCache.invalidate();
   tableCache.invalidate();
+  columnCache.invalidate();
+  keyCache.invalidate();
+  fulltextCache.invalidate();
 }

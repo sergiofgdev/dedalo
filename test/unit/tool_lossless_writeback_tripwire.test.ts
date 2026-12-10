@@ -807,13 +807,13 @@ else {
 	 */
 	const BYPASS = {
 		filesInfo:
-			'files_info is written by media/tools/files_info_persist.ts#writeItems (updateMatrixKeysData) past the chokepoint BY DESIGN (a SANCTIONED_DERIVED_WRITERS unit, write_obligations RAW_CALLER_EXEMPT): technical metadata derived from the files on disk — no modified stamp, no Time Machine row, no obligation hook. Its ONE caller is the LOCKED TRANSFORM (transformStoredMediaItems, CLOSURE_PLAN Step 2 / TOOLS-5): the stored items are read under readMatrixKeyForUpdate and the new ones computed FROM THEM in the same transaction, so a concurrent write is never reverted; what goes unrecorded is files_info’s own history, which a disk re-scan re-derives.',
+			'files_info is written by media/tools/files_info_persist.ts#writeItems (updateMatrixKeysData) past the chokepoint BY DESIGN (a SANCTIONED_DERIVED_WRITERS unit, write_obligations RAW_CALLER_EXEMPT): technical metadata derived from the files on disk — no modified stamp, no Time Machine row, no obligation hook. That is the REFRESH branch (a scan, the reconcile, the AV transcode’s end re-scan); an UPLOAD’s write-back is a user edit (owner ruling 2026-12-06) and takes the transform’s AUDITED branch instead — persistRecordKeys (stamps, save event, observers) plus the save path’s Time Machine row. Its ONE caller is the LOCKED TRANSFORM (transformStoredMediaItems, CLOSURE_PLAN Step 2 / TOOLS-5): the stored items are read under readMatrixKeyForUpdate and the new ones computed FROM THEM in the same transaction, so a concurrent write is never reverted; what goes unrecorded is files_info’s own history, which a disk re-scan re-derives.',
 		drawingReset:
 			'the DELETE-TIME drawing reset rides the media-key writer past the chokepoint BY DESIGN: when the delete removed the record’s LAST media file, the drawing that belonged to that picture is cleared (lib_data → null, svg_file_data dropped) in the SAME locked transform, and the cleared value is appended to the Time Machine with recordTimeMachine in the same transaction. The operator’s delete is the decision; the prior drawing is the previous TM version, so nothing is silently lost.',
 		metadataTwin:
 			'the `data`-column METADATA twin is written by section/record/record_metadata.ts#setRecordMetadata (updateMatrixRecord) past the chokepoint BY DESIGN (write_obligations RAW_CALLER_EXEMPT): system bookkeeping MERGED into the column (created_date / created_by_user_id only; label and diffusion_info kept), mirrored from the dd199/dd200 audit value — no component value changes, so no stamp, no history, no index.',
 		hierarchy:
-			'the HIERARCHY INVARIANT single writer (ontology/hierarchy_state.ts#write, #nameRootTerm), the `<tld>0` provisioning (hierarchy_provision.ts#provisionVirtualSections) and the ontology definition writers (ontology_write.ts#writeOntologyMainKey, #createParentGrouper) write past the chokepoint BY DESIGN (write_obligations RAW_CALLER_EXEMPT): registry, descriptor and definition rows derived from the hierarchy record, with unstamped saves as in PHP — no Time Machine row, no obligation hook.',
+			'the HIERARCHY INVARIANT single writer (ontology/hierarchy_state.ts#write, #writeProvisionedRootName), the `<tld>0` provisioning (hierarchy_provision.ts#provisionVirtualSections) and the ontology definition writers (ontology_write.ts#writeOntologyMainKey, #createParentGrouper) write past the chokepoint BY DESIGN (write_obligations RAW_CALLER_EXEMPT): registry, descriptor and definition rows derived from the hierarchy record, with unstamped saves as in PHP — no Time Machine row, no obligation hook.',
 		dataframeRemoval:
 			'a recomputed mirror that DROPS a locator takes that item’s paired dataframe frames with it (relations/save.ts#removeDataframeDataById, write_obligations RAW_CALLER_EXEMPT — PHP remove_dataframe_data_by_id) in the SAME audited observer write that lands the mirror through its chokepoint entry (persistObserverMirrorKeys): it only REMOVES frames whose main item the law dropped, what remains keeps its stored order, so no curated value is transformed.',
 		ontology:
@@ -854,13 +854,13 @@ else {
 		},
 
 		// --- LOSSLESS ---------------------------------------------------------
-		'tools/tool_tc/server/index.ts :: changeAllTimecodes': {
+		'tools/tool_tc/server/index.ts :: saveSlice': {
 			doors: {
 				saveComponentData: {
 					verdict: 'lossless',
 					proof: LEGS.timecode,
 					reason:
-						'the timecode offset rewrites ONLY the [TC_…_TC] marks (replaceTimecodes is a mark-for-mark substitution over the raw string) and clones every element of the slice it does not touch verbatim, so no other character of the transcription can change.',
+						"the timecode offset rewrites ONLY the [TC_…_TC] marks (replaceTimecodes is a mark-for-mark substitution over the raw string) and clones every element of the slice it does not touch verbatim, so no other character of the transcription can change. The slice is read UNDER THE ROW LOCK in the save's own transaction (readLockedItems, RCD-40), so nothing a concurrent writer committed is reverted.",
 				},
 			},
 		},
@@ -890,7 +890,7 @@ else {
 				rewriteDurationCompanion: {
 					verdict: 'derived-state',
 					reason:
-						'T2-WID-3 (FYI-5): an AV regenerate re-runs the ingest’s duration companion — the default-quality file is MEASURED (ffprobe) and the time code set_data into the declared target_duration through the write door as the caller. The value is a measurement of the file, never computed from the stored one (no read-modify-write, nothing curated is transformed); an unmeasurable or absent file writes nothing. Under the run’s bulkProcessId: a bulk revert restores the BEFORE value. Gate: media_icons_tc_native.',
+						'T2-WID-3 (FYI-5): an AV regenerate re-runs the ingest’s duration companion — the default-quality file is MEASURED (ffprobe) and the time code set_data into the declared target_duration through the write door as the caller, measured AND written under the av component claim (owner ruling B4-Q2: a held or lost claim writes nothing; overwrite = file truth, the prior value stays in TM). The value is a measurement of the file, never computed from the stored one (no read-modify-write, nothing curated is transformed); an unmeasurable or absent file writes nothing. Under the run’s bulkProcessId: a bulk revert restores the BEFORE value. Gate: media_icons_tc_native.',
 				},
 			},
 		},
@@ -914,6 +914,17 @@ else {
 					readVerified: true,
 					reason:
 						'the regenerate re-saves, per language group, the items READ UNDER THE ROW LOCK in the same transaction (readMatrixKeyForUpdate, then readComponentItems on the locked record → groupItemsByLang → set_data per lang), under the run’s bulkProcessId: the undo log records each BEFORE/AFTER pair, and a canonical no-op writes none (WC-2026-09-27-bulk-revert-undo-log). A concurrent edit committed before the lock is what gets re-saved, never the run’s snapshot; a record deleted meanwhile is not recreated; a refused group — an ok:false answer or a thrown caller/permission refusal — rolls the whole component back and the sweep goes on (WC-2026-10-21-update-cache-locked-resave; gates update_cache_locked_resave_native, update_cache_refused_resave_native).',
+				},
+			},
+		},
+
+		'tools/tool_uca_maps/js/map_sources.js :: save_sources': {
+			doors: {
+				'.change_value(': {
+					verdict: 'lossless',
+					readVerified: true,
+					reason:
+						'sends a structuredClone of the STORED geolocation entry with only `sources` replaced (the one XYZ/WMS source the user added or removed in the panel), as one update atom carrying the stored id: every other stored key goes back as stored, and the edits pending in the buffer (view, drawings, legend) are not sent — they wait for the component’s save button. It waits until no save of the component runs or is queued, and calls change_value with no await after that check, so the stored entry it reads is the one the last save left. A refused or degraded save puts the stored entry back in core’s model and retires the refused item from core’s retry queue and unsaved mark, so nothing of it is sent later (client gates in test_tool_uca_maps_layers.js: the waits, the refusals and the unsaved marks through core’s own save with only the transport stubbed; what a layer save sends and the degraded answer, against a stand-in of change_value).',
 				},
 			},
 		},
@@ -970,9 +981,9 @@ else {
 				doors: {
 					'.change_value(': {
 						verdict: 'operator-value',
-						sites: 3,
+						sites: 2,
 						reason:
-							'writes the original/copy classification the operator set on the screen: a fixed discard locator per record and the equivalents list built from the nodes they ticked. The values come from the UI state, not from the stored ones they replace.',
+							'writes the original/copy classification the operator set on the screen: a fixed discard locator per record (one set_discard helper for both originals and copies, RCX-172) and the equivalents list built from the nodes they ticked. The values come from the UI state, not from the stored ones they replace; the stored entry is read only for its item id.',
 					},
 				},
 			},
@@ -1005,6 +1016,11 @@ else {
 					sites: 2,
 					reason:
 						'the portal branches: add_new_element creates the media record in the portal target and links it from the host. The write targets the record it just created, so no stored value is overwritten by it.',
+				},
+				'src/core/tools/import_execute.ts#createBulkProcessRecord': {
+					verdict: 'new-record',
+					reason:
+						'the import batch’s own dd800 bulk-process record (RCX-146), minted at the batch’s first write (withRunMintedOnFirstWrite) — the revert handle every create/save of the batch carries; never a curated record. A batch that writes nothing mints none.',
 				},
 			},
 		},
@@ -1074,6 +1090,24 @@ else {
 			},
 		},
 		// --- ACQUISITION TOOLS (harvested source → records born in the same call) ---
+		'tools/tool_numisdata_acquisition/server/index.ts :: commitLots': {
+			doors: {
+				'src/core/tools/import_execute.ts#createBulkProcessRecord': {
+					verdict: 'new-record',
+					reason:
+						'the lot batch’s own dd800 bulk-process record (RCX-146), minted before the first write — the revert handle every create/save of the batch carries; never a curated record.',
+				},
+			},
+		},
+		'tools/tool_bibliography_acquisition/server/index.ts :: commitPublications': {
+			doors: {
+				'src/core/tools/import_execute.ts#createBulkProcessRecord': {
+					verdict: 'new-record',
+					reason:
+						'the publication batch’s own dd800 bulk-process record (RCX-146), minted before the first write — the revert handle every create/save of the batch carries; never a curated record.',
+				},
+			},
+		},
 		'tools/tool_numisdata_acquisition/server/index.ts :: commitOneLot': {
 			doors: {
 				createSectionRecord: {
@@ -1161,12 +1195,12 @@ else {
 				},
 			},
 		},
-		'tools/tool_numisdata_acquisition/server/index.ts :: removeCreatedImageRecords': {
+		'tools/tool_numisdata_acquisition/server/index.ts :: removeCreatedImageRecord': {
 			doors: {
-				deleteSectionRecord: {
+				deleteRecordsThroughDoor: {
 					verdict: 'new-record',
 					reason:
-						'the all-or-nothing undo of a failed face pair: deletes ONLY the IMAGE_SECTION_TIPO records this same importImagePair call created (ids pushed from its own add_new_element created_section_id, never a lookup or the payload); the delete door also strips their locators from the lot born in this call. A failed delete is logged and reported as images_orphaned. HONEST LIMIT: no holdsForeignValue-style precondition — a locator a curator added to the fresh IMAGE_SECTION_TIPO record in the seconds since its birth would be stripped with it.',
+						'the all-or-nothing undo of a failed face pair: deletes ONLY the IMAGE_SECTION_TIPO records this same importImagePair call created (ids pushed from its own add_new_element created_section_id, never a lookup or the payload); one record per call of THE record-delete door (deleteRecordsThroughDoor, RCD-05 sibling), which also strips their locators from the lot born in this call. A failed or refused delete is logged and reported as images_orphaned; a record already gone (concurrent delete) is cleanup reached, not orphaned. HONEST LIMIT: no holdsForeignValue-style precondition — a locator a curator added to the fresh IMAGE_SECTION_TIPO record in the seconds since its birth would be stripped with it.',
 				},
 			},
 		},
@@ -1392,11 +1426,11 @@ else {
 		},
 		'tools/tool_time_machine/server/bulk_revert_records.ts :: deleteIfSafe': {
 			doors: {
-				deleteSectionRecord: {
+				deleteRecordsThroughDoor: {
 					verdict: 'refuses',
 					must_contain: 'holdsForeignValue(',
 					reason:
-						'the revert of an operator-selected run deletes a record THAT RUN CREATED — and refuses (keeps the record) when it holds any value the run did not write (holdsForeignValue) or is referenced from elsewhere, checked as a precondition on the locked snapshot inside deleteSectionRecord. A record someone else has since curated is never deleted by the revert.',
+						'the revert of an operator-selected run deletes a record THAT RUN CREATED — and refuses (keeps the record) when it holds any value the run did not write (holdsForeignValue) or is referenced from elsewhere, checked as a precondition on the locked snapshot inside the engine, reached through THE record-delete door (deleteRecordsThroughDoor: Activity DELETE row, security-cache drop, children refusal — RCX-143). A record someone else has since curated is never deleted by the revert.',
 				},
 			},
 		},
@@ -1575,14 +1609,12 @@ else {
 				},
 			},
 		},
-		'tools/tool_ontology_parser/server/tool_ontology_parser.ts :: toolOntologyParserRepairTlds': {
+		'tools/tool_ontology_parser/server/tool_ontology_parser.ts :: repairOneTld': {
 			doors: {
-				normalizeOntologyTld: {
+				repairOntologyTldRecords: {
 					verdict: 'derived-state',
 					reason:
-						'repair_tlds (developer-only, operator-explicit): rewrites a node record’s `ontology7` to the tld its SECTION requires (requiredOntologyTld — ONT-TLD derives the tld from the section, which is why the edit form renders it read-only). Scope, from normalizeOntologyTld: only rows that ARE nodes (a `string` object carrying a component besides ontology7) and whose declared tld differs; contentless shells are left alone. The value written is derived from the section tipo, never a transform of the value it replaces.',
-					bypass_reason:
-						'an OFF-HOME psql writer: one `UPDATE "matrix_ontology" SET "string" = jsonb_set(…)` over the whole section on psql’s own connection — no row lock, no birth/modified stamp, NO Time Machine row (the misfiled value it replaces is kept nowhere) and no obligation hook (observers, relation_search). Accepted because the replaced value is a DEFECT the inspect report names, the rewrite is derived and idempotent, and it cannot ride inside rebuild’s transaction (it would block on the rows the transaction holds); its routing through the chokepoint belongs to T2 (off-home DML confinement).',
+						'repair_tlds (developer-only, operator-explicit): rewrites a node record’s `ontology7` to the tld its SECTION requires (requiredOntologyTld — ONT-TLD derives the tld from the section, which is why the edit form renders it read-only). Scope: only rows that ARE nodes (a `string` object carrying a component besides ontology7) and whose declared tld differs; contentless shells are left alone. Each record is re-judged under its row lock and saved through saveComponentData (RCX-261: Time Machine row naming the developer, stamps, obligations, the tld projection lock). The value written is derived from the section tipo, never a transform of the value it replaces. Called per tld by repairOneTld (the handler toolOntologyParserRepairTlds loops the selection): records are committed one by one, a failed record is reported by id and does not undo the others.',
 				},
 			},
 		},
@@ -1605,10 +1637,10 @@ else {
 				// for the principal resolved NOW, then calls saveTranscriptionResult itself.
 				saveTranscriptionResult: {
 					verdict: 'refuses',
-					evidence: 'src/core/tools/transcription_asr.ts#saveTranscriptionResult',
+					evidence: 'src/core/tools/transcription_asr.ts#saveIfSliceEmpty',
 					must_contain: 'hasExistingTranscription(',
 					reason:
-						'the server twin of save_transcription, through the poll’s re-gated save seam: a finished ASR job writes the transcript only when the target language slice is EMPTY — saveTranscriptionResult refuses ("delete the existing data to re-transcribe") when hasExistingTranscription finds any item there, so a curator’s transcript is never replaced; the seam can add an authorization refusal in front of it but never a write past it. Honest limit: the emptiness check reads outside a lock. Behaviour-tethered by the transcription tether, which drives the poll with that same writer as its save.',
+						'the server twin of save_transcription, through the poll’s re-gated save seam: a finished ASR job writes the transcript only when the target language slice is EMPTY — saveTranscriptionResult → saveIfSliceEmpty refuses ("delete the existing data to re-transcribe") when hasExistingTranscription finds any item there, so a curator’s transcript is never replaced; the seam can add an authorization refusal in front of it but never a write past it. The emptiness check is taken on the LOCKED row in the save’s own transaction (RCD-40 twin; gate transcription_asr_fill_when_empty_locked_native). Behaviour-tethered by the transcription tether, which drives the poll with that same writer as its save.',
 				},
 			},
 		},
@@ -1697,8 +1729,10 @@ else {
 	 * persistRecordBirth). A raw cell that moves behind a wrapper leaves this pin but NOT
 	 * the bypass pin: the bypass rule judges it where it lands (updateCache ×
 	 * transformStoredMediaItems is a bypass with its reason).
+	 * 1 → 0 (2026-12-06, RCX-261): repair_tlds × normalizeOntologyTld retired — the repair
+	 * saves each record through saveComponentData (ontology/tld_repair.ts).
 	 */
-	const RAW_TOOL_CELLS = 1;
+	const RAW_TOOL_CELLS = 0;
 
 	/**
 	 * PINNED, EQUALITY. Tool cells whose door reaches a seed on a path that avoids EVERY
@@ -1733,8 +1767,10 @@ else {
 	 * importDocumentForPublication) reach processUploadedFile + persistUploadedMedia through
 	 * ONE door now — ingestAndPersist / ingestAndPersistDeferred (ingest_door_tripwire) — so
 	 * each action's two cells became one. Same writers, same BYPASS.filesInfo reason.
+	 * 19 → 18 (2026-12-06, RCX-261): repair_tlds' off-home psql rewrite retired — each
+	 * record is saved through saveComponentData (ontology/tld_repair.ts), a chokepoint path.
 	 */
-	const BYPASS_TOOL_CELLS = 19;
+	const BYPASS_TOOL_CELLS = 18;
 
 	/**
 	 * The tether of every SERVER PENDING cell: what turns red when the defect is fixed
@@ -1760,7 +1796,7 @@ else {
 	 * its counterfactual) really runs.
 	 */
 	const SERVER_REFUSES_TETHERS: Record<string, string> = {
-		'tools/tool_time_machine/server/bulk_revert_records.ts :: deleteIfSafe × deleteSectionRecord':
+		'tools/tool_time_machine/server/bulk_revert_records.ts :: deleteIfSafe × deleteRecordsThroughDoor':
 			WRITEBACK_TETHERS.deleteIfSafe,
 		'tools/tool_transcription/server/index.ts :: backgroundTranscriberPoll × saveTranscriptionResult':
 			WRITEBACK_TETHERS.transcription,
@@ -1797,9 +1833,9 @@ else {
 				'the pin script asks the VENDORED browser runtime (vendor/transformers/dist/transformers.js, by its joined absolute path) which files a model pin covers (ModelRegistry.get_model_files, offline); a third-party browser bundle, no matrix writer.',
 		},
 		'scripts/tool_viewport_check.ts': {
-			sites: 7,
+			sites: 8,
 			reason:
-				'every site runs INSIDE page.evaluate: a browser-side import of a SERVED client URL (/dedalo/…/instances.js, a tool module) in headless Chrome — not a server module, no matrix writer.',
+				'every site runs INSIDE page.evaluate: a browser-side import of a SERVED client URL (/dedalo/…/instances.js, a tool module) in headless Chrome — not a server module, no matrix writer. The 8th (discardExport) reaches the open tool_export instance to call its client delete_export_job — an API request from the page through the guarded server door.',
 		},
 		'scripts/feature_crawl.ts': {
 			sites: 4,
@@ -1885,10 +1921,12 @@ else {
 					target === 'publication/host_agent/src/provision/exec_contract.ts' ||
 					target === 'publication/host_agent/src/provision/render/nginx_map_include.ts' ||
 					target === 'publication/host_agent/src/provision/siblings.ts' ||
-					target === 'publication/host_agent/src/provision/init/draft.ts') &&
+					target === 'publication/host_agent/src/provision/init/draft.ts' ||
+					target === 'publication/host_agent/src/provision/public_urls.ts' ||
+					target === 'publication/host_agent/src/provision/fapolicyd_rules.ts') &&
 				agentPackageClosure(target).escapes.length === 0,
 			reason:
-				"the publication agent package — a SEPARATE deployable (its own package; imports nothing from the engine, holds no matrix credential). Exactly eight files: exec.ts, imported only by the agent live drill for its argv/seam constants; and provision/render/engine_fragment.ts, the engine-fragment renderer (pure: its imports stay inside the agent package — security/pairing, provision/layout, render/types), imported only by the engine drill and its kit for ENGINE_KEYS/agentUrl and the two placeholders, to render the fragment an operator pastes; and provision/layout.ts, the host-layout derivation (its imports stay inside the agent package — node:path, instance/roots), imported only by the agent drill and its scene for pickConfigtestBinary, so the drill picks the configtest binary the provisioner itself would; and provision/pairing_package.ts, the sealed pairing package's ONE codec (node:crypto only), imported only by scripts/publication_host_pair.ts to open a package provision init sealed (and by its gate), so the format is written and read by one implementation; and provision/exec_contract.ts, the provisioner's closed-command and Bun-asset table, imported only by scripts/ci/bun_pin_hashes.ts for BUN_ASSETS, so the developer-side pin updater hashes exactly the assets install.sh and init download; and provision/render/nginx_map_include.ts, the renderer of the provisioned host-map include glob, imported only by the agent drill's scene so nginx includes exactly the glob the provisioner writes; and provision/siblings.ts (the multi-instance rules, judged on derived layouts) and provision/init/draft.ts (the draft format, init's DEFAULTS and draftServesV1), imported by src/core/publication_host/drafts.ts and kit_build.ts so the maintenance panel judges a publication-host draft with the agent's OWN zero-dependency rules (owner decision D1: one rule set). None can reach the matrix, so no tool write-back lies behind them. The 'stays inside' claim is CHECKED, not assumed: each is admitted only while its transitive import closure (agentPackageClosure: static, re-export, dynamic and require, read by Bun's parser) stays under publication/host_agent/src/ and names no bare package but node:/bun builtins and the agent's own package.json dependencies.",
+				"the publication agent package — a SEPARATE deployable (its own package; imports nothing from the engine, holds no matrix credential). Exactly ten files: exec.ts, imported only by the agent live drill for its argv/seam constants; and provision/render/engine_fragment.ts, the engine-fragment renderer (pure: its imports stay inside the agent package — security/pairing, provision/layout, render/types), imported only by the engine drill and its kit for ENGINE_KEYS/agentUrl and the two placeholders, to render the fragment an operator pastes; and provision/layout.ts, the host-layout derivation (its imports stay inside the agent package — node:path, instance/roots), imported only by the agent drill and its scene for pickConfigtestBinary, so the drill picks the configtest binary the provisioner itself would; and provision/pairing_package.ts, the sealed pairing package's ONE codec (node:crypto only), imported only by scripts/publication_host_pair.ts to open a package provision init sealed (and by its gate), so the format is written and read by one implementation; and provision/exec_contract.ts, the provisioner's closed-command and Bun-asset table, imported only by scripts/ci/bun_pin_hashes.ts for BUN_ASSETS, so the developer-side pin updater hashes exactly the assets install.sh and init download; and provision/render/nginx_map_include.ts, the renderer of the provisioned host-map include glob, imported only by the agent drill's scene so nginx includes exactly the glob the provisioner writes; and provision/siblings.ts (the multi-instance rules, judged on derived layouts) and provision/init/draft.ts (the draft format, init's DEFAULTS and draftServesV1), imported by src/core/publication_host/drafts.ts and kit_build.ts so the maintenance panel judges a publication-host draft with the agent's OWN zero-dependency rules (owner decision D1: one rule set); and provision/public_urls.ts (the ONE list of a host's public API addresses, pure, import-free), imported by src/core/area_maintenance/widgets/publication_api.ts so the panel's documentation buttons open exactly the addresses provision init's last screen fetched; and provision/fapolicyd_rules.ts (the ONE fapolicyd rule-file renderer, pure, import-free), imported by src/core/install/host/production/fapolicyd.ts so the production installer writes the same rule file init prints and install.sh's shell twin is byte-gated against. None can reach the matrix, so no tool write-back lies behind them. The 'stays inside' claim is CHECKED, not assumed: each is admitted only while its transitive import closure (agentPackageClosure: static, re-export, dynamic and require, read by Bun's parser) stays under publication/host_agent/src/ and names no bare package but node:/bun builtins and the agent's own package.json dependencies.",
 		},
 		{
 			id: 'client-js-leaf',
@@ -2324,8 +2362,8 @@ else {
 			]) {
 				expect(CLOSURE.members.has(key), `${key} is not a writer-closure member`).toBe(true);
 			}
-			// the OFF-HOME psql writers are derived seeds (the T2.b channel), and one tool
-			// action reaches one today
+			// the OFF-HOME psql writers are derived seeds (the T2.b channel); no tool action
+			// reaches one since repair_tlds moved to the save door (RCX-261)
 			for (const key of [
 				'src/core/ontology/data_io_import.ts#normalizeOntologyTld',
 				'src/core/ontology/data_io_import.ts#importFromCopyFile',
@@ -2334,11 +2372,11 @@ else {
 			]) {
 				expect(CLOSURE.psqlSeeds, `${key} is not a derived psql seed`).toContain(key);
 			}
-			expect(
-				SERVER_CELLS.get(
-					'tools/tool_ontology_parser/server/tool_ontology_parser.ts :: toolOntologyParserRepairTlds',
-				)?.get('normalizeOntologyTld'),
-			).toBe(1);
+			const repairCells = SERVER_CELLS.get(
+				'tools/tool_ontology_parser/server/tool_ontology_parser.ts :: repairOneTld',
+			);
+			expect(repairCells?.get('repairOntologyTldRecords')).toBe(1);
+			expect(repairCells?.has('normalizeOntologyTld')).toBe(false);
 			// a ternary-branch `await import('x')` is never a dropped load: emitDataframeItem
 			// binds frame_as_of through `const asOfModule = c ? null : await import(…)`
 			expect(
@@ -4182,7 +4220,7 @@ else {
 				'host-agent-package',
 				'client-js-leaf',
 			]);
-			// the agent class admits exactly the eight modules the drills, the pin updater, the pairing CLI and the panel's draft judgement read from
+			// the agent class admits exactly the ten modules the drills, the pin updater, the pairing CLI and the panel's draft judgement read from
 			expect(admittedBy('publication/host_agent/src/exec.ts')).toEqual(['host-agent-package']);
 			expect(admittedBy('publication/host_agent/src/provision/render/engine_fragment.ts')).toEqual([
 				'host-agent-package',
@@ -4206,7 +4244,19 @@ else {
 			expect(admittedBy('publication/host_agent/src/provision/init/draft.ts')).toEqual([
 				'host-agent-package',
 			]);
+			// the panel's documentation buttons and the production installer's fapolicyd rule file
+			for (const entry of [
+				'publication/host_agent/src/provision/public_urls.ts',
+				'publication/host_agent/src/provision/fapolicyd_rules.ts',
+			]) {
+				expect(admittedBy(entry), entry).toEqual(['host-agent-package']);
+				// import-free: the closure is the file itself, and stays inside the agent package
+				const closure = agentPackageClosure(entry);
+				expect(closure.escapes, entry).toEqual([]);
+				expect(closure.files, entry).toEqual([entry]);
+			}
 			// a module NEXT to them is not admitted by proximity (the list is exact)
+			expect(admittedBy('publication/host_agent/src/provision/fapolicyd_instance.ts')).toEqual([]);
 			expect(admittedBy('publication/host_agent/src/provision/init/draft_schema.ts')).toEqual([]);
 			for (const entry of [
 				'publication/host_agent/src/provision/exec_contract.ts',

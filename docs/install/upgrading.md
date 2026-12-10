@@ -24,7 +24,7 @@ The code update panel downloads the release, verifies its checksum, installs its
 Two things the panel does not do, because it runs as the instance and they belong to root:
 
 - **A release that moves the runtime pin** (`.bun-version`). The panel refuses a release whose pin differs from the running Bun, and the instance's runtime is root-owned at `/opt/dedalo/bun/<pin>/`. The installer has no command that installs a new pin on a live instance today; such a release needs manual work by the system administrator, described in its release notes. [Updating the Bun runtime](bun_runtime.md) is that work, step by step.
-- **A release that changes the root-run scripts** (`deploy/*.sh`). Their copies in `/opt/dedalo/instances/<i>/bin/` are not refreshed by a code update, and the installer has no command that refreshes them on a live instance today. The release notes say when a script changed.
+- **A release that changes the root-run scripts** (`deploy/*.sh`). Their copies in `/opt/dedalo/instances/<i>/bin/` are not refreshed by a code update. The installer's re-render command copies them from the release again, as root — see [Several instances › Re-rendering the units](multi_instance.md#re-rendering-the-units). The release notes say when a script changed.
 - **A release that changes the unit templates** (`deploy/systemd/*`). The update does not rewrite `/etc/systemd`; its `host_units` check records the one root command that re-renders the units from the install's plan, and `bun run update status` prints it — see [Several instances › Re-rendering the units](multi_instance.md#re-rendering-the-units).
 
 Never `bun upgrade` a production runtime: the engine is coupled to version-specific runtime behaviour — JSONB parameter inference above all — and a silent drift there corrupts data rather than slowing things down. The server echoes its runtime at boot and warns loudly when it does not match the pin:
@@ -48,7 +48,7 @@ If `.bun-version` changed, install that Bun version first. Rebuild the test data
 A host [installed by hand](manual_install.md) — a migrated installation too — can use the code update panel, as long as its service user owns the **instance directory**, the directory that holds the code ([The layout](manual_install.md#the-layout)): the update renames the code tree inside it. When it does not, the panel refuses before it downloads anything (*the service user cannot write the instance directory*).
 
 !!! warning "A host set up by hand before 2026-10-12"
-    The manual's earlier layout kept the code directly in a root-owned `/opt/dedalo` (`/opt/dedalo/master_dedalo`), which the service user cannot rename inside. Move it into an instance directory the service user owns, once, with the server stopped: `sudo systemctl stop dedalo-ts dedalo-ts-watchdog.timer`; `sudo install -d -o dedalo -g dedalo -m 0750 /opt/dedalo/app`; `sudo mv /opt/dedalo/master_dedalo /opt/dedalo/private /opt/dedalo/backups /opt/dedalo/app/`; set `DEDALO_BACKUP_DIR`, `DEDALO_BACKUP_PATH` or `DEDALO_PRIVATE_DIR` in `.env` to the new paths if you had set them; then install the root-run scripts and render the units again ([the single-unit set](manual_install.md#the-single-unit-set)) and start the server. The runtime can stay where it is, or move to `/opt/dedalo/bin/bun` with the unit.
+    The manual's earlier layout kept the code directly in a root-owned `/opt/dedalo` (`/opt/dedalo/master_dedalo`), which the service user cannot rename inside. Move it into an instance directory the service user owns, once, with the server stopped: `sudo systemctl stop dedalo-ts dedalo-ts-watchdog.timer`; `sudo install -d -o dedalo -g dedalo -m 0750 /opt/dedalo/app`; `sudo mv /opt/dedalo/master_dedalo /opt/dedalo/private /opt/dedalo/backups /opt/dedalo/app/`; set `DEDALO_BACKUP_DIR` or `DEDALO_PRIVATE_DIR` in `.env` to the new paths if you had set them, and delete any `DEDALO_BACKUP_PATH` line (the rendered units read the code backups from `/opt/dedalo/app/backups/code` only, so a restore point anywhere else is never rolled back); then install the root-run scripts and render the units again ([the single-unit set](manual_install.md#the-single-unit-set)) and start the server. The runtime can stay where it is, or move to `/opt/dedalo/bin/bun` with the unit.
 
 Updating by hand is a fetch, a dependency install and a restart, as the service user (the manual's single-instance example paths):
 
@@ -62,22 +62,16 @@ sudo curl --fail --unix-socket /run/dedalo/dedalo_ts.sock http://localhost/healt
 
 `--frozen-lockfile` refuses to resolve a dependency tree different from the one that was tested: if it errors, the lockfile and `package.json` disagree — fix that upstream, never drop the flag. Three things are yours on such a host, whichever way the code arrives:
 
-**1. The runtime pin.** Before the new code, compare `.bun-version` (`git diff HEAD..<target-ref> -- .bun-version`). If it moved: on this hand-built layout, install the new runtime into the path the unit names, as root — the one command below; on an installer instance, follow [Updating the Bun runtime](bun_runtime.md), which installs beside the old pin and repoints the unit.
-
-```shell
-curl -fsSL https://bun.sh/install | sudo BUN_INSTALL=/opt/dedalo bash -s "bun-v<the new pin>"
-/opt/dedalo/bin/bun --version
-```
+**1. The runtime pin.** Before the new code, compare `.bun-version` (`git diff HEAD..<target-ref> -- .bun-version`). If it moved, install the new runtime before the code, as root, by the ONE verified recipe — never a script fetched and run: [Updating the Bun runtime › Get the verified binary](bun_runtime.md#2-get-the-verified-binary) fetches the pinned asset, checks its sha256 against the TARGET release's `.bun-sha256` (stop on anything but `OK`) and installs it root-owned (`install -o root -m 0755`). On an installer instance follow that page to the end: it installs beside the old pin and repoints the unit. On this hand-built layout, install the verified binary into the path the unit names, `/opt/dedalo/bin/bun`, then check `/opt/dedalo/bin/bun --version`.
 
 Because `ExecStart` names that absolute path, installing into it *is* the runtime upgrade.
 
-**2. The root-run scripts.** A code update does not refresh the copies in the root bin directory (`/opt/dedalo/bin/`). After an update that changed `deploy/*.sh`:
+**2. The root-run scripts.** A code update does not refresh the copies in the root bin directory (`/opt/dedalo/bin/`). After an update that changed `deploy/*.sh`, copy them from a root-owned copy of the release you updated to, verified against its published sha256 (`$SRC`, made as in [`host_runtime`](manual_install.md#manual-host_runtime)) — never from the instance's tree: the service user can rewrite that, and root runs these copies:
 
 ```shell
-cd /opt/dedalo/app/master_dedalo
-sudo install -m 0755 deploy/dedalo-code-rollback.sh deploy/dedalo-ts-watchdog.sh \
-  deploy/dedalo-backup-step.sh deploy/dedalo-db-backup.sh deploy/dedalo-tree-backup.sh \
-  deploy/dedalo-site-builder-backup.sh deploy/dedalo-backup-alert.sh \
+sudo install -m 0755 "$SRC"/deploy/dedalo-code-rollback.sh "$SRC"/deploy/dedalo-ts-watchdog.sh \
+  "$SRC"/deploy/dedalo-backup-step.sh "$SRC"/deploy/dedalo-db-backup.sh "$SRC"/deploy/dedalo-tree-backup.sh \
+  "$SRC"/deploy/dedalo-site-builder-backup.sh "$SRC"/deploy/dedalo-backup-alert.sh \
   /opt/dedalo/bin/
 ```
 
@@ -119,23 +113,29 @@ reinstall over your data.
 
 ## Retired configuration keys
 
-A **retired** key is not an alias. It configures nothing, and leaving it in place
-would silently fall back to the new key's default — the exact silent narrowing
-Dédalo refuses to do. So the server **refuses to boot**:
-
-```text
-Config key 'DEDALO_PREFIX_TIPOS' is RETIRED: rename that line to
-'ACTIVE_ONTOLOGY_TLDS' in ../private/.env. See private/sample.env.
-```
+A **retired** key is not an alias: it configures nothing, and a line left under
+the old name would silently fall back to the new key's default. So the engine
+**renames it for you**: when `../private/.env` holds a retired key and not its
+replacement, the code update (before it swaps the tree) and the boot append
+`<replacement>=<the same value>` to the file. The old line stays, because the file
+is append-only, and it keeps a restore to an older release working. You have nothing
+to do.
 
 | Retired key | Replacement |
 | --- | --- |
 | `DEDALO_PREFIX_TIPOS` | `ACTIVE_ONTOLOGY_TLDS` |
 | `DEDALO_MEDIA_BASE_URL` | `DEDALO_MEDIA_EXPORT_BASE` |
+| `DATA_LANG_SYNC` | `DEDALO_DATA_LANG_SYNC` |
+| `APPLICATION_LANG` | `DEDALO_APPLICATION_LANG` |
+| `DATA_LANG` | `DEDALO_DATA_LANG` |
+| `DATA_NOLAN` | `DEDALO_DATA_NOLAN` |
+| `PROJECTS_DEFAULT_LANGS` | `DEDALO_PROJECTS_DEFAULT_LANGS` |
 
-Rename the line. The error names the file and the key, and it is fatal on
-purpose: a boot that refuses is a five-minute fix, and a boot that quietly
-narrows your active ontologies is a bug report six months later.
+Two cases still **refuse the boot**, naming every key at once: a retired key set in
+the *process* environment (a systemd unit's `Environment=`, a container's
+`environment:`), which the engine cannot rewrite, and a `.env` the service user
+cannot write. Rename the key where it is set, or make the file writable, and start
+again.
 
 !!! note "`../private/.env` is append-only"
     Add a line for a new key, change a value on its existing line, rename a
@@ -230,7 +230,7 @@ apply). On nginx, reload it once after this update so the new public folder take
 ## Verify
 
 ```shell
-sudo curl --fail --unix-socket /run/dedalo-<i>/dedalo_ts.sock http://localhost/health
+sudo -u <service user> curl --fail --unix-socket /run/dedalo-<i>/dedalo_ts.sock http://localhost/health
 ```
 
 Then, in the browser: log in, open a record, upload an image, run a search. A green health check proves the process and the database; it does not prove the media toolchain or the web server.

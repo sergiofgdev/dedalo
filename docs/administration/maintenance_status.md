@@ -16,12 +16,25 @@ matter:
   non-superuser with "Server under maintenance. Please try again later."
 - **Existing sessions** — the dispatcher re-checks maintenance on **every
   request** (gate 2b, AUTH-05) and refuses any session that is not root, with
-  the same unauthenticated shape as an expired session (HTTP 401,
-  `errors: ['not_logged']`). Without this, a session minted *before* maintenance
+  the same unauthenticated failure as an expired session (HTTP 401, error code
+  `auth.not_logged`). Without this, a session minted *before* maintenance
   was switched on would keep writing to the matrix tables during a data-version
   migration — the exact corruption window the gate closes.
 
-Only `section_id = -1` (root) passes either check.
+Only `section_id = -1` (root) passes either check. Only root can switch
+maintenance mode or the notification banner on or off: an administrator who
+can open the maintenance area is refused (`perm.superuser_required`).
+
+Two things stay reachable while maintenance mode is on:
+
+- **Logging in and out.** A browser that still holds a non-root session can log
+  out, and can log in as root. Any other login gets the maintenance message,
+  whether or not the password is right.
+- **Anonymous reads.** The login page, its language selector and the update
+  servers' status answers still work without a session.
+
+The password-recovery forms (request a code, set a new password) are refused
+during maintenance: they change a stored password.
 
 ## Alert to users
 
@@ -55,6 +68,10 @@ To alert users, follow these steps:
     "The system will shut down in a few minutes for maintenance updates. Please save any unsaved work and log out as soon as possible."
 
 4. Click `Activate notification` to set the alert.
+
+    The message appears as a banner at the top of every page for every logged-in user, as you
+    typed it (plain text), and stays there while they work. Click `Remove notification` to take
+    it down.
 
 ??? note "Doing it without the UI (advanced)"
 
@@ -118,7 +135,7 @@ To change the Dédalo status to maintenance follow this steps:
     { "maintenance_mode": true }
     ```
 
-While maintenance mode is active, non-superuser logins are refused and users are unable to log in. Only the root user is able to log in. Sessions already open when maintenance mode is switched on are not force-closed — only new login attempts are gated.
+While maintenance mode is active, non-superuser logins are refused and users are unable to log in. Only the root user is able to log in. Sessions already open when maintenance mode is switched on are not deleted, but every request they make is refused until maintenance mode is switched off.
 
 ![User login is not allowed](assets/20230910_122431_login_not_allowed.png)
 

@@ -236,6 +236,7 @@ describe('the files_info reconcile — create / refresh / nothing / missing', ()
 			sectionId,
 			componentTipo: MEDIA_COMPONENT,
 			lang: null,
+			audit: { userId: -1, bulkProcessId: null },
 			filesInfo: [],
 			originalFileName: 'keep.tif',
 			originalNormalizedName: `${MEDIA_COMPONENT}_${SCRATCH_SECTION}_${sectionId}.tif`,
@@ -292,6 +293,7 @@ describe('the files_info reconcile — create / refresh / nothing / missing', ()
 				sectionId,
 				componentTipo: MEDIA_COMPONENT,
 				lang: null,
+				audit: { userId: -1, bulkProcessId: null },
 				filesInfo: scanned,
 				nameKeys: null,
 			}),
@@ -378,6 +380,14 @@ describe('media tool identity follows the REQUEST data lang', () => {
 	 * this test would silently pass on the null branch.
 	 */
 	const TRANSLATABLE_MEDIA = 'test3205';
+	/**
+	 * test3205's OWN section. It used to be resolved under test3, a section it is
+	 * not a node of — the containment law (RCX-003, tool_support.ts
+	 * assertMediaComponentOfSection) refuses that now. The context only READS
+	 * (a record with no stored item resolves to no items), so no write surface is
+	 * touched there.
+	 */
+	const TRANSLATABLE_MEDIA_SECTION = 'test3202';
 
 	test('a translatable component resolves the request lang, not the install default', async () => {
 		expect(await getTranslatableByTipo(TRANSLATABLE_MEDIA)).toBe(true);
@@ -391,7 +401,7 @@ describe('media tool identity follows the REQUEST data lang', () => {
 			async () =>
 				await resolveMediaToolContext({
 					tipo,
-					section_tipo: SCRATCH_SECTION,
+					section_tipo: TRANSLATABLE_MEDIA_SECTION,
 					section_id: sectionId,
 				}),
 		);
@@ -401,7 +411,7 @@ describe('media tool identity follows the REQUEST data lang', () => {
 		// default is the honest fallback — the other half of the same line.
 		const outside = await resolveMediaToolContext({
 			tipo,
-			section_tipo: SCRATCH_SECTION,
+			section_tipo: TRANSLATABLE_MEDIA_SECTION,
 			section_id: sectionId,
 		});
 		expect(outside.identity.lang).toBe(config.menu.dataLang);

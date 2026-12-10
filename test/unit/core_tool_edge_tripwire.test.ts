@@ -95,6 +95,16 @@ const LEDGERED_NAMES: Record<string, { names: Readonly<Record<string, number>>; 
 			reason:
 				'The generative RAG spend (closure Step 3, TOOLS-4 budget half) asks the caller’s profile for THE tool that opens the generative answer (`GENERATIVE_RAG_TOOL`): dd_rag_api is the server half of tool_rag (which has no ToolServerModule of its own; retrieval stays ungranted core search), so its grant is named where its door is. A real name-keyed coupling, ADDED 2026-10-01 with owner-visible reason (WC-2026-10-01-ai-spend-budget). Clears when tool_rag gets a ToolServerModule whose actions are these and the dispatch asks the grant by construction.',
 		},
+		'src/core/security/write_door.ts': {
+			names: { tool_time_machine: 2 },
+			reason:
+				'MEMBERSHIP_BY_CALLER_DOORS — the CLOSED list of door ids whose caller asks step 4b (section membership) by its own finer law: the Time Machine key restores (apply_value, bulk_revert_process), whose law serves a removal / shrink of a foreign key and resolves aliases the TM way. A door id names its tool by construction; the list is the security boundary (any other door delegating is internal.invariant), so it must be data here, not a registration a tool could widen. ADDED 2026-12-01 with owner-visible reason (WC-2026-11-30-write-door-membership addendum 2026-12-01). Clears if the ToolServerModule contract gains a reviewed membership-delegation declaration.',
+		},
+		'src/core/ontology/hierarchy_state.ts': {
+			names: { tool_hierarchy: 1 },
+			reason:
+				'The write-door id (`tool_hierarchy.name_root`) under which ensure names a root term it does not own (RCX-111, WC-2026-11-30-hierarchy-root-name-write-grant): the door id names the tool whose Generate action reaches this core path, for the grant log line and the census. A door label, no branch keys on it. Clears if the naming moves into tool_hierarchy’s server module.',
+		},
 		'src/core/db/matrix_index_policy.ts': {
 			names: { tool_time_machine: 1 },
 			reason:
@@ -104,6 +114,11 @@ const LEDGERED_NAMES: Record<string, { names: Readonly<Record<string, number>>; 
 			names: { tool_export: 2, tool_transcription: 4 },
 			reason:
 				'Prose in media-folder `reason`/`consumer` strings and one warning: they name the tool that writes into the folder the installer provisions. Descriptive only; no branch.',
+		},
+		'src/core/install/runtime_paths.ts': {
+			names: { tool_export: 1 },
+			reason:
+				'The writable-roots census (RCX-186) entry for DEDALO_EXPORT_ARTIFACTS_DIR names its consumer (`consumer` string, required by runtime_paths_census_tripwire): the tool that writes there. Descriptive only; no branch. Clears when a ToolServerModule can contribute its own writable root to the census.',
 		},
 		'src/core/media/ontology_path.ts': {
 			names: { tool_export: 1 },
@@ -129,6 +144,11 @@ const LEDGERED_NAMES: Record<string, { names: Readonly<Record<string, number>>; 
 			names: { tool_diffusion: 1, tool_export: 1 },
 			reason:
 				'tool_export (T2-O11-4, 2026-11-22): an element living in the Time Machine section (dd15) is offered tool_export only — PHP common::get_tools keyed the same rule by name; a real name branch in toolFitsElement. Clears when a ToolServerModule declares that it is offered inside dd15. Availability special case: tool_diffusion is offered only when a diffusion domain resolves (`if (name === …)`). A real name branch. Clears when availability moves to the tool module’s `isAvailable`.',
+		},
+		'src/core/tools/rich_text_roles.ts': {
+			names: { tool_subtitles: 1 },
+			reason:
+				'SUBTITLES (owner ruling 2026-11-27, WC-2026-11-27-subtitles-store-sanitized): the RICH_TEXT_TOOL_ROLES row names the tool whose ddo_map role is a rich-text store the write engine sanitizes. Data in a declaration table keyed by tool name (the role is only meaningful inside that tool’s ddo_map). Clears when a ToolServerModule declares its own rich-text-store roles.',
 		},
 		'src/core/tools/transcription_asr.ts': {
 			names: { tool_transcription: 3 },
@@ -360,6 +380,11 @@ const LEDGERED_LOCATION_CONSUMERS: Record<
 		uses: { EXCLUSION_TOOL: 3 },
 		reason:
 			'the import + the stale-job sweeper’s two refusal messages, which name where the list lives (text, not a branch).',
+	},
+	'src/diffusion/runner.ts': {
+		uses: { EXCLUSION_TOOL: 3 },
+		reason:
+			'the import + the run-time publication guard’s two "Not run" refusal msgs (DIFF-Q6: excluded element / malformed list), which name where the list lives — text parallel to the sweeper’s, not a branch on .tool.',
 	},
 };
 

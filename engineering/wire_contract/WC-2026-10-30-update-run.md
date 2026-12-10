@@ -216,3 +216,88 @@ C11 (measured against `install/db/migrations.lock.json` and the catalog).
   SIBLING LAW" (remedy per verdict, through the refresh and `siblingTreeVerdict`; corrupt JSON and
   other-schema plan → blocker, own files rendered); `update_run_state_machine_native` host_units
   (the clause).
+- **2026-11-27 — `host_units` on a hand-deployed instance: `hand_managed`, no offer.** A
+  no-manifest instance was `legacy` with `--instance <basename(dirname(tree))>` — but install_dir is
+  an operator answer (default `/home/ded_<i>`), and a hand-deployed `dedalo-ts@master7.dedalo.dev`
+  got a command `units_refresh.ts` always refuses. The instance is now read from the RUNNING UNIT
+  (`/proc/self/cgroup`, `host_units.ts runningUnit`): `dedalo-ts@<i>` with `<i>` of
+  `INSTANCE_PATTERN` (now the leaf `src/core/install/instance_name.ts`, shared with
+  `units_refresh.ts`, whose drifted private regex is gone) → `legacy`, offer `--instance <i>`; any
+  other service unit → `hand_managed` (`unit`, `templates`): `ok`, NO `offer`, guidance to open
+  `ReadWritePaths=` in the instance's own drop-in; unit unreadable → `legacy` with the literal
+  `--instance <i>` placeholder (cannot tell). Gates: `update_run_state_machine_native` host_units +
+  readHostUnitsState; `install_host_steps_native` (refresh refuses `master7.dedalo.dev`, `a-b`, `7abc`).
+- **2026-11-27 (later) — the log says every notice; a placeholder is never an offer.** The server log
+  said only verdicts with an `offer`, so `hand_managed` guidance reached only the journal and
+  `update status`. A verdict now carries `notice` (an offer, or guidance without one: `legacy`,
+  `differs`, `hand_managed`) and the log says every ok notice; `notice` is the log's — stripped before
+  the journal, whose `verify` shape is unchanged. `legacy` carries `named`: unit unreadable →
+  `named: false`, the `--instance <i>` command stays in the sentence (with "put the instance name in
+  place of <i>") but is NOT the `offer` — a pasted `<i>` is a shell redirection, not a command. Gates:
+  `update_run_state_machine_native` host_units (notice/named), `update_run_resume_native` (logged once,
+  journal without `notice`).
+
+## Addendum 2026-11-28 (RC delta audit RCD-10) — `host_units` on the container image layout
+
+- A tree that ships NO `deploy/systemd/` (the container image: the Dockerfile COPY allowlist
+  omits `deploy/`, audit OPS-01) with no `DEDALO_WRITABLE_ROOTS_MANIFEST` named is "not a systemd
+  instance": `readHostUnitsState` answers `not_systemd` and the predicate is `ok`, "no unit
+  templates to compare". Before: the template listing threw ENOENT, the predicate was RED
+  ("post-verify host_units could not be read") and EVERY run on a docker install (ontology-only
+  included) ended `FAILED_PRE_SWAP` after its work had actually landed.
+- Only ABSENCE is that layout: any other read failure of `deploy/systemd` (not a directory, no
+  permission) still throws → RED. A NAMED manifest whose tree lacks the templates is a broken
+  systemd tree, never folded into `not_systemd`: still RED. Journal/`/health` shapes UNCHANGED.
+- Gate: `update_run_state_machine_native` "RCD-10" (scratch tree without `deploy/`: state + the
+  whole `verifyRun`; `deploy/systemd` as a file → throws; manifest named + no templates → throws).
+
+## Addendum 2026-11-28 (RC delta audit RCD-11) — an unclosed `NEEDS_DB_RESTORE` run is never confirmed by a restart
+
+- `readBootRun` (run/boot.ts): with no run in flight, an unclosed `NEEDS_DB_RESTORE`
+  run (`unclosedRestore`) is the boot's run, `restorePending: true`, owning NO migration (the boot
+  runner runs as before). `bootRunDecision` gains `confirmSentinel` (true only when no run claims
+  the boot); `resumeRun` is false for it. `settleBootConfirmation` (server.ts's one post-listen
+  call) resumes, confirms directly, or — for that run — does neither and logs the `update abort`
+  instruction. Before: the terminal run claimed nothing, the next ok boot of the same tree
+  (OOM, reboot) confirmed the `needs_restore` sentinel, ran the Publication API push, pruned
+  restore points and dropped `update_run` from `/health`.
+- `/health` `update_run` keeps reporting that run across restarts (`state: "NEEDS_DB_RESTORE"`);
+  `owns_boot` (internal facts) is false for any terminal run (`runFactsOf`).
+- Sentinel: `markCrossingSentinel` writes `needs_restore_run: <run_id>` with `needs_restore`
+  (new optional field; absent on a failed-boot-migration `needs_restore` and on older sentinels;
+  the rollback script reads only `status`).
+- Unchanged: a `needs_restore` sentinel with NO unclosed run (a boot-migration failure outside a
+  run, or after `update abort`) is confirmed by the next ok boot of the same tree (human repair).
+- Gate: `update_run_boot_native` "RCD-11" (scratch runs root + sentinel: restart → sentinel stays
+  `needs_restore`, hook uncalled; after `closeRestore` → confirmed, hook once; no-run control
+  confirms; facts; crossing names the run). `boot_confirm_after_hook` server wiring pin moved to
+  `settleBootConfirmation`.
+
+## Addendum 2026-11-28 (RC delta audit RCD-32) — the `legacy` offer names the registry's instance
+
+- `readHostUnitsState` `legacy` (pre-C32 instance: templates on the host, no manifest named):
+  `refresh`'s `--instance` is the ONE host-registry entry (`/var/lib/dedalo-install/instances/<j>.json`,
+  root 0644) whose `install_dir` (path-normalised) is the tree's parent; the entry's `instance`, or
+  its file name when it has none. Before: `basename(dirname(tree))` — `ded_<i>` on the installer's
+  default `/home/ded_<i>/dedalo`, so the offered refresh refused ("no production install record")
+  on every such instance and the template upgrade never applied.
+- No entry or several: `instance: null`, `--instance <i>` (never a guess), and the `host_units`
+  detail names the registry dir and the install folder and says to put the instance's name.
+- State shape: `legacy` gains `instance: string | null` and `installDir`. Journal `verify[]`
+  (`offer`, `detail`) and `/health` shapes UNCHANGED. New read seam `listDir`.
+- Gate: `update_run_state_machine_native` "RCD-32" (scratch trees at `<scratch>/home/ded_zzrcd32/dedalo`
+  and a custom folder; registry via seams: default layout → `zzrcd32`, custom + trailing slash +
+  no `instance` field → file name, unregistered → `<i>` + sentence, ambiguous → `<i>`).
+
+## Addendum 2026-11-28 (merge of RCD-32 with the 2026-11-27 `hand_managed` entries) — one instance rule
+
+- The two fixes of the `legacy` `--instance` name compose: the RUNNING UNIT first
+  (`/proc/self/cgroup` → `dedalo-ts@<i>` of `INSTANCE_PATTERN`), the HOST REGISTRY (RCD-32) only when
+  the unit cannot be read; a readable non-installer unit → `hand_managed` (unchanged).
+- State shape: `legacy` is `{ instance: string | null, installDir, refresh, templates }` — `named`
+  is gone, `instance !== null` is it. `instance: null` (unit unreadable AND no single registry entry)
+  → `--instance <i>` said in the detail (unit + registry dir + install folder named), NOT offered.
+  This supersedes RCD-32's "unregistered → `<i>` offered".
+- `notice`: every offered kind (`legacy`, `differs`, `manifest_predates_plan`) plus `hand_managed`.
+- Gates: `update_run_state_machine_native` host_units + readHostUnitsState + RCD-32 (unregistered
+  verdict: no offer, `<i>` in detail).

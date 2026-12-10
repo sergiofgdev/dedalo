@@ -88,6 +88,7 @@ import { createHash } from 'node:crypto';
 import {
 	closeSync,
 	existsSync,
+	ftruncateSync,
 	lstatSync,
 	mkdirSync,
 	openSync,
@@ -103,11 +104,16 @@ import {
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { config } from '../../config/config.ts';
 import { liveProcessEnv, privateDir, projectRoot, readEnv } from '../../config/env.ts';
+import { parseWritableRootsManifest } from '../../config/writable_roots.ts';
+import { isRegexWhitespace } from '../concepts/linear_text.ts';
 import { DedaloError, ok } from '../errors/index.ts';
 import type { ApiEnvelope } from '../errors/schema.ts';
+import { holdFileLock } from '../files/atomic_json.ts';
+import { readBoundedSync } from '../files/bounded_read.ts';
 import { writeTextFileDurablyAsync } from '../files/durable_async.ts';
 import { dirIsWritable } from '../install/dir_probe.ts';
 import { runtimePathsInsideTree } from '../install/runtime_paths.ts';
+import { lineTerminatorFrom, skipWhile } from '../install/text_scan.ts';
 import type { Principal } from '../security/permissions.ts';
 import { currentRequestContext } from '../security/request_context.ts';
 import { DEDALO_ENGINE_VERSION, readReleaseIdentityOf } from './build_stamp.ts';
@@ -209,8 +215,50 @@ export const IGNORED_ROOT_ENTRIES: ReadonlySet<string> = new Set([
 	'desktop.ini',
 ]);
 
-/** A root-anchored literal `export-ignore` rule: `/<name> … export-ignore …`. */
-const ROOT_EXPORT_IGNORE_RULE = /^\/([^/\s*?[\\]+)\s+(?:.*\s)?export-ignore(?:\s|$)/;
+/**
+ * A root-anchored literal `export-ignore` rule: `/<name> … export-ignore …` —
+ * the name (ROOT_RULE_NAME), then the attribute list (hasExportIgnoreAttribute).
+ * The retired one-piece `^\/([^/\s*?[\\]+)\s+(?:.*\s)?export-ignore(?:\s|$)`
+ * let `\s+` and `.*\s` split the same whitespace (W3 ReDoS lint).
+ */
+const ROOT_RULE_NAME = /^\/([^/\s*?[\\]+)/;
+const EXPORT_IGNORE = 'export-ignore';
+
+/** The `/<name>` of a root-anchored `export-ignore` rule line, or undefined. */
+export function rootExportIgnoreName(line: string): string | undefined {
+	const head = ROOT_RULE_NAME.exec(line);
+	return head !== null && hasExportIgnoreAttribute(line.slice(head[0].length))
+		? head[1]
+		: undefined;
+}
+
+/**
+ * `\s+(?:.*\s)?export-ignore(?:\s|$)` matched at the start of `rest`: a
+ * whitespace run, then an `export-ignore` word preceded by whitespace and
+ * followed by whitespace or the end, where nothing between the run and the
+ * whitespace before the word is a line break (`.` reads none). One scan of
+ * the occurrences, which stops past the first break.
+ */
+function hasExportIgnoreAttribute(rest: string): boolean {
+	const runEnd = skipWhile(rest, 0, isRegexWhitespace);
+	if (runEnd === 0) return false;
+	const firstBreak = lineTerminatorFrom(rest, runEnd);
+	for (
+		let word = rest.indexOf(EXPORT_IGNORE, runEnd);
+		word !== -1;
+		word = rest.indexOf(EXPORT_IGNORE, word + 1)
+	) {
+		if (firstBreak !== -1 && word - 1 > firstBreak) return false;
+		if (isExportIgnoreWord(rest, word)) return true;
+	}
+	return false;
+}
+
+/** Whitespace before `word`, and whitespace or the end after its `export-ignore`. */
+function isExportIgnoreWord(rest: string, word: number): boolean {
+	const after = rest.charAt(word + EXPORT_IGNORE.length);
+	return isRegexWhitespace(rest.charAt(word - 1)) && (after === '' || isRegexWhitespace(after));
+}
 
 /**
  * Root entries the repo TRACKS but no release ships (2026-10-21): the
@@ -234,7 +282,7 @@ export function releaseExcludedRootEntriesOf(treeRoot: string): ReadonlySet<stri
 	}
 	const names = new Set<string>();
 	for (const line of text.split('\n')) {
-		const name = ROOT_EXPORT_IGNORE_RULE.exec(line.trim())?.[1];
+		const name = rootExportIgnoreName(line.trim());
 		if (name !== undefined && name !== '.' && name !== '..') names.add(name);
 	}
 	return names;
@@ -359,6 +407,8 @@ export interface CodeUpdateSeams {
 	verifySha?: (filePath: string) => string;
 	/** Override supervisor detection (tests). */
 	supervised?: boolean;
+	/** The writable-roots manifest naming the supervisor's pinned code-backup root (RCX-070; default DEDALO_WRITABLE_ROOTS_MANIFEST). */
+	writableRootsManifest?: string;
 	/**
 	 * Read the selected master's offered items (U-41: the engine pins the
 	 * requested archive to the master's OWN manifest). Default: the guarded
@@ -1416,14 +1466,16 @@ function refuseRuntimeDataInsideTree(targetRoot: string): void {
  * on a panel that must not throw; the refusal below adds the verdict.
  */
 export function resolveCodeBackupRoot(): string {
-	return (
-		(readEnv('DEDALO_BACKUP_PATH') as string | undefined) ??
-		join(projectRoot, '..', 'backups', 'code')
-	);
+	return (readEnv('DEDALO_BACKUP_PATH') as string | undefined) ?? layoutCodeBackupRoot();
+}
+
+/** The layout's code-backup root: `<instance dir>/backups/code` (install/host/layout.ts codeBackupRoot). */
+function layoutCodeBackupRoot(): string {
+	return join(projectRoot, '..', 'backups', 'code');
 }
 
 /** Resolve the backup root and refuse one that sits inside the tree the swap
- * renames away (its own swap would move it). */
+ * renames away (its own swap would move it), or that the supervisor does not read (RCX-070). */
 export function resolveBackupRootOrRefuse(targetRoot: string, seams: CodeUpdateSeams): string {
 	const backupRoot = seams.backupRoot ?? resolveCodeBackupRoot();
 	if (backupRootIsInsideTree(backupRoot, targetRoot)) {
@@ -1432,7 +1484,52 @@ export function resolveBackupRootOrRefuse(targetRoot: string, seams: CodeUpdateS
 			'Error. The code-backup dir resolves INSIDE the code tree — its own swap would move it. Point DEDALO_BACKUP_PATH outside the tree.',
 		);
 	}
+	const unread = supervisorBackupRootRefusal(backupRoot, seams.writableRootsManifest);
+	if (unread !== null) refuseUpdate('update.refused', unread);
 	return backupRoot;
+}
+
+/**
+ * THE SUPERVISOR READS ONE ROOT (RCX-070). An installer instance's rollback and
+ * watchdog units are PINNED to the code-backup root with `--backup-root` (root
+ * runs them; they never read the service user's .env). The swap puts the
+ * previous tree and the pending sentinel under the ENGINE's root — so a
+ * DEDALO_BACKUP_PATH that moves it leaves both supervisors finding "nothing to
+ * do": a new tree that never comes up stays down. Such a swap is refused before
+ * it starts. The pin is the manifest's `code_backup_root`, or — on a manifest
+ * rendered before it — the layout's root, which the installer has always pinned.
+ * No manifest: not an installer instance, nothing pins it (null).
+ */
+export function supervisorBackupRootRefusal(
+	backupRoot: string,
+	manifestPath: string | undefined = readEnv('DEDALO_WRITABLE_ROOTS_MANIFEST'),
+): string | null {
+	const pinned = supervisorPinnedBackupRoot(manifestPath);
+	if (pinned === null || resolve(pinned) === resolve(backupRoot)) return null;
+	return `Error. The code-backup root ${resolve(backupRoot)} (DEDALO_BACKUP_PATH) is not the one this instance's rollback and watchdog units read (${pinned}): the previous tree and the pending sentinel would land where no supervisor looks, and a new tree that never comes up would stay down. Remove DEDALO_BACKUP_PATH from .env (or set it to ${pinned}) and restart; to use other storage, mount it at ${pinned}.`;
+}
+
+/** The manifest's text, bounded (a few hundred bytes; past 64 KiB it is malformed), or null. */
+function readManifestText(path: string): string | null {
+	let fd: number | null = null;
+	try {
+		fd = openSync(path, 'r');
+		return readBoundedSync(fd, 64 * 1024)?.toString('utf8') ?? null;
+	} catch {
+		return null;
+	} finally {
+		if (fd !== null) closeSync(fd);
+	}
+}
+
+/** The root the supervisor units are pinned to, or null when no manifest is named. */
+function supervisorPinnedBackupRoot(manifestPath: string | undefined): string | null {
+	if (manifestPath === undefined || manifestPath.trim() === '') return null;
+	const text = readManifestText(manifestPath);
+	if (text === null) return layoutCodeBackupRoot();
+	const manifest = parseWritableRootsManifest(text);
+	if (typeof manifest === 'string') return layoutCodeBackupRoot();
+	return manifest.code_backup_root ?? layoutCodeBackupRoot();
 }
 
 /** Does a backup root sit inside the tree the swap renames away? The ONE
@@ -1837,9 +1934,14 @@ export function errorText(error: unknown): string {
  *    overwrites the first and the rollback contract names the wrong backupDir.
  *
  * The lock is a SIBLING of the staging dir, so the sweep cannot remove it. It
- * is reclaimable only from a provably dead owner: a stale lock left by a
- * successful swap (the process dies BY DESIGN in the restart) must never wedge
- * the next update.
+ * is an flock(2) on that file (files/atomic_json.ts holdFileLock — RCX-305), not
+ * a pid in it: the kernel drops it when the holder dies, so the lock left by a
+ * successful swap (the process dies BY DESIGN in the restart), an OOM or a
+ * `docker restart` mid-run never needs reclaiming — and nothing judges a pid
+ * that a container engine, PID 1 again after every start, would always find
+ * alive. Exclusive within one process too (each take opens its own file
+ * description). The file says WHO holds it (version, startedAt) and is never
+ * deleted.
  */
 const RUN_LOCK_SUFFIX = '.lock';
 
@@ -1848,82 +1950,75 @@ export function codeRunLockPath(backupRoot: string): string {
 	return `${codeStagingDir(backupRoot)}${RUN_LOCK_SUFFIX}`;
 }
 
-/** Is a pid live? `kill(pid, 0)` — EPERM means alive but not ours. */
-function pidIsAlive(pid: number): boolean {
-	if (!Number.isInteger(pid) || pid <= 0) return false;
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === 'EPERM';
-	}
+/** Who holds the run lock, as its holder wrote it (never a pid — RCX-305). */
+export interface CodeRunLockOwner {
+	version?: string;
+	startedAt?: string;
 }
 
 /**
  * Take the run lock or REFUSE. Returns the release function; only the holder
  * may sweep the staging dir.
+ *
+ * The owner note is a DIAGNOSTIC (W9 review S3-12): a failed write (a full
+ * backup volume — likely during an update) is logged and the lock KEPT. It
+ * used to throw past the held flock, whose release nobody then had: every
+ * later update, restore and restore-point delete in the process was refused
+ * until a restart. `writeOwner` is the test seam.
  */
-export function acquireRunLockOrRefuse(backupRoot: string, version: string): () => void {
+export function acquireRunLockOrRefuse(
+	backupRoot: string,
+	version: string,
+	writeOwner: (fd: number, owner: CodeRunLockOwner) => void = writeRunLockOwner,
+): () => void {
 	const lockPath = codeRunLockPath(backupRoot);
 	mkdirSync(backupRoot, { recursive: true });
-	for (let attempt = 0; attempt < 2; attempt++) {
-		const release = takeRunLock(lockPath, version);
-		if (release !== null) return release;
-		// Held. Only a provably DEAD owner may be displaced.
-		reclaimStaleRunLockOrRefuse(lockPath);
-	}
-	refuseUpdate('update.refused', 'Error. Could not take the code-update run lock.');
-}
-
-/**
- * One exclusive `wx` attempt: the release function when this process took the
- * lock, null when another holder has it. Any OTHER filesystem error is not a
- * contention answer and propagates.
- */
-function takeRunLock(lockPath: string, version: string): (() => void) | null {
-	let fd: number;
-	try {
-		fd = openSync(lockPath, 'wx');
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === 'EEXIST') return null;
-		throw error;
-	}
-	writeFileSync(
-		fd,
-		`${JSON.stringify({ pid: process.pid, version, startedAt: new Date().toISOString() })}\n`,
-	);
-	closeSync(fd);
-	return () => {
-		try {
-			rmSync(lockPath, { force: true });
-		} catch {
-			/* a released lock that cannot be removed is reclaimed by the dead-pid rule */
-		}
-	};
-}
-
-/**
- * REFUSE while the recorded owner is alive; remove the lock when it is provably
- * gone. A stale lock left by a successful swap (the process dies BY DESIGN in
- * the restart) must never wedge the next update.
- */
-function reclaimStaleRunLockOrRefuse(lockPath: string): void {
-	let owner: { pid?: number; version?: string } = {};
-	try {
-		owner = JSON.parse(readFileSync(lockPath, 'utf8')) as typeof owner;
-	} catch {
-		owner = {};
-	}
-	if (typeof owner.pid === 'number' && pidIsAlive(owner.pid)) {
+	const held = holdFileLock(lockPath);
+	if (held === null) {
+		const owner = readCodeRunLockOwner(lockPath);
 		refuseUpdate(
 			'update.refused',
-			`Error. A code update to ${owner.version ?? 'an unknown version'} is already running on this installation (pid ${owner.pid}) — wait for it to finish before starting another.`,
+			`Error. A code update, restore or restore-point deletion (${owner?.version ?? 'unknown'}) is already running on this installation${owner?.startedAt === undefined ? '' : ` since ${owner.startedAt}`} — wait for it to finish before starting another.`,
 		);
 	}
-	console.error(
-		`[code update] reclaiming a stale run lock at ${lockPath} (owner pid ${String(owner.pid ?? 'unknown')} is gone)`,
-	);
-	rmSync(lockPath, { force: true });
+	try {
+		writeOwner(held.fd, { version, startedAt: new Date().toISOString() });
+	} catch (error) {
+		console.warn(
+			`[code update] run lock taken, but its owner note could not be written (${(error as Error).message}) — kept: the note is a diagnostic`,
+		);
+	}
+	return held.release;
+}
+
+/** The holder's own note, in the locked file (truncated first: a longer older note never shows through). */
+function writeRunLockOwner(fd: number, owner: CodeRunLockOwner): void {
+	ftruncateSync(fd, 0);
+	writeFileSync(fd, `${JSON.stringify(owner)}\n`);
+}
+
+/** What the lock file says, or null (absent, empty, torn). A diagnostic, never a verdict. */
+function readCodeRunLockOwner(lockPath: string): CodeRunLockOwner | null {
+	try {
+		const parsed = JSON.parse(readFileSync(lockPath, 'utf8')) as CodeRunLockOwner;
+		return typeof parsed === 'object' && parsed !== null ? parsed : null;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Is the run lock held NOW (a code update or restore in progress), and by whom?
+ * null when free. A probe: takes and drops the lock when free (the panel, the
+ * restore-point delete). A root that does not exist yet = free.
+ */
+export function codeRunLockHolder(backupRoot: string): CodeRunLockOwner | null {
+	const lockPath = codeRunLockPath(backupRoot);
+	if (!existsSync(lockPath)) return null;
+	const held = holdFileLock(lockPath);
+	if (held === null) return readCodeRunLockOwner(lockPath) ?? {};
+	held.release();
+	return null;
 }
 
 /** Refuse a staging dir holding a PARKED tree (a previous run's failed swap
@@ -2137,8 +2232,7 @@ export async function updateCode(
 		cleanStagingDir(stagingDir);
 		// Released AFTER the staging sweep, so no other run can enter while this
 		// one is still touching the dir. On the success path the process dies in
-		// the restart moments later; the lock left behind names a pid that is
-		// gone, which the dead-owner rule reclaims on the next attempt.
+		// the restart moments later; the kernel drops its flock with it (RCX-305).
 		releaseRunLock();
 	}
 }

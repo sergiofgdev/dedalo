@@ -21,12 +21,22 @@
  * typology, no root terms, no children_tipo. ONTOLOGY keeps inactive/rootless
  * entries and pins typology_section_id '14'. Typologies dedup by section_id in
  * first-seen order.
+ *
+ * This projection is PRINCIPAL-FREE: root_terms are every stored root. The
+ * caller's grant AND record scope are applied by read.ts
+ * filterHierarchiesByGrant (scopeRootTermRecords — the predicate
+ * get_node_data applies, WC-2026-12-07-thesaurus-root-terms-record-scoped);
+ * never serve this payload without it.
  */
 
 import { canonicalizeStoredSectionId } from '../concepts/section_id.ts';
 import { sql } from '../db/postgres.ts';
 import { createOntologyCache } from '../ontology/cache_factory.ts';
-import { registerOntologyCacheClearer } from '../ontology/cache_invalidation.ts';
+import {
+	currentOntologyGeneration,
+	memoizeAtGeneration,
+	registerOntologyCacheClearer,
+} from '../ontology/cache_invalidation.ts';
 import { findFirstDescendantTipoByModel, getMatrixTableFromTipo } from '../ontology/resolver.ts';
 import { isTargetAllowed } from '../relations/picker_constraint.ts';
 import { composeContains, locatorJsonVariants } from '../search/containment.ts';
@@ -95,8 +105,9 @@ registerOntologyCacheClearer(clearChildrenTipoCache);
 async function getRelationChildrenTipo(sectionTipo: string): Promise<string | null> {
 	const cached = childrenTipoCache.get(sectionTipo);
 	if (cached !== undefined) return cached;
+	const generation = currentOntologyGeneration();
 	const found = await findFirstDescendantTipoByModel(sectionTipo, 'component_relation_children');
-	childrenTipoCache.set(sectionTipo, found);
+	memoizeAtGeneration(childrenTipoCache, sectionTipo, found, generation);
 	return found;
 }
 

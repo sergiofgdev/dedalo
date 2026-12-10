@@ -18,23 +18,25 @@
  * holders on a fake clock. Shared by the init gates (P4 act, P1 run integration).
  */
 import { createHash } from 'node:crypto';
+import { accessAsArgv, adminProvisionStatements } from '../../src/exec';
 import { dirname, join } from 'node:path';
-import type { ExecResult, InitExec, PairInvocation, ProvisionExec, RestoreconTarget, SemanageKind, TrustExec } from '../../src/provision/exec_contract';
-import type { TrustIo } from '../../src/provision/fapolicyd_trust';
-import { deriveTrust, trustLinesOf, trustRootsOf } from '../../src/provision/fapolicyd_trust';
+import type { AccessRequest, AdminProvisionRequest, ExecResult, GrantsRequest, InitExec, PairInvocation, ProvisionExec, PublicProbeRequest, RestoreconTarget, SemanageKind, FapolicydExec } from '../../src/provision/exec_contract';
 import { SELINUX_BOOLEANS } from '../../src/provision/exec_contract';
 import type { SelinuxModuleObserved } from '../../src/provision/selinux_module';
 import { SELINUX_MODULE_NAME, V2_TREE_TYPE } from '../../src/provision/selinux_module';
 import type { ProvisionIo } from '../../src/provision/apply';
-import { TEMP_SUFFIX } from '../../src/provision/apply';
+import { returnDirOf, TEMP_SUFFIX } from '../../src/provision/apply';
 import type { AgentLayout, HostDeclaration } from '../../src/provision/layout';
 import { canonicalDeclaration } from '../../src/provision/layout';
 import type { AccountGroups } from '../../src/provision/access';
 import type { DirFacts, LockFileSpec, LockIo, LockMode } from '../../src/provision/lock';
 import type { HostState, PathFacts, PinExpectation, UnitFacts } from '../../src/provision/plan';
 import { AGENT_TREE_WALK_CAP } from '../../src/provision/plan';
-import { INIT_TEMP_SUFFIX, procPathAllowed } from '../../src/provision/init/host_io';
+import { INIT_TEMP_SUFFIX, procPathAllowed, READ_CAP_BYTES, readLinesBackwardOver } from '../../src/provision/init/host_io';
+import type { BackwardRead } from '../../src/provision/init/types';
 import type { InitIo, MountRow, OperatorFile, SelinuxMode } from '../../src/provision/init/types';
+import { STAGE_DIR_NAME } from '../../src/provision/init/constants';
+import { INIT_HANDOVER_NAME, INIT_RULE_KEPT_NAME } from '../../src/provision/init/handover';
 
 interface Entry {
   type: 'dir' | 'file' | 'symlink';
@@ -168,7 +170,7 @@ export class FakeHost implements ProvisionIo {
       this.entries.set(bin, { type: 'file', uid: 0, gid: 0, mode: 0o755, body: '' });
     }
     this.entries.set(layout.agentEntry, { type: 'file', uid: 0, gid: 0, mode: 0o644, body: '' });
-    this.exec = this.buildExec();
+    this.exec = this.watchedForCwd(this.buildExec());
     this.lockIo = new FakeLockIo(path => {
       const entry = this.entries.get(path);
       return entry === undefined ? null : { type: entry.type, uid: entry.uid, mode: entry.mode };
@@ -178,6 +180,53 @@ export class FakeHost implements ProvisionIo {
   /** ProvisionIo.sleepSync: the reload polls advance the lock door's fake clock, never the wall clock. */
   sleepSync(ms: number): void {
     this.lockIo.sleepSync(ms);
+  }
+
+  /**
+   * THE PROCESS'S WORKING DIRECTORY (C10 S2/S3 F1), modelled as Bun has it: null = not modelled
+   * (a gate that never sets it); a path = where the process is. Once that directory is gone from
+   * `entries`, processCwd() throws ENOENT exactly as Bun's process.cwd() does, and every child the
+   * exec door starts then is recorded in `spawnedInGoneCwd` (it inherits a removed directory).
+   */
+  cwd: string | null = null;
+  readonly spawnedInGoneCwd: string[] = [];
+
+  cwdGone(): boolean {
+    return this.cwd !== null && this.cwd !== '/' && this.entries.get(this.cwd)?.type !== 'dir';
+  }
+
+  processCwd(): string {
+    if (this.cwd === null) return '/';
+    if (this.cwdGone()) throw new Error('ENOENT: process.cwd failed with error no such file or directory, the current working directory was likely removed without changing the working directory, uv_cwd');
+    return this.cwd;
+  }
+
+  /** Every exec door call, recorded when made from a removed working directory. */
+  private watchedForCwd<T extends object>(exec: T): T {
+    return new Proxy(exec, {
+      get: (target, name, receiver) => {
+        const value = Reflect.get(target, name, receiver);
+        if (typeof value !== 'function') return value;
+        return (...args: unknown[]) => {
+          if (this.cwdGone()) this.spawnedInGoneCwd.push(String(name));
+          return (value as (...a: unknown[]) => unknown).apply(target, args);
+        };
+      },
+    });
+  }
+
+  /**
+   * A pinned door, as the real one (apply.ts withPinnedDir): the directory to return to is taken
+   * through THE SAME guard (returnDirOf) from the modelled working directory, then the process ends
+   * there (the real door chdirs back). An unguarded process.cwd() throws here as it does in Bun.
+   */
+  protected throughPin<T>(fn: () => T): T {
+    const before = returnDirOf(() => this.processCwd());
+    try {
+      return fn();
+    } finally {
+      if (this.cwd !== null) this.cwd = before;
+    }
   }
 
   /** One recorded command: exit 1 when `failOn` names it, else 0. */
@@ -472,55 +521,85 @@ export class FakeHost implements ProvisionIo {
     return FAKE_TOKEN;
   }
 
-  /* ── fapolicyd (owner decision 2026-10-09) ── */
+  /* ── fapolicyd (C7 campaign 2026-11-30: one rule file, by directory) ── */
 
-  /** The daemon trustExec talks to: running or not, and the trust lines it loaded at its last update. */
-  readonly fapolicydDaemon = { active: true, loaded: new Set<string>() };
+  /** The daemon fapolicydExec talks to: running or not, the rule files it read at its last load, and its group's gid (null = no such group). */
+  readonly fapolicydDaemon: { active: boolean; loaded: Map<string, string>; gid: number | null } = { active: true, loaded: new Map(), gid: 973 };
 
-  /** ProvisionIo.trustExec: `--update` loads every trust.d file of this tree at once (the real one lags; the wait covers it). */
-  get trustExec(): TrustExec {
+  /**
+   * fapolicyd's 90-deny-execute, modelled for the Bun (C8 S4 F1, RHEL 10.2 defaults): when set and
+   * the daemon runs, `bun --version <bin>` is denied (exit 127, the loader's own words) unless a
+   * rule file the daemon has READ (a load or a restart, never a file merely written) has an
+   * `allow perm=execute all : dir=<d>/` line over <bin>. Opt-in: the other cases model no denial.
+   */
+  fapolicydDeniesUnadmitted = false;
+
+  protected fapolicydAdmits(bin: string): boolean {
+    return [...this.fapolicydDaemon.loaded.values()].some(body =>
+      body.split('\n').some(line => {
+        const dir = /^allow perm=execute all : dir=(\/.*\/)$/.exec(line)?.[1];
+        return dir !== undefined && bin.startsWith(dir);
+      }),
+    );
+  }
+
+  /**
+   * The real daemon's way with a LOAD (C11 S4b F4): `fagenrules --load` answers 0 once the daemon is
+   * signalled, and the daemon applies the rules LATER ('Daemon rules updated' up to 0.36 s after).
+   * Opt-in: a load then leaves `loaded` as it was until fapolicydApplyPending(), which reads rules.d
+   * as it is THEN (the daemon reads the files when it acts, not when it was signalled). A restart
+   * stays synchronous (Type=notify) and supersedes a pending load (review of 37ec020fc4 #2).
+   */
+  fapolicydReadsLater = false;
+  private fapolicydLoadPending = false;
+
+  /** rules.d as the daemon reads it now. */
+  private fapolicydRulesNow(): Map<string, string> {
+    return new Map(
+      [...this.entries].filter(([path, entry]) => entry.type === 'file' && dirname(path) === '/etc/fapolicyd/rules.d').map(([path, entry]) => [path, entry.body]),
+    );
+  }
+
+  /** The daemon applies the load it was signalled for (fapolicydReadsLater): rules.d read now. */
+  fapolicydApplyPending(): void {
+    if (this.fapolicydLoadPending) this.fapolicydDaemon.loaded = this.fapolicydRulesNow();
+    this.fapolicydLoadPending = false;
+  }
+
+  /** The daemon reads every rules.d file of this tree (a load, or a restart of a running daemon). */
+  private fapolicydRead(call: string): ExecResult {
+    const result = this.command(call);
+    if (result.code === 0) {
+      if (this.fapolicydReadsLater && call === 'fagenrules --load') this.fapolicydLoadPending = true;
+      else {
+        this.fapolicydDaemon.loaded = this.fapolicydRulesNow();
+        this.fapolicydLoadPending = false; // a restart read everything: nothing left to apply
+      }
+    }
+    return result;
+  }
+
+  /** ProvisionIo.fapolicydExec: `fagenrules --load` reads every rules.d file of this tree. */
+  get fapolicydExec(): FapolicydExec {
     return {
       fapolicydActive: () => this.fapolicydDaemon.active,
-      fapolicydUpdate: () => {
-        const result = this.command('fapolicyd-cli --update');
-        if (result.code === 0) {
-          this.fapolicydDaemon.loaded = new Set(
-            [...this.entries].filter(([path, entry]) => entry.type === 'file' && dirname(path) === '/etc/fapolicyd/trust.d').flatMap(([, entry]) => trustLinesOf(entry.body)),
-          );
-        }
-        return result;
-      },
-      fapolicydDump: () => this.command('fapolicyd-cli --dump-db', [...this.fapolicydDaemon.loaded].map(line => `filedb ${line}\n`).join('')),
-      sleep: ms => this.lockIo.sleepSync(ms),
+      fapolicydRulesLoad: () => this.fapolicydRead('fagenrules --load'),
+      // the same command, bounded (a fake daemon answers at once): logged as the same call
+      fapolicydRulesLoadBounded: () => this.fapolicydRead('fagenrules --load'),
+      fapolicydUpdate: () => this.command('fapolicyd-cli --update'),
+      // try-restart: a stopped daemon stays stopped (and reads the rules when it starts).
+      fapolicydRestart: () => (this.fapolicydDaemon.active ? this.fapolicydRead('systemctl try-restart fapolicyd') : this.command('systemctl try-restart fapolicyd')),
     };
   }
 
-  /** deriveTrust's reads over this virtual tree (the bodies are the bytes; mtimes are insertion order). */
-  trustIo(): TrustIo {
-    const order = [...this.entries.keys()];
-    return {
-      lstat: path => {
-        const entry = this.entries.get(path);
-        if (entry === undefined) return null;
-        return { type: entry.type, size: Buffer.byteLength(entry.body), nlink: 1, uid: entry.uid, mode: entry.mode, mtimeMs: order.indexOf(path) };
-      },
-      readDir: path =>
-        this.entries.get(path)?.type === 'dir'
-          ? [...this.entries.keys()].filter(p => p !== path && dirname(p) === path).map(p => p.slice(path === '/' ? 1 : path.length + 1))
-          : null,
-      readLink: path => this.entries.get(path)?.link ?? null,
-      hashFile: path => {
-        const entry = this.entries.get(path);
-        return entry?.type === 'file' ? { size: Buffer.byteLength(entry.body), sha256: sha256(entry.body) } : null;
-      },
-    };
-  }
-
-  /** state() as observeHost reports it for `layout` — with the fapolicyd trust observation on a fapolicyd layout. */
+  /** state() as observeHost reports it for `layout` — with the fapolicyd observation on a fapolicyd layout. */
   stateFor(layout: AgentLayout): HostState {
     const base = this.state();
-    if (layout.trust === null) return base;
-    return { ...base, trust: { derivation: deriveTrust(trustRootsOf(layout), this.trustIo()), daemonActive: this.fapolicydDaemon.active } };
+    if (layout.fapolicyd === null) return base;
+    const bunDir = dirname(layout.bunBin);
+    const bunDirEntries =
+      this.entries.get(bunDir)?.type === 'dir' ? [...this.entries.keys()].filter(path => path !== bunDir && dirname(path) === bunDir).map(path => path.slice(bunDir.length + 1)) : null;
+    return { ...base, fapolicyd: { daemonActive: this.fapolicydDaemon.active, gid: this.fapolicydDaemon.gid, bunDirEntries } };
   }
 
   /** The HostState observeHost would report for this virtual host (trust walk from '/'). */
@@ -737,17 +816,29 @@ export class FakeInitHost extends FakeHost implements InitIo {
   kernelRelease = '6.1.0-25-amd64';
   fapolicydActive = false;
   polkit: number | null = 126;
+  /** accessAs: `<user>:<path>` pairs an ACL grants (what the permission bits do not show). */
+  aclGrants = new Set<string>();
+  accessCalls: AccessRequest[] = [];
+  /** Every request HANDED to the door, recorded before its argv check (a refused one included). */
+  accessAttempts: AccessRequest[] = [];
   readonly mounts: MountRow[] = [
     { mountPoint: '/', fsType: 'ext4', readOnly: false, noexec: false, seclabel: false, context: null },
   ];
   /** `systemctl show <unit>` properties per bare unit name. */
-  readonly unitProps = new Map<string, Record<string, string>>();
+  /**
+   * `mariadb`: a server that runs, on a socket file discovery does not look at (no file of
+   * MARIADB_SOCKET_CANDIDATES is planted) — so the MariaDB questions are asked, as these hosts always
+   * were. A gate of the missing-MariaDB prerequisite (compare host.mariadb) deletes this entry.
+   */
+  /** Every `SHOW GRANTS` answers this (e.g. ERROR 2002: MariaDB stopped) whatever the model holds; null = the model / grantsResult. */
+  grantsOverride: { code: number; stdout: string; stderr: string } | null = null;
+  readonly unitProps = new Map<string, Record<string, string>>([['mariadb', { LoadState: 'loaded', ActiveState: 'active' }]]);
   readonly candidateUnits: string[] = [];
   /** Candidate units listed `loaded inactive dead` (a stopped unit systemd keeps loaded); every other one is listed running. */
   readonly listedInactive = new Set<string>();
   readonly shells = new Map<string, string>();
   /** Debian: enabled Apache modules (a2enmod/a2dismod mutate it). */
-  readonly apacheMods = new Set<string>(['ssl', 'proxy', 'proxy_http', 'headers']);
+  readonly apacheMods = new Set<string>(['ssl', 'alias', 'proxy', 'proxy_http', 'headers']);
   /** `bun --version` per binary path (absent = the binary prints nothing and exits 1). */
   readonly bunVersions = new Map<string, string>();
   /** Units whose master dies on reload (systemctl reload exits 0, then the unit is inactive). */
@@ -759,6 +850,49 @@ export class FakeInitHost extends FakeHost implements InitIo {
   /** /proc files readProcFile may serve (the allowlist still applies). */
   readonly procFiles = new Map<string, string>();
   readonly pairCalls: PairInvocation[] = [];
+  /**
+   * The web server as the public probe sees it: URL path → curl's write-out line
+   * (`<status>\t<content type>\t<redirect>`), or a whole result (an exit code). A path not listed
+   * answers `probeDefault`.
+   */
+  readonly probeAnswers = new Map<string, string | ExecResult>();
+  /** Leftover MariaDB option directories a killed earlier run left (sweepMariadbOptionDirs removes them all); and how often it ran. */
+  staleOptionDirs: string[] = [];
+  optionSweeps = 0;
+  probeDefault: string | ExecResult = { code: 7, stdout: '000\t\t', stderr: 'curl: (7) Failed to connect' };
+  readonly probeCalls: PublicProbeRequest[] = [];
+  /** What `SHOW GRANTS` answers for the account the door connects as. */
+  grantsResult: ExecResult = { code: 1, stdout: '', stderr: "ERROR 1045 (28000): Access denied for user 'x'@'localhost' (using password: YES)" };
+  readonly grantsCalls: GrantsRequest[] = [];
+  /**
+   * What `SHOW DATABASES` answers for that account (default: the database the init gates name,
+   * `web_db`, is there), and for the administrator through the socket (default: refused, as on a
+   * MariaDB whose root has a password).
+   */
+  databasesResult: ExecResult = { code: 0, stdout: 'information_schema\nweb_db\n', stderr: '' };
+  adminDatabasesResult: ExecResult = { code: 1, stdout: '', stderr: "ERROR 1698 (28000): Access denied for user 'root'@'localhost'" };
+  readonly adminDatabasesCalls: string[] = [];
+  /**
+   * A MARIADB WHOSE ADMINISTRATOR INIT IS (root through the socket file, no password): its
+   * databases and its accounts at 'localhost'. null (the default) = init is not let in:
+   * `adminDatabasesResult` answers, and the account doors answer `grantsResult` / `databasesResult`.
+   * With a model, EVERY MariaDB door answers from it, and mariadbAdminProvision changes it by
+   * reading the statements the real door would send (src/exec.ts adminProvisionStatements).
+   */
+  mariadbModel: { readonly databases: Set<string>; readonly accounts: Map<string, { password: string; readonly grants: Set<string>; readonly host?: string }> } | null = null;
+  /** With a model: root is its administrator through the socket file. false = the accounts answer as the model says, but root is not let in. */
+  rootLetIn = true;
+  /** A password rule this MariaDB enforces (simple_password_check): a password it refuses is ERROR 1819. */
+  passwordRule: RegExp | null = null;
+  /** Every request the provisioning door was given, and every statement it would have sent on stdin. */
+  readonly adminProvisionCalls: AdminProvisionRequest[] = [];
+  readonly adminStatements: string[] = [];
+  /** A refusal MariaDB answers the provisioning door with (null: it applies the statements). */
+  adminProvisionRefusal: ExecResult | null = null;
+  /** Supplementary members per group (`getent group`'s 4th field); usermod -aG adds to it. */
+  readonly groupMembers = new Map<string, string[]>();
+  /** The pid the next (re)start of a work unit gets; its /proc/<pid>/status is written from the account's groups then. */
+  private nextPid = 4000;
   pairResult: ExecResult = OK;
   /** `--system` accounts get ids below 1000 (the fake hands them out from 900, like useradd -r). */
   private nextId = 900;
@@ -775,6 +909,50 @@ export class FakeInitHost extends FakeHost implements InitIo {
     for (const unit of [layout.web.unit]) this.units.set(unit, { enabled: true, active: true });
   }
 
+  /**
+   * A work unit's main process starts NOW: a new pid whose /proc/<pid>/status carries the groups
+   * its account has in the databases at this moment (as initgroups would) — so a process started
+   * before a `usermod -aG` does not have the new group until the unit is restarted.
+   */
+  startWorkProcess(unitName: string): void {
+    const props = this.unitProps.get(unitName) ?? {};
+    const held = this.accountGroups.get(props.User ?? '') ?? { primary: 0, all: [] };
+    const pid = this.nextPid++;
+    this.unitProps.set(unitName, { ...props, MainPID: String(pid) });
+    this.procFiles.set(`/proc/${pid}/status`, `Name:\tbun\nUid:\t1500\t1500\t1500\t1500\nGid:\t${held.primary}\t${held.primary}\t${held.primary}\t${held.primary}\nGroups:\t${held.all.join(' ')} \n`);
+  }
+
+  /**
+   * A work system NO unit runs, started NOW by `user` (uid) from `checkout`: a new pid in /proc,
+   * its status naming the account and `bun`, its cwd the checkout, and the groups the account has
+   * in the databases at this moment (as a new login's initgroups would). Returns the pid.
+   */
+  startDraftProcess(user: string, uid: number, checkout: string, name = 'bun'): number {
+    const held = this.accountGroups.get(user) ?? { primary: 0, all: [] };
+    const pid = this.nextPid++;
+    if (!this.entries.has('/proc')) this.seedDir('/proc');
+    this.seedDir(`/proc/${pid}`);
+    this.seedLink(`/proc/${pid}/cwd`, checkout, checkout);
+    this.procFiles.set(`/proc/${pid}/status`, `Name:\t${name}\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\nGid:\t${held.primary}\t${held.primary}\t${held.primary}\t${held.primary}\nGroups:\t${held.all.join(' ')} \n`);
+    return pid;
+  }
+
+  /** The process `pid` ends (its /proc entries go). */
+  stopProcess(pid: number): void {
+    for (const path of [...this.entries.keys()]) if (path === `/proc/${pid}` || path.startsWith(`/proc/${pid}/`)) this.entries.delete(path);
+    this.procFiles.delete(`/proc/${pid}/status`);
+  }
+
+  /** `<bin> --version`: denied (127) while a running fapolicyd has not read a rule admitting it. */
+  private bunVersionRun(bin: string): ExecResult {
+    this.calls.push(`bun --version ${bin}`);
+    if (this.fapolicydDeniesUnadmitted && this.fapolicydDaemon.active && !this.fapolicydAdmits(bin)) {
+      return { code: 127, stdout: '', stderr: `${bin}: error while loading shared libraries: libc.so.6: cannot open shared object file: Operation not permitted` };
+    }
+    const version = this.entries.get(bin)?.type === 'file' ? this.bunVersions.get(bin) : undefined;
+    return version === undefined ? { code: 1, stdout: '', stderr: 'no bun' } : { code: 0, stdout: `${version}\n`, stderr: '' };
+  }
+
   protected override buildExec(): ProvisionExec & InitExec {
     const base = super.buildExec();
     const scripted = (name: string): ExecResult => {
@@ -784,7 +962,7 @@ export class FakeInitHost extends FakeHost implements InitIo {
     };
     const passwdLine = (name: string, uid: number) =>
       `${name}:x:${uid}:${this.accountGroups.get(name)?.primary ?? uid}::/nonexistent:${this.shells.get(name) ?? '/usr/sbin/nologin'}`;
-    const groupLine = (name: string, gid: number) => `${name}:x:${gid}:`;
+    const groupLine = (name: string, gid: number) => `${name}:x:${gid}:${(this.groupMembers.get(name) ?? []).join(',')}`;
     const debianOnly = (what: string) => {
       if (this.entries.get('/etc/debian_version')?.type !== 'file') throw new Error(`exec: ${what} exists only on the Debian family`);
     };
@@ -878,11 +1056,9 @@ export class FakeInitHost extends FakeHost implements InitIo {
         return result;
       },
       unzipBun: (zip, asset, dest) => this.command(`unzip ${zip} ${asset} ${dest}`),
-      bunVersion: bin => {
-        this.calls.push(`bun --version ${bin}`);
-        const version = this.entries.get(bin)?.type === 'file' ? this.bunVersions.get(bin) : undefined;
-        return version === undefined ? { code: 1, stdout: '', stderr: 'no bun' } : { code: 0, stdout: `${version}\n`, stderr: '' };
-      },
+      bunVersion: bin => this.bunVersionRun(bin),
+      // the same run, bounded (a fake Bun answers at once): logged as the same call
+      bunVersionProbe: bin => this.bunVersionRun(bin),
       pairAsEngine: invocation => {
         this.calls.push(`pair ${invocation.verb} ${invocation.name}${invocation.dryRun ? ' --dry-run' : ''}`);
         this.pairCalls.push(invocation);
@@ -895,7 +1071,167 @@ export class FakeInitHost extends FakeHost implements InitIo {
         return result;
       },
       webVersion: bin => scripted(`web -v ${bin}`),
+      engineGroupCreate: name => {
+        const result = created('group', name);
+        if (result.code === 0) this.groups.set(name, this.nextId++);
+        return result;
+      },
+      engineGroupJoin: (group, user) => {
+        const result = this.command(`usermod -aG ${group} ${user}`);
+        if (result.code !== 0) return result;
+        const gid = this.groups.get(group);
+        if (gid === undefined || !this.users.has(user)) return { code: 6, stdout: '', stderr: `usermod: group '${group}' or user '${user}' does not exist` };
+        this.groupMembers.set(group, [...new Set([...(this.groupMembers.get(group) ?? []), user])]);
+        const held = this.accountGroups.get(user) ?? { primary: this.users.get(user) as number, all: [this.users.get(user) as number] };
+        this.accountGroups.set(user, { primary: held.primary, all: [...new Set([...held.all, gid])] });
+        return result;
+      },
+      restartWorkUnit: unitName => {
+        const result = this.command(`restart ${unitName}`);
+        if (result.code !== 0) return result;
+        this.units.set(unitName, { ...this.unit(unitName), active: !this.restartFails.has(unitName) });
+        this.startWorkProcess(unitName);
+        return result;
+      },
+      publicProbe: request => {
+        // Never the request's `insecure` flag alone in `calls`: the argv gate reads probeCalls.
+        this.calls.push(`probe ${request.path}`);
+        this.probeCalls.push(request);
+        const answer = this.probeAnswers.get(request.path) ?? this.probeDefault;
+        return typeof answer === 'string' ? { code: 0, stdout: answer, stderr: '' } : answer;
+      },
+      sweepMariadbOptionDirs: () => {
+        this.optionSweeps += 1;
+        return this.staleOptionDirs.splice(0);
+      },
+      mariadbShowGrants: request => {
+        // The password is in grantsCalls only (a gate asserts it is nowhere else).
+        this.calls.push(`show grants ${request.user}`);
+        this.grantsCalls.push(request);
+        if (this.grantsOverride !== null) return this.grantsOverride;
+        if (this.mariadbModel === null) return this.grantsResult;
+        const account = this.modelAccount(request);
+        if (account === null) return { code: 1, stdout: '', stderr: "ERROR 1045 (28000): Access denied for user 'x'@'localhost' (using password: YES)" };
+        const at = `\`${request.user}\`@\`${account.host ?? 'localhost'}\``;
+        const lines = [`GRANT USAGE ON *.* TO ${at} IDENTIFIED BY PASSWORD '*0000'`, ...[...account.grants].map(name => `GRANT SELECT ON \`${name.replace(/_/g, '\\\\_')}\`.* TO ${at}`)];
+        return { code: 0, stdout: `${lines.join('\n')}\n`, stderr: '' };
+      },
+      mariadbShowDatabases: request => {
+        this.calls.push(`show databases ${request.user}`);
+        if (this.mariadbModel === null) return this.databasesResult;
+        const account = this.modelAccount(request);
+        if (account === null) return { code: 1, stdout: '', stderr: 'ERROR 1045 (28000): Access denied' };
+        const seen = [...account.grants].filter(name => this.mariadbModel?.databases.has(name));
+        return { code: 0, stdout: `${['information_schema', ...seen].join('\n')}\n`, stderr: '' };
+      },
+      mariadbAdminGrants: socket => {
+        this.calls.push(`admin grants ${socket}`);
+        if (this.mariadbModel === null || !this.rootLetIn) return this.adminDatabasesResult;
+        return { code: 0, stdout: "GRANT ALL PRIVILEGES ON *.* TO `root`@`localhost` IDENTIFIED VIA mysql_native_password USING 'invalid' OR unix_socket WITH GRANT OPTION\nGRANT PROXY ON ''@'%' TO 'root'@'localhost' WITH GRANT OPTION\n", stderr: '' };
+      },
+      mariadbAdminAccounts: socket => {
+        this.calls.push(`admin accounts ${socket}`);
+        if (this.mariadbModel === null || !this.rootLetIn) return this.adminDatabasesResult;
+        // `SELECT User, Host`, as the client's batch mode prints it: one row a line, tab-separated — every host part.
+        const rows = [...this.mariadbModel.accounts].map(([user, account]) => `${user}\t${account.host ?? 'localhost'}`);
+        return { code: 0, stdout: `${['mariadb.sys\tlocalhost', 'root\tlocalhost', ...rows].join('\n')}\n`, stderr: '' };
+      },
+      mariadbAdminProvision: request => {
+        // The real door's own judgement and its own statements (it throws on a value outside its grammar).
+        const statements = adminProvisionStatements(request);
+        // Never the request's password in `calls`: the gates read adminProvisionCalls / adminStatements.
+        this.calls.push(`admin provision ${request.account} ${request.user} ${request.databases.join(',')}`);
+        this.adminProvisionCalls.push(request);
+        this.adminStatements.push(...statements);
+        if (this.adminProvisionRefusal !== null) return this.adminProvisionRefusal;
+        if (this.mariadbModel === null || !this.rootLetIn) return { code: 1, stdout: '', stderr: 'ERROR 1698' };
+        // As the client does: it stops at the first statement MariaDB refuses, and says its number and line.
+        for (const [index, statement] of statements.entries()) {
+          const refused = this.applyStatement(statement);
+          if (refused !== null) return { code: 1, stdout: '', stderr: `ERROR ${refused} at line ${index + 1}` };
+        }
+        return { code: 0, stdout: '', stderr: '' };
+      },
+      accessAs: request => {
+        this.accessAttempts.push(request);
+        // The real door judges every value before it spawns, and THROWS (exec.ts accessAsArgv): so does this one.
+        accessAsArgv(request);
+        this.calls.push(`access as ${request.user} ${request.need} ${request.path}`);
+        this.accessCalls.push(request);
+        // The kernel's answer: the permission bits for that identity (owner, else group, else
+        // others), or an access list naming it (what the bits do not show).
+        return { code: this.aclGrants.has(`${request.user}:${request.path}`) || this.bitsAllow(request) ? 0 : 1, stdout: '', stderr: '' };
+      },
+      mariadbAdminDatabases: socket => {
+        this.calls.push(`admin databases ${socket}`);
+        this.adminDatabasesCalls.push(socket);
+        if (this.mariadbModel === null || !this.rootLetIn) return this.adminDatabasesResult;
+        return { code: 0, stdout: `${['information_schema', 'mysql', ...this.mariadbModel.databases].join('\n')}\n`, stderr: '' };
+      },
     };
+  }
+
+  /** What the permission bits give an accessAs identity on its directory (POSIX: the first class that matches decides). */
+  private bitsAllow(request: AccessRequest): boolean {
+    const entry = this.entries.get(request.path);
+    if (entry === undefined) return false;
+    const uid = this.users.get(request.user);
+    const gids = [request.group, ...request.groups].flatMap(name => this.groups.get(name) ?? []);
+    const shift = uid !== undefined && entry.uid === uid ? 6 : gids.includes(entry.gid) ? 3 : 0;
+    const wanted = request.need === 'list' ? 0o5 : 0o1;
+    return ((entry.mode >> shift) & wanted) === wanted;
+  }
+
+  /** The model's account a request connects as, when its password is the account's; else null (MariaDB's 1045). */
+  private modelAccount(request: GrantsRequest): { password: string; readonly grants: Set<string>; readonly host?: string } | null {
+    const account = this.mariadbModel?.accounts.get(request.user);
+    return account === undefined || account.password !== request.password ? null : account;
+  }
+
+  /** The model's row for `user`@`host`, or undefined (MariaDB keeps the same name at two host parts apart). */
+  private modelRow(user: string, host: string): { password: string; readonly grants: Set<string>; readonly host?: string } | undefined {
+    const account = this.mariadbModel?.accounts.get(user);
+    return account !== undefined && (account.host ?? 'localhost') === host ? account : undefined;
+  }
+
+  /**
+   * One statement of the provisioning door, applied to the model as MariaDB would: the four shapes
+   * the door sends and no other (a statement of another shape is a gate failure, thrown). Returns
+   * MariaDB's error number when it refuses the statement, else null.
+   */
+  private applyStatement(statement: string): number | null {
+    const model = this.mariadbModel;
+    if (model === null) return null;
+    const create = /^CREATE DATABASE IF NOT EXISTS `([^`]+)` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;$/.exec(statement);
+    if (create !== null) {
+      model.databases.add(create[1] as string);
+      return null;
+    }
+    const user = /^CREATE USER IF NOT EXISTS '([^']+)'@'([^']+)' IDENTIFIED BY '([^']+)';$/.exec(statement);
+    if (user !== null) {
+      // IF NOT EXISTS: an account that exists keeps its password. A new row beside the same name at another host part is a gate failure.
+      if (this.modelRow(user[1] as string, user[2] as string) !== undefined) return null;
+      if (model.accounts.has(user[1] as string)) throw new Error('fake MariaDB: a second row for an account that exists at another host part (it would shadow it)');
+      if (this.passwordRule !== null && !this.passwordRule.test(user[3] as string)) return 1819;
+      model.accounts.set(user[1] as string, { password: user[3] as string, grants: new Set(), host: user[2] as string });
+      return null;
+    }
+    const alter = /^ALTER USER '([^']+)'@'([^']+)' IDENTIFIED BY '([^']+)';$/.exec(statement);
+    if (alter !== null) {
+      const account = this.modelRow(alter[1] as string, alter[2] as string);
+      if (account === undefined) return 1396;
+      if (this.passwordRule !== null && !this.passwordRule.test(alter[3] as string)) return 1819;
+      account.password = alter[3] as string;
+      return null;
+    }
+    const grant = /^GRANT SELECT ON `([^`]+)`\.\* TO '([^']+)'@'([^']+)';$/.exec(statement);
+    if (grant !== null) {
+      const account = this.modelRow(grant[2] as string, grant[3] as string);
+      if (account === undefined) return 1133;
+      account.grants.add((grant[1] as string).replace(/\\_/g, '_'));
+      return null;
+    }
+    throw new Error(`fake MariaDB: a statement of a shape the door must never send (${statement.split(' ').slice(0, 2).join(' ')} …)`);
   }
 
   /* ── facts the act/observe passes read ── */
@@ -939,6 +1275,14 @@ export class FakeInitHost extends FakeHost implements InitIo {
   }
 
   writeBytesAtomic(path: string, bytes: Uint8Array, mode: number, uid: number, gid: number, pin?: PinExpectation): void {
+    if (pin !== undefined && this.pinnedRead(path)) {
+      this.throughPin(() => this.writeBytesAtomicHere(path, bytes, mode, uid, gid, pin));
+      return;
+    }
+    this.writeBytesAtomicHere(path, bytes, mode, uid, gid, pin);
+  }
+
+  private writeBytesAtomicHere(path: string, bytes: Uint8Array, mode: number, uid: number, gid: number, pin?: PinExpectation): void {
     if (pin !== undefined) this.pins.set(`writeBytesAtomic ${path}`, pin);
     this.calls.push(`writeBytesAtomic ${path}`);
     if (this.failOn === `writeBytesAtomic ${path}`) throw new Error(`EIO: simulated failure writing ${path}`);
@@ -992,16 +1336,130 @@ export class FakeInitHost extends FakeHost implements InitIo {
     else entry.body += text;
   }
 
+  /**
+   * Every path whose CONTENT a read door was asked for (readOperatorFile, readRootFile, the tree
+   * reader's readFile), found or not — what init's own runtime opens: the census of
+   * tests/init_runtime_opens.test.ts (review febefad040 F2).
+   */
+  readonly opened = new Set<string>();
+
   readOperatorFile(path: string): OperatorFile {
+    this.opened.add(path);
     const entry = this.entries.get(path);
     if (entry?.type !== 'file') throw new Error(`init io: refusing '${path}': not a regular file`);
     const bytes = entry.bytes ?? new TextEncoder().encode(entry.body);
     return { bytes: new Uint8Array(bytes), uid: entry.uid, gid: entry.gid, mode: entry.mode, sha: sha256(bytes) };
   }
 
-  readRootFile(path: string): string | null {
+  /**
+   * As the real door (host_io.ts): every ancestor but the parent root's and closed to others; ONE
+   * exception, an untrusted grandparent, read only through the pin the caller states for the parent.
+   */
+  readRootFile(path: string, pin?: PinExpectation): string | null {
+    const read = this.readRootFileOrWhy(path, pin);
+    return 'text' in read ? read.text : null;
+  }
+
+  /** As the real door: the text, `absent`, or WHY it was refused (the door's own words). */
+  readRootFileOrWhy(path: string, pin?: PinExpectation): { readonly text: string } | { readonly absent: true } | { readonly why: string } {
+    this.opened.add(path);
+    try {
+      if (this.untrustedRead(path, pin)) throw new Error(`init io: refusing '${path}': its grandparent is not root's, and no pinned parent was stated`);
+      if (this.readFails.has(path)) throw new Error(`init io: refusing '${path}': cannot read it (EIO)`);
+      const read = () => {
+        const entry = this.entries.get(path);
+        if (entry === undefined) return null;
+        if (entry.type !== 'file') throw new Error(`init io: refusing '${path}': not a regular file`);
+        // As the real door: a file over READ_CAP_BYTES is refused (host_io.ts readAll).
+        if (Buffer.byteLength(entry.body) > READ_CAP_BYTES) throw new Error(`init io: refusing '${path}': larger than ${READ_CAP_BYTES} bytes`);
+        return entry.body;
+      };
+      const text = pin !== undefined && this.pinnedRead(path) ? this.throughPin(read) : read();
+      return text === null ? { absent: true } : { text };
+    } catch (error) {
+      if (!this.entries.has(path)) return { absent: true };
+      return { why: (error as Error).message };
+    }
+  }
+
+  /** The uid init runs as, beside root (host_io readStageFileAt's owner set: root or this). */
+  selfUid = 0;
+
+  /** host_io readStageFileAt, as the real door: the stage 0700 and the file 0600, each owned by root or selfUid; regular, bounded. */
+  readStageFile(dir: string, name: string, capBytes: number): { readonly text: string } | { readonly absent: true } | { readonly why: string } {
+    const owners = new Set([0, this.selfUid]);
+    const path = `${dir}/${name}`;
+    this.opened.add(path);
+    const stage = this.entries.get(dir);
+    if (stage?.type !== 'dir') return { why: `'${dir}' is not a real directory` };
+    if (!owners.has(stage.uid) || stage.mode !== 0o700) return { why: `'${dir}' is not root's own 0700 stage (uid ${stage.uid}, mode ${stage.mode.toString(8)})` };
     const entry = this.entries.get(path);
-    return entry?.type === 'file' ? entry.body : null;
+    if (entry === undefined) return { absent: true };
+    if (entry.type === 'symlink') return { why: `refusing '${path}': it is a symbolic link — root never follows a link it did not create` };
+    if (entry.type !== 'file') return { why: `refusing '${path}': not a regular file` };
+    if (!owners.has(entry.uid) || entry.mode !== 0o600) return { why: `'${path}' is not root's own 0600 file (uid ${entry.uid}, mode ${entry.mode.toString(8)})` };
+    if (Buffer.byteLength(entry.body) > capBytes) return { why: `refusing '${path}': ${Buffer.byteLength(entry.body)} bytes is over the ${capBytes}-byte cap` };
+    return { text: entry.body };
+  }
+
+  /** Does the real door read `path` through withPinnedDir (its grandparent untrusted)? */
+  private pinnedRead(path: string): boolean {
+    const grandparent = dirname(dirname(path));
+    const entry = this.entries.get(grandparent);
+    return entry !== undefined && (entry.type !== 'dir' || entry.uid !== 0 || (entry.mode & 0o022) !== 0);
+  }
+
+  /** InitIo.takeHandover: the mark removed from a stage cwd (handover.ts), as the real door does. */
+  takeHandover(_say: (line: string) => void): string | null {
+    this.calls.push('takeHandover');
+    if (this.cwd === null || this.cwd.split('/').at(-1) !== STAGE_DIR_NAME) return null;
+    return this.entries.delete(`${this.cwd}/${INIT_HANDOVER_NAME}`) ? this.cwd : null;
+  }
+
+  /** InitIo.markRuleKept: the verdict file in the stage (handover.ts writeRuleKept). */
+  markRuleKept(dir: string, why: string, _say: (line: string) => void): void {
+    this.calls.push(`markRuleKept ${dir}`);
+    this.seedFile(`${dir}/${INIT_RULE_KEPT_NAME}`, `${why.replace(/\n/g, ' ')}\n`, 0o600);
+  }
+
+  /** process.chdir('/') (InitIo.leaveWorkingDirectory). */
+  leaveWorkingDirectory(): void {
+    if (this.cwd !== null) this.cwd = '/';
+  }
+
+  /** Paths whose read fails with an I/O error (EIO): the real read doors catch it and answer null. */
+  readonly readFails = new Set<string>();
+
+  /** Backward reads asked, with what each spent (bytes): a gate proves the budget held. */
+  readonly backwardReads: Array<{ path: string; spent: number; ended: BackwardRead }> = [];
+
+  /** As the real door (host_io.ts readLinesBackward, its own gate): newest line first, the budget in bytes, no whole-file cap. */
+  readRootFileBackward(path: string, visit: (line: string) => boolean, budgetBytes: number, pin?: PinExpectation): BackwardRead | null {
+    this.opened.add(path);
+    if (this.untrustedRead(path, pin) || this.readFails.has(path)) return null;
+    const entry = this.entries.get(path);
+    if (entry?.type !== 'file') return null;
+    const bytes = Buffer.from(entry.body);
+    const fd = { bytes };
+    let spent = 0;
+    const ended = readLinesBackwardOver(fd.bytes, visit, budgetBytes, n => { spent = n; });
+    this.backwardReads.push({ path, spent, ended });
+    return ended;
+  }
+
+  /** The read the real door refuses (null): an ancestor above the parent untrusted, past the pinned exception. */
+  private untrustedRead(path: string, pin: PinExpectation | undefined): boolean {
+    const untrusted = (dir: string) => {
+      const entry = this.entries.get(dir);
+      return entry !== undefined && (entry.type !== 'dir' || entry.uid !== 0 || (entry.mode & 0o022) !== 0);
+    };
+    const parent = dirname(path);
+    const above: string[] = [];
+    for (let at = dirname(parent); at !== '/' && at !== '.'; at = dirname(at)) above.push(at);
+    const [grandparent, ...higher] = above;
+    if (higher.some(untrusted)) return true;
+    if (grandparent === undefined || !untrusted(grandparent)) return false;
+    return pin?.parent !== parent;
   }
 
   removeOperatorFile(path: string, expected: string): void {
@@ -1035,6 +1493,7 @@ export class FakeInitHost extends FakeHost implements InitIo {
     },
     realpath: (path: string) => this.realpath(path),
     readFile: (path: string) => {
+      this.opened.add(path);
       const entry = this.entries.get(path);
       if (entry?.type !== 'file') throw new Error(`not a regular file: ${path}`);
       return new Uint8Array(entry.bytes ?? new TextEncoder().encode(entry.body));

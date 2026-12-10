@@ -41,6 +41,7 @@ import { resolveDataTipo } from '../ontology/alias.ts';
 import { createOntologyCache } from '../ontology/cache_factory.ts';
 import {
 	currentOntologyGeneration,
+	memoizeAtGeneration,
 	registerOntologyCacheClearer,
 } from '../ontology/cache_invalidation.ts';
 import { labelByTipo, resolveLabel, termByTipo } from '../ontology/labels.ts';
@@ -57,6 +58,7 @@ import { requiredOntologyTld } from '../ontology/tld.ts';
 import { type DataframeDeletePolicy, dataframeDeletePolicyOf } from '../relations/dataframe.ts';
 import type { ElementNode } from '../relations/element_registry.ts';
 import { declaredOrderOf } from '../relations/order_locators.ts';
+import type { JudgedConfig } from '../relations/request_config/client_config.ts';
 import type { ParsedRequestConfigItem } from '../relations/request_config/explicit.ts';
 import type { RqoRequestConfigItem } from '../relations/request_config/from_rqo.ts';
 import { stampSectionContext } from '../section/context.ts';
@@ -538,9 +540,41 @@ async function buildCore(
 		sectionListChildView,
 	};
 	// skip memoizing a core built across an ontology write (it may hold the
-	// pre-edit css/properties): the caller still gets it
-	if (generation === currentOntologyGeneration()) coreCache.set(cacheKey, core);
+	// pre-edit css/properties) or inside a transaction (S1-14): the caller
+	// still gets it
+	await memoizeCore(cacheKey, core, generation, sectionTipo);
 	return core;
+}
+
+/**
+ * The structural-core cache's bound (RCX-162): its key carries the CLIENT's
+ * section_tipo and mode, so an unbounded Map grew the heap per distinct pair a
+ * caller invented. The same count cap as the resolver's node cache, oldest
+ * tenth dropped; and a core for a section tipo that names no ontology node is
+ * served but never memoized.
+ */
+const MAX_CORE_CACHE_ENTRIES = 10000;
+
+async function memoizeCore(
+	cacheKey: string,
+	core: StructureContextCoreInternal,
+	generation: number,
+	sectionTipo: string,
+): Promise<void> {
+	if ((await getNode(sectionTipo)) === null) return;
+	if (coreCache.size >= MAX_CORE_CACHE_ENTRIES) {
+		let dropped = 0;
+		for (const key of coreCache.keys()) {
+			coreCache.delete(key);
+			if (++dropped >= MAX_CORE_CACHE_ENTRIES / 10) break;
+		}
+	}
+	memoizeAtGeneration(coreCache, cacheKey, core, generation);
+}
+
+/** The structural-core cache's size (the RCX-162 bound gate). */
+export function structureContextCacheSize(): number {
+	return coreCache.size;
 }
 
 /**
@@ -728,7 +762,7 @@ export const contextLabelOf = labelByTipo;
  */
 async function resolveEntryColumnsMap(
 	tipo: string,
-	propertiesOverride: Record<string, unknown> | undefined,
+	propertiesOverride: JudgedConfig | undefined,
 	ownConfigProperties: unknown,
 	mode: string,
 ): Promise<unknown[]> {
@@ -1008,7 +1042,7 @@ async function contextRequestConfig(
 		configSectionTipo?: string;
 		mode: string;
 		lang: string;
-		propertiesOverride?: Record<string, unknown>;
+		propertiesOverride?: JudgedConfig;
 		configFrom: ContextConfigSource;
 	},
 	model: string,
@@ -1116,9 +1150,11 @@ export async function buildStructureContext(options: {
 	 * the properties echo, css, view and request_config ALL derive from the
 	 * override (epigraphy coins portal: the override's sqo_config.limit 1
 	 * beats the ontology's 9). Applied at STAMP time only; the cached core
-	 * is never touched. Threaded by the get_data context build.
+	 * is never touched. Threaded by the get_data context build. Only the
+	 * client-config door's output is accepted (request_config/client_config.ts,
+	 * owner ruling D1): a raw `source.properties` does not type-check.
 	 */
-	propertiesOverride?: Record<string, unknown>;
+	propertiesOverride?: JudgedConfig;
 	/**
 	 * TEMPORAL instance (WC-059/WC-079): suppress the component TOOLBAR. Every
 	 * tool on that strip acts on a RECORD — time machine history, propagate this
@@ -1553,7 +1589,7 @@ export async function buildStructureContext(options: {
 	const uploadFeatures = buildUploadFeatures(core.model, options.tipo, options.sectionTipo);
 	if (uploadFeatures !== null) entry.features = uploadFeatures;
 
-	// component_geolocation: the FULL context carries geo_provider + default_view, EVERY
+	// component_geolocation: the FULL context carries default_view, EVERY
 	// context carries tile_direct (geolocationFeatures, at the end of this file, says why).
 	if (core.model === 'component_geolocation') {
 		entry.features = geolocationFeatures(entry.properties, options.addRequestConfig !== false);
@@ -1897,10 +1933,8 @@ function resolveMapCamera(propView: { lat?: unknown; lon?: unknown; zoom?: unkno
  *     an array (usually empty). The SIMPLE context carries it too: the search panel builds its
  *     components without request config and still draws a map, whose base layer must not ask
  *     the proxy for a tile the route will refuse.
- *   - geo_provider + default_view (FULL context only): the Leaflet tile backend the client
- *     initialises (PHP component_geolocation_json.php:106-115; without it the map renders
- *     blank) — `properties.geo_provider` over DEDALO_GEO_PROVIDER — and the opening CAMERA when
- *     the record stores no coordinate (DEDALO_GEO_DEFAULT_LAT/LON/ZOOM; a view, never data: the
+ *   - default_view (FULL context only): the opening CAMERA when the record stores no
+ *     coordinate (DEDALO_GEO_DEFAULT_LAT/LON/ZOOM; a view, never data: the
  *     client never seeds current_value from it). Instance `properties.default_view`
  *     ({lat,lon,zoom}) overrides it all-or-nothing; numbers AND numeric strings are accepted
  *     (dd_ontology property JSON quotes numbers routinely), range-checked so a typo cannot open
@@ -1910,11 +1944,9 @@ function geolocationFeatures(properties: unknown, full: boolean): Record<string,
 	const tileDirect = directBuiltinIds();
 	if (!full) return { tile_direct: tileDirect };
 	const props = properties as
-		| { geo_provider?: unknown; default_view?: { lat?: unknown; lon?: unknown; zoom?: unknown } }
+		| { default_view?: { lat?: unknown; lon?: unknown; zoom?: unknown } }
 		| undefined;
-	const geoProvider = props?.geo_provider;
 	return {
-		geo_provider: typeof geoProvider === 'string' ? geoProvider : config.geoProvider,
 		default_view: resolveMapCamera(props?.default_view),
 		tile_direct: tileDirect,
 	};

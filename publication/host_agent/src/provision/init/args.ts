@@ -30,8 +30,10 @@ export const INIT_FLAGS: readonly InitFlag[] = Object.freeze([
   { flag: '--decide', value: '<item-id>=<option>', repeatable: true, help: 'answer one decision (repeatable)' },
   { flag: '--resume', value: null, repeatable: false, help: 'continue a run the journal shows unfinished' },
   { flag: '--dry-run', value: null, repeatable: false, help: 'discover and compare only; write nothing' },
+  { flag: '--questions', value: null, repeatable: false, help: 'list every question this host would be asked, with why and what each answer does; write nothing' },
   { flag: '--pair-name', value: '<name>', repeatable: false, help: "the engine's name for this agent (default: the instance)" },
   { flag: '--no-pair', value: null, repeatable: false, help: 'print the pairing instructions instead of pairing' },
+  { flag: '--abort', value: null, repeatable: false, help: 'forget the answers a run that did not finish kept (the next run asks every question again); change nothing else' },
 ].map(flag => Object.freeze(flag)));
 
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
@@ -43,6 +45,13 @@ export function initUsageLines(): string[] {
 
 function pathValue(flag: string, value: string): string | null {
   return ABSOLUTE_PATH_PATTERN.test(value) && !value.split('/').includes('..') ? null : `${flag} needs a clean absolute path`;
+}
+
+/** `--abort`, which does one thing: none of the flags that act, decide or only look go with it. */
+function abortOf(booleans: ReadonlySet<string>, decide: ReadonlyMap<string, string>): boolean | { readonly error: string } {
+  if (!booleans.has('--abort')) return false;
+  const excluded = decide.size > 0 || ['--yes', '--resume', '--dry-run', '--questions'].some(flag => booleans.has(flag));
+  return excluded ? { error: '--abort only forgets the kept answers; it takes none of --yes, --resume, --decide, --dry-run, --questions' } : true;
 }
 
 /** argv after `init`. `{error}` is USAGE; the message never echoes a value that could be a secret. */
@@ -106,8 +115,12 @@ export function parseInitArgs(argv: readonly string[]): InitArgs | { readonly er
   if (!PAIR_NAME_PATTERN.test(pairName)) return { error: `--pair-name must match ${PAIR_NAME_PATTERN.source}` };
   const noPair = booleans.has('--no-pair');
   if (noPair && values.has('--pair-name')) return { error: '--pair-name and --no-pair exclude each other' };
-  const dryRun = booleans.has('--dry-run');
+  const questions = booleans.has('--questions');
+  if (questions && (booleans.has('--yes') || booleans.has('--resume'))) return { error: '--questions only lists the questions; it takes neither --yes nor --resume' };
+  const dryRun = booleans.has('--dry-run') || questions;
   if (dryRun && booleans.has('--resume')) return { error: '--dry-run writes nothing; it cannot --resume' };
+  const abort = abortOf(booleans, decide);
+  if (typeof abort !== 'boolean') return abort;
   return Object.freeze({
     instance,
     draft: values.get('--draft') ?? null,
@@ -121,7 +134,9 @@ export function parseInitArgs(argv: readonly string[]): InitArgs | { readonly er
     decide,
     resume: booleans.has('--resume'),
     dryRun,
+    questions,
     pairName,
     noPair,
+    abort,
   });
 }

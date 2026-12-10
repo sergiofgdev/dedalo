@@ -48,8 +48,10 @@
  *
  * STUB MODE (spec.options.stub_run === true): the P0 lifecycle harness —
  * deterministic fake batches, no plan, no writes. Kept for the queue/SSE
- * gates (test/unit/diffusion_actions.test.ts); the real client never sends
- * the flag, and a stub run publishes nothing (no dd1758 'published' rows).
+ * gates (test/unit/diffusion_actions.test.ts). A TEST-PROCESS seam only
+ * (RCX-057): the diffuse door stores it only under isTestProcess, and this
+ * runner refuses it again outside one (jobs/runner_options.ts) — a stub run
+ * publishes nothing (no dd1758 'published' rows) yet would report done.
  */
 
 // S2-20 boot registration: the runner is its own process — load the component
@@ -57,12 +59,21 @@
 // resolution touches component models (see core/ontology/resolver.ts seam note).
 import '../core/components/registry.ts';
 import { readOptionalString, readString } from '../config/readers.ts';
+import { isTestProcess } from '../config/suite_database.ts';
 import { closeDatabasePool, withTransaction } from '../core/db/postgres.ts';
 import {
+	DECIDED_BY_RUNNER,
+	DIFFUSION_ACTION,
 	ensureDiffusionActivityTable,
 	logDiffusionActivity,
+	supersedeOwedUnpublishesOnPublish,
 } from '../core/diffusion_bridge/diffusion_delete.ts';
 import { DedaloError, isDedaloError, logError, toErrorBody } from '../core/errors/index.ts';
+import {
+	assertPublishableElement,
+	EXCLUSION_KEY,
+	EXCLUSION_TOOL,
+} from './api/excluded_elements.ts';
 import { startRunnerMediaCopyRelay } from './api/media_copy.ts';
 import type { DiffusionJobRow, JobLease } from './jobs/queue.ts';
 import {
@@ -81,14 +92,16 @@ import {
 	readRunLedger,
 	removedIdsFor,
 } from './jobs/run_ledger.ts';
+import { assertRunnableStub } from './jobs/runner_options.ts';
 import { RUNNER_HEARTBEAT_MS } from './jobs/scheduler.ts';
 import {
 	assertRunnerPool,
 	publicationTargetLockKey,
 	withFencedBatch,
 } from './jobs/target_fence.ts';
+import type { SectionPlan } from './plan/types.ts';
 import type { ResolvedBatch } from './resolve/resolver.ts';
-import type { WriterCloseContext, WriterRunSummary } from './writers/types.ts';
+import type { WriterCloseContext, WriterRunSummary, WriterSession } from './writers/types.ts';
 
 /** Parse `--<name> <value>` (also tolerates `--<name>=<value>`). */
 function parseArgument(argv: string[], name: string): string | null {
@@ -248,6 +261,40 @@ export function publishedRecordsOf(
 	const held = new Set(batch.skipped.map((entry) => String(entry.sectionId)));
 	return batch.records.filter(
 		(record) => record.status === 'publish' && !held.has(String(record.sectionId)),
+	);
+}
+
+/**
+ * Run a batch's unpublish (session.removeRecords) and, when the writer could
+ * not PROVE it complete (RCX-065 — e.g. the media markers were not withdrawn),
+ * turn that into a run error AND durable debt: one dd1758 unpublish_pending
+ * row per id for this element, inside the fenced unit, which the retry drain
+ * re-runs (idempotent DELETE + withdrawal) after asking the matrix verdict
+ * (ruling D7: an unpublish that cannot prove removal stays PENDING, never
+ * reported done). Exported for the gate (diffusion_unpublish_fault_matrix_native).
+ */
+export async function removeOrLedgerDebt(
+	session: Pick<WriterSession, 'removeRecords'>,
+	section: SectionPlan,
+	sectionIds: (number | string)[],
+	context: { elementTipo: string; userId: number; errorLines: string[] },
+): Promise<void> {
+	const removal = await session.removeRecords(section, sectionIds);
+	if (removal.unconfirmed === undefined) return;
+	for (const sectionId of removal.unconfirmed.sectionIds) {
+		await logDiffusionActivity({
+			sectionTipo: section.sectionTipo,
+			sectionId: Number(sectionId),
+			elementTipo: context.elementTipo,
+			action: DIFFUSION_ACTION.unpublishPending,
+			userId: context.userId,
+			// The runner's full gate decided it (plan override / failed gate / flag) and
+			// the rows are already gone: a restore never supersedes it (W7 review #6).
+			decidedBy: DECIDED_BY_RUNNER,
+		});
+	}
+	context.errorLines.push(
+		`${section.sectionTipo} ${removal.unconfirmed.sectionIds.length} record(s) not fully unpublished: ${removal.unconfirmed.reason} — ledgered pending for the retry queue`,
 	);
 }
 
@@ -467,7 +514,13 @@ async function runPublicationJob(job: DiffusionJobRow, lease: JobLease): Promise
 					}
 					await session.writeGraphs(batch.section, documents);
 				}
-				if (unpublishIds.length > 0) await session.removeRecords(batch.section, unpublishIds);
+				if (unpublishIds.length > 0) {
+					await removeOrLedgerDebt(session, batch.section, unpublishIds, {
+						elementTipo: job.spec.diffusion_element_tipo,
+						userId: job.owner_user_id,
+						errorLines: batchErrorLines,
+					});
+				}
 				// Owner C49: a record held back on an external OUTAGE keeps its previous
 				// publication — for a file writer that publication is a per-record file
 				// the close consolidates FROM THE MANIFEST, so the held records are carried
@@ -487,6 +540,16 @@ async function runPublicationJob(job: DiffusionJobRow, lease: JobLease): Promise
 				// per element (PHP diffusion_activity_logger convention; linked
 				// frontier records ride their primary's trail). FATAL on failure: a
 				// published record without its row is never unpublished on delete.
+				// W7 review 2 #1: the records this unit published settle any unpublish
+				// still owed for them on this element — committed with the write, so a
+				// retry can never remove what this run just made public.
+				await supersedeOwedUnpublishesOnPublish(
+					batch.section.sectionTipo,
+					publishing
+						.filter((record) => !vanished.has(String(record.sectionId)))
+						.map((record) => Number(record.sectionId)),
+					job.spec.diffusion_element_tipo,
+				);
 				let nextProcessed = processed;
 				if (isPrimary) {
 					for (const record of publishing) {
@@ -593,7 +656,32 @@ async function runPublicationJob(job: DiffusionJobRow, lease: JobLease): Promise
 	}
 }
 
-async function runJob(jobId: string, epoch: number): Promise<void> {
+/**
+ * The `msg` line of a failed run. The publication guard's two refusals (DIFF-Q6)
+ * are NOT run failures — nothing ran — so they say so, parallel to the stale-job
+ * sweeper's lines; every other failure keeps the 'Error. Diffusion run failed: '
+ * prefix the report model reads.
+ */
+function runFailureMsg(error: DedaloError, refusedBeforeRun: boolean): string {
+	if (refusedBeforeRun && error.code === 'diffusion.element_excluded') {
+		return `Not run: publication to this element is disabled (${EXCLUSION_TOOL} ${EXCLUSION_KEY})`;
+	}
+	if (refusedBeforeRun && error.code === 'tool.config_invalid') {
+		return `Not run: the ${EXCLUSION_TOOL} ${EXCLUSION_KEY} configuration is malformed`;
+	}
+	return `Error. Diffusion run failed: ${toErrorBody(error).message}`;
+}
+
+/**
+ * `testProcess` is THIS process's identity (isTestProcess) — a parameter only
+ * so the gate can drive the refusal of a stored `stub_run` outside a test
+ * process through the real runner (diffusion_runner_native.test.ts).
+ */
+async function runJob(
+	jobId: string,
+	epoch: number,
+	testProcess: boolean = isTestProcess(),
+): Promise<void> {
 	const lease: JobLease = { job_id: jobId, attempt: epoch };
 	const job = await getJobById(jobId);
 	if (job === null) {
@@ -632,8 +720,24 @@ async function runJob(jobId: string, epoch: number): Promise<void> {
 			}),
 		RUNNER_HEARTBEAT_MS,
 	);
+	// Set when the publication guard (not the run) threw — its msg says "Not run".
+	let refusedBeforeRun = false;
 	try {
+		// DIFF-Q6 (owner ruling 2026-11-27): the publication guard is re-checked on
+		// EVERY execution — first claim, resumed/requeued attempt, stub and real,
+		// in-process or spawned — BEFORE any plan compile, checkpoint, run ledger,
+		// dd1758 row or target I/O. A job queued before its element was added to
+		// tool_diffusion EXCLUDE_DIFFUSION_ELEMENTS is refused here (the catch
+		// below records it, lease-fenced) instead of publishing as queued. Same
+		// function as the diffuse door / requeue / sweeper: one rule, one place.
+		try {
+			await assertPublishableElement(job.spec.diffusion_element_tipo);
+		} catch (error) {
+			refusedBeforeRun = true;
+			throw error;
+		}
 		if ((job.spec.options as { stub_run?: unknown }).stub_run === true) {
+			assertRunnableStub(testProcess);
 			await runStubJob(job, lease);
 		} else {
 			await runPublicationJob(job, lease);
@@ -660,7 +764,7 @@ async function runJob(jobId: string, epoch: number): Promise<void> {
 		await finishJob(
 			lease,
 			'failed',
-			failedJobResult(typed, `Error. Diffusion run failed: ${toErrorBody(typed).message}`),
+			failedJobResult(typed, runFailureMsg(typed, refusedBeforeRun)),
 		).catch((finishError) => {
 			// The lease can be revoked between the failure and its record — the
 			// same law applies, and the abort must not become an unhandled throw.

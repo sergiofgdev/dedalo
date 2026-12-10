@@ -49,6 +49,7 @@ import {
 } from '../../../components/component_text_area/tag_grammar.ts';
 import { sql } from '../../../db/postgres.ts';
 import { getMatrixTableFromTipo, getModelByTipo, getNode } from '../../../ontology/resolver.ts';
+import { fitsInt4Id } from '../../../search/int4_id.ts';
 import type {
 	CandidateScope,
 	DesiredLocator,
@@ -58,6 +59,7 @@ import type {
 	ObservedDataLaw,
 	StoredLocator,
 } from './types.ts';
+import { EXTERNAL_LAW_ORDER } from './types.ts';
 
 /** The no-lang lang (relation data, untranslatable literals). */
 const NOLAN = 'lg-nolan';
@@ -97,20 +99,38 @@ export function tagLocatorsAcrossLangs(
 		typeof item.lang === 'string' && item.lang !== '' ? item.lang : NOLAN;
 	const textItems = items.filter((item) => item !== null && typeof item === 'object');
 	const locators: TagLocator[] = [];
-	const seen: string[] = [];
+	// A Set (RCX-105: the array scan was O(n²) on a text with ~80k distinct tags).
+	const seen = new Set<string>();
+	// Items grouped by lang ONCE: walking every item per lang was O(langs × items).
+	const itemsByLang = groupItemsByLang(textItems, langOf);
 	for (const lang of orderTextLangs(textItems.map(langOf), mainLang)) {
-		for (const item of textItems) {
-			if (langOf(item) !== lang || typeof item.value !== 'string') continue;
+		for (const item of itemsByLang.get(lang) ?? []) {
+			if (typeof item.value !== 'string') continue;
 			appendNewLocators(locators, seen, extractTagLocators(item.value, tags));
 		}
 	}
 	return locators;
 }
 
+/** The items of each lang, in their original order. */
+function groupItemsByLang(
+	items: readonly StoredTextItem[],
+	langOf: (item: StoredTextItem) => string,
+): Map<string, StoredTextItem[]> {
+	const byLang = new Map<string, StoredTextItem[]>();
+	for (const item of items) {
+		const lang = langOf(item);
+		const bucket = byLang.get(lang);
+		if (bucket === undefined) byLang.set(lang, [item]);
+		else bucket.push(item);
+	}
+	return byLang;
+}
+
 /** Appends each locator not seen yet (key-order-independent identity), in place. */
 function appendNewLocators(
 	locators: TagLocator[],
-	seen: string[],
+	seen: Set<string>,
 	extracted: readonly TagLocator[],
 ): void {
 	for (const locator of extracted) {
@@ -119,8 +139,8 @@ function appendNewLocators(
 				.sort()
 				.map((key) => [key, locator[key]]),
 		);
-		if (seen.includes(identity)) continue;
-		seen.push(identity);
+		if (seen.has(identity)) continue;
+		seen.add(identity);
 		locators.push(locator);
 	}
 }
@@ -185,12 +205,53 @@ function desiredFromSource(law: ObservedDataLaw, source: unknown): DesiredLocato
 	if (law.fn === 'copy') {
 		return items.filter((item) => item !== null && typeof item === 'object') as DesiredLocator[];
 	}
-	return tagLocatorsAcrossLangs(
-		items as StoredTextItem[],
-		law.tags,
-		// lang-law-exempt(observed_data.lang_order): the stored mirror is lang-agnostic (header, THE LANG RULE) — the union's lang ORDER is fixed by the install main data lang so the mirror never depends on who saved last; a request lang here would reintroduce exactly that
-		config.lang.dataLangDefault,
-	) as unknown as DesiredLocator[];
+	return (
+		tagLocatorsAcrossLangs(
+			items as StoredTextItem[],
+			law.tags,
+			// lang-law-exempt(observed_data.lang_order): the stored mirror is lang-agnostic (header, THE LANG RULE) — the union's lang ORDER is fixed by the install main data lang so the mirror never depends on who saved last; a request lang here would reintroduce exactly that
+			config.lang.dataLangDefault,
+		) as unknown as DesiredLocator[]
+	).map(projectTagLocator);
+}
+
+/**
+ * THE TAG PROJECTION (RCX-259): a tag payload is TEXT the editor typed, so only
+ * its address reaches the mirror — `{section_tipo, section_id, component_tipo}`.
+ * Every other key (`type`, `tag_id`, `section_top_*` …) is dropped and the item
+ * takes the observer's own relation type (the merge's fallbackType): kept, a
+ * payload `type: 'dd96'` forged an indexation edge in matrix_relation_index that
+ * no indexation component holds and no UI could remove.
+ */
+function projectTagLocator(locator: DesiredLocator): DesiredLocator {
+	const { section_tipo, section_id, component_tipo } = locator;
+	return typeof component_tipo === 'string'
+		? { section_tipo, section_id, component_tipo }
+		: { section_tipo, section_id };
+}
+
+/**
+ * The tag locators addressed at a section the mirror component declares as a
+ * target (the save door's gate 1, `isTargetAllowed`, same predicate); the rest
+ * are named for the log. A mirror with no declared target keeps them all — the
+ * gate's own declared exemption.
+ */
+export async function keepDeclaredTargets(
+	law: ObservedDataLaw,
+	hostSection: string,
+	locators: readonly DesiredLocator[],
+): Promise<{ kept: DesiredLocator[]; offTarget: string[] }> {
+	const { isTargetAllowed, resolveCallerTargets } = await import(
+		'../../../relations/picker_constraint.ts'
+	);
+	const targets = await resolveCallerTargets(law.observerTipo, hostSection);
+	const kept: DesiredLocator[] = [];
+	const offTarget = new Set<string>();
+	for (const locator of locators) {
+		if (await isTargetAllowed(targets, String(locator.section_tipo))) kept.push(locator);
+		else offTarget.add(String(locator.section_tipo));
+	}
+	return { kept, offTarget: [...offTarget] };
 }
 
 /** A section tipo safe to inline in a Postgres array literal (a resolved ontology tipo). */
@@ -244,7 +305,7 @@ async function groupLocatorsByTable(
 
 /**
  * The existence keys (recordKey) of the probed records present in one table.
- * Non-integer ids can match no row and are left out; `lock` takes FOR SHARE on
+ * Ids that are not int4 integers can match no row and are left out; `lock` takes FOR SHARE on
  * the rows found (a concurrent delete waits for the recompute's COMMIT).
  */
 async function existingKeysInTable(
@@ -252,7 +313,9 @@ async function existingKeysInTable(
 	{ tipos, ids }: TableProbe,
 	lock: boolean,
 ): Promise<string[]> {
-	const intIds = [...ids].filter((id) => Number.isSafeInteger(id));
+	// The int4 law (RCX-106): an id the column cannot hold names no row, and
+	// casting it threw 22003 inside every recompute of the mirror for good.
+	const intIds = [...ids].filter((id) => Number.isSafeInteger(id) && fitsInt4Id(id));
 	if (intIds.length === 0) return [];
 	const rows = (await sql.unsafe(
 		`SELECT section_tipo, section_id FROM "${table}"
@@ -287,6 +350,22 @@ async function keepExistingRecords(
 	};
 }
 
+/** The tag locators the mirror may hold (see {@link keepDeclaredTargets}); the rest logged and counted. */
+async function targetedTagLocators(
+	law: ObservedDataLaw,
+	{ targetSection, targetId }: LawComputeContext,
+	sourced: readonly DesiredLocator[],
+): Promise<DesiredLocator[]> {
+	const { kept, offTarget } = await keepDeclaredTargets(law, targetSection, sourced);
+	if (offTarget.length > 0) {
+		console.error(
+			`observer '${law.observerTipo}' @ ${targetSection}/${targetId}: tag locator(s) into a section the mirror does not target (${offTarget.join(', ')}) — not mirrored`,
+		);
+		incrementCounter('observers_observed_data_off_target');
+	}
+	return kept;
+}
+
 async function computeObservedData(
 	law: ObservedDataLaw,
 	context: LawComputeContext,
@@ -294,7 +373,7 @@ async function computeObservedData(
 	const { targetSection, targetId } = context;
 	const { getRelationTypeByTipo } = await import('../../../relations/save.ts');
 	const base = {
-		order: 'desired' as const,
+		order: EXTERNAL_LAW_ORDER.observed_data,
 		fallbackType: await getRelationTypeByTipo(law.observerTipo),
 		dropSelf: true,
 		freeze: false,
@@ -328,8 +407,9 @@ async function computeObservedData(
 		incrementCounter('observers_observed_data_unanswerable');
 		return answer([], [storage.defect]);
 	}
-	const desired = desiredFromSource(law, row.src);
-	if (law.fn === 'copy' || desired.length === 0) return answer(desired);
+	const sourced = desiredFromSource(law, row.src);
+	if (law.fn === 'copy' || sourced.length === 0) return answer(sourced);
+	const desired = await targetedTagLocators(law, context, sourced);
 	const { kept, defects } = await keepExistingRecords(desired, context.lock);
 	if (defects.length > 0) {
 		console.error(

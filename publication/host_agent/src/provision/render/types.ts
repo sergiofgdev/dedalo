@@ -10,7 +10,7 @@
 import { isAbsolute } from 'node:path';
 import { HOST_STAMP_INSTANCE, HOST_WIDE_KINDS, stamp } from '../hash';
 import type { AgentLayout, ModeKey, WebServer } from '../layout';
-import { MODES, groupName, ownerName } from '../layout';
+import { groupName, MODES, ownerName } from '../layout';
 
 /** Every kind a renderer produces, one renderer per kind (census both ways in plan.ts RENDERERS). */
 export const ARTIFACT_KINDS = [
@@ -30,8 +30,9 @@ export const ARTIFACT_KINDS = [
   'logrotate',
   // the v1 pool's own error log (<v1_var_base>/<instance>/v1/log), every site
   'logrotate_v1',
-  // owner decision 2026-10-09: root's fapolicyd trust oneshot (fapolicyd hosts only)
-  'trust_unit',
+  // owner ruling 2026-12-06 #5: root rotates and seals the audit trail (render/audit_rotate.ts)
+  'audit_rotate_unit',
+  'audit_rotate_timer',
 ] as const;
 export type ArtifactKind = (typeof ARTIFACT_KINDS)[number];
 

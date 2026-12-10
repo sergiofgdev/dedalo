@@ -9,7 +9,7 @@ API serves those databases to websites, integrations and AI agents — without e
 editing back-end.
 
 !!! info "What it is, in one sentence"
-    A resource-oriented, multi-database, read-only REST API (OpenAPI 3.1, spec version **2.1.0**)
+    A resource-oriented, multi-database, read-only REST API (OpenAPI 3.1, spec version **2.2.0**)
     over the diffusion-produced publication databases, built with **Bun + TypeScript**.
 
 ## What it is
@@ -63,10 +63,11 @@ compression → timing → request-id → http-cache → CORS / timeout → rout
   HTTP `ETag` / `304` lets clients and proxies skip transfers entirely.
 - **Validation:** environment config and every request are validated with Zod schemas.
 
-!!! note "`meta.response_time_ms`"
-    Every JSON success response carries the total server processing time under
-    `meta.response_time_ms` (mirrored in the `X-Response-Time` header). It is injected by a
-    middleware layer and is **excluded from the `ETag`**, so it never disturbs `304` validation.
+!!! note "`X-Response-Time`"
+    Every response carries the total server processing time in the `X-Response-Time` header.
+    The body is never rewritten to carry it: there is no `meta.response_time_ms` (removed
+    2026-11-30 — it cost every JSON body three extra copies). See
+    [HTTP semantics](http_semantics.md#response-timing-x-response-time).
 
 ## Quick Start
 
@@ -102,13 +103,16 @@ Edit `.env`. The most important variables (all read from the process environment
 | `BASE_PATH` | `/publication/server_api/v2` | URL prefix the API is mounted under |
 | `TRUST_PROXY` | *derived from `DEPLOYMENT_MODE`* | Honor `X-Forwarded-For` (client IP for rate limiting) — on behind apache/nginx, off standalone |
 | `TRUSTED_PROXY_HOPS` | `1` | How many `X-Forwarded-For` entries your own proxies append; the caller is read that many entries from the right |
-| `CACHE_MAX_AGE` | `60` | `Cache-Control: max-age` seconds (`0` → `no-cache`) |
+| `CACHE_MAX_AGE` | `60` | `Cache-Control: max-age` seconds (`0` → `no-cache`; `private` when `API_KEYS` is set) |
 | `REQUEST_TIMEOUT_MS` | `10000` | Request-level timeout (`0` disables) |
+| `DB_STATEMENT_TIMEOUT_MS` | `10000` | Per-statement MariaDB time limit, also on MCP (`0` disables) |
 | `API_KEYS` | _(empty)_ | Comma-separated keys; empty = open access |
-| `RATE_LIMIT_RPM` | `100` | Token-bucket rate limit per IP, per minute |
+| `RATE_LIMIT_RPM` | `100` | Token-bucket rate limit per client, per minute |
+| `RATE_LIMIT_IPV6_PREFIX` | `64` | IPv6 network length counted as one client |
+| `RATE_LIMIT_MAX_BUCKETS` | `100000` | Most clients metered at once; the rest share one overflow bucket |
 | `CORS_ORIGIN` | `*` | Allowed CORS origin |
 | `MAX_BODY_SIZE` | `65536` | Max request body size in bytes |
-| `MEDIA_BASE_URL` | `/dedalo/media` | Base URL prefix for media in AV fragment responses |
+| `MEDIA_BASE_URL` | `/dedalo/media` | Prefix for a media value stored as a bare file name; stored paths (`/dedalo/media/…`) and URLs are returned as stored |
 | `MCP_ENABLED` | `true` | Enable the Model Context Protocol endpoint |
 | `MCP_PATH` | `/mcp` | MCP endpoint path |
 | `LOG_LEVEL` | `info` | `debug` \| `info` \| `warn` \| `error` |
@@ -151,7 +155,7 @@ The API index (`GET /`) returns the `BASE_PATH`-prefixed entry-point links:
 ```json
 {
   "name": "Dédalo Publication API",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "links": {
     "databases": "/publication/server_api/v2/databases",
     "docs": "/publication/server_api/v2/docs",
@@ -176,7 +180,7 @@ offline, with no CDN dependencies:
 | `GET {BASE_PATH}/docs` | Interactive documentation landing |
 | `GET {BASE_PATH}/docs/swagger` | Swagger UI (plus its asset subpaths) |
 | `GET {BASE_PATH}/docs/scalar` | Scalar API reference (plus its asset subpaths) |
-| `GET {BASE_PATH}/openapi.yaml` | The raw OpenAPI 3.1 spec (version 2.1.0) |
+| `GET {BASE_PATH}/openapi.yaml` | The raw OpenAPI 3.1 spec (version 2.2.0) |
 
 ```bash
 # Fetch the machine-readable contract
@@ -200,7 +204,7 @@ publication/server_api/v2/
 ├── src/
 │   ├── index.ts        # Entry point: Bun.serve + middleware chain
 │   ├── config.ts       # Env config (Zod-validated) + derived lists (dbNames, apiKeys)
-│   ├── constants.ts    # API_VERSION = "2.1.0"
+│   ├── constants.ts    # API_VERSION = "2.2.0"
 │   ├── router.ts       # Path-parameter router; static routes first, then /:db/...
 │   ├── routes/         # One handler per resource (discovery, tables, records,
 │   │                   #   table-search, fragments, av-indexation-fragment, batch,

@@ -127,14 +127,28 @@ jobs:
     # MariaDB no-contact phase still running) — the same tier is 41 min in the CI image
     # on the developer Mac. The cap is a hang detector, not a budget; the durable fix is
     # sharding this job (scripts/test_shard.ts partition), not a higher number.
-    timeout-minutes: 90
+    # 2026-12-09 → 120 (owner ruling, the 7.0.0-beta.10 cut): green hosted runs now take
+    # ~74–81 min (f85e93d5cc 81, 6abb37de02 re-run 74; 3b4068483f ~76). On a slow-runner
+    # evening EVERY stage ran ~1.3x (7b60a0eb31: tripwires 8.5→11.4 min, unit tier
+    # 48.5→65 min, even the pre-test database build) and 7b60a0eb31 + 6abb37de02 were
+    # CANCELLED at 90 after "unit_baseline: no drift" + "parity_baseline: no drift", in
+    # the MariaDB tier — the cap was cutting off finished work, not catching a hang.
+    # Still a hang detector; still the durable fix is sharding (above), then re-pin DOWN.
+    timeout-minutes: 120
     # THE CI IMAGE (ci/image.json — scripts/lib/ci_image.ts), the one ci:local and GitLab
     # run: bun = .bun-version, pg18 client, Chromium, media tools, git. As uid 1001, the
     # runner user that owns the mounted workspace — never root, which defeats the
     # uid/permission gates. ci_workflow_tripwire holds this digest equal to the lock.
     container:
-      image: ghcr.io/dedalia-org/dedalo-ci@sha256:04a0d326338fb259c515fbd40a14ccee4b09e8de0b1c372f9c534c310f569f63
-      options: --user 1001 --shm-size 1g
+      image: ghcr.io/dedalia-org/dedalo-ci@sha256:b2667df601c4f8a5bc8ba85ea69f91673f64cf3759e3ce5effb62f0b833e438d
+      # --pid=host (owner ruling 2026-12-08): the job's container otherwise runs PID 1
+      # (`tail -f /dev/null`) and EVERY process as uid 1001, so no pid answers `kill -0`
+      # with EPERM and tree_backup_pid_lock_native's another-user-holder leg cannot run.
+      # The runner VM's PID 1 is root's init — the same root PID 1 ci:local --docker has
+      # (its perl wrapper) — so the leg runs on both hosts at one floor. Cost: the job
+      # sees the ephemeral VM's process list; it cannot signal it (another uid).
+      # ci_workflow_tripwire pins this option on the db job.
+      options: --user 1001 --pid=host --shm-size 1g
     # In a container job a service is reached by its NAME, not localhost (the tier
     # scripts default DB_HOST to 127.0.0.1 — hosted_env.sh — and honour this).
     env:
@@ -211,7 +225,7 @@ jobs:
     # runner user that owns the mounted workspace — never root, which defeats the
     # uid/permission gates. ci_workflow_tripwire holds this digest equal to the lock.
     container:
-      image: ghcr.io/dedalia-org/dedalo-ci@sha256:04a0d326338fb259c515fbd40a14ccee4b09e8de0b1c372f9c534c310f569f63
+      image: ghcr.io/dedalia-org/dedalo-ci@sha256:b2667df601c4f8a5bc8ba85ea69f91673f64cf3759e3ce5effb62f0b833e438d
       options: --user 1001 --shm-size 1g
     # In a container job a service is reached by its NAME, not localhost (the tier
     # scripts default DB_HOST to 127.0.0.1 — hosted_env.sh — and honour this).

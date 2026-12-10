@@ -1,11 +1,18 @@
 /**
  * Ordered schema migrations for TS-OWNED tables (audit S2-39, DEC-17 item 7).
  *
- * Scope: ONLY the `dedalo_ts_*` operational tables this server owns (job
- * queue, locks, session mirrors, future additions). The shared matrix/
- * dd_ontology schema is provisioned by the PHP installer during coexistence —
- * a TS-only matrix provisioning path is a documented CUTOVER blocker
- * (engineering/PRODUCTION.md §Schema; DEC-17/DEC-19), not this runner's job.
+ * Scope (corrected 2026-11-30, RCX-196 — the PHP installer it once deferred to
+ * is decommissioned): the `dedalo_ts_*` operational tables this server owns
+ * (job queue, locks, session mirrors, …) AND, through the NAMED classes below
+ * only, the SHARED matrix / dd_ontology schema and rows — an existing install
+ * (seed-restored once at birth, or v6-migrated with no seed at all) receives
+ * shared changes through no other lane. WHICH files touch the shared schema is
+ * not listed here (a hand-kept list drifts): migration_shared_row_tripwire
+ * judges every file against the named classes, per file. One cost note it
+ * backs (BOOT_INDEX_GRANDFATHERED): 0006 is a pre-ONLINE-class boot file that
+ * builds matrix_time_machine / matrix_activity indexes NON-concurrently — on a
+ * v6-migrated database it is still pending at the first v7 boot, so it is a
+ * LONG pre-listen step there (a full TM heap build per index), not a no-op.
  *
  * ONE NAMED EXCEPTION — a "seed-defect correction on shared rows" (2026-08-16,
  * first instance 0004_dd560_drop_view_tree.sql). A shipped seed can carry a
@@ -47,6 +54,25 @@
  *      reader queues behind it);
  *   4. the column's meaning is documented in its writer home and ledgered in
  *      engineering/wire_contract/.
+ *
+ * SECOND NAMED SCHEMA EXCEPTION — a "shared-schema new matrix table"
+ * (2026-11-28, first instance 0016_matrix_pending_task.sql: the dd1604 Pending
+ * tasks store, RCD-24). A section the master ontology adds with its OWN matrix
+ * table reaches an existing install (seed-restored once, or v6-migrated with no
+ * seed at all) only through this lane. Such a file may CREATE a shared table
+ * under FOUR constraints, gated by the same tripwire:
+ *   1. the file carries the tag comment `-- SHARED-SCHEMA NEW MATRIX TABLE:`
+ *      with its reason, and bounds its lock wait with `SET LOCAL lock_timeout`;
+ *   2. EVERY statement is the seed's own (install/db/seed/schema.sql, whitespace-
+ *      normalized): its CREATE SEQUENCEs and CREATE TABLE spelled `IF NOT
+ *      EXISTS` (the seed's constraints inline under the seed's names), its
+ *      COMMENT ON TABLE, its ALTER SEQUENCE … OWNED BY — nothing else, so a
+ *      migrated install and a fresh one hold the SAME table;
+ *   3. the seed carries no index or trigger on the table (the boot lane cannot
+ *      build one; db_assets declares any it needs, outside this file);
+ *   4. the table's writer and meaning are documented in its writer home and
+ *      ledgered in engineering/wire_contract/ — the tripwire's NEW_TABLE_LEDGER
+ *      row names both, and the WC entry must name the table and the file.
  *
  * Model (boring on purpose):
  * - migrations/ holds numbered files `NNNN_name.sql`, applied in filename

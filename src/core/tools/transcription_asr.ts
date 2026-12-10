@@ -18,6 +18,7 @@
  */
 
 import { segments_to_html as segmentsToHtml } from '../../../tools/tool_transcription/transcribers/lib/paragraphs.js';
+import type { MatrixJsonbColumn } from '../db/matrix.ts';
 import { DedaloError } from '../errors/index.ts';
 import type { Principal } from '../security/permissions.ts';
 // The ONE transcript formatter, shared verbatim with the browser engine (plain
@@ -431,9 +432,6 @@ export async function saveTranscriptionResult(
 	const data = segmentsToTcText(segments);
 
 	const { getModelByTipo, getMatrixTableFromTipo } = await import('../ontology/resolver.ts');
-	const { readMatrixRecord } = await import('../db/matrix.ts');
-	const { readComponentItems } = await import('../resolve/component_data.ts');
-
 	const model = await getModelByTipo(grant.componentTipo);
 	if (model === null) {
 		return { saved: false, msg: `unknown component tipo '${grant.componentTipo}'` };
@@ -442,16 +440,64 @@ export async function saveTranscriptionResult(
 	if (table === null) {
 		return { saved: false, msg: `no matrix table for section '${grant.sectionTipo}'` };
 	}
-	const record = await readMatrixRecord(table, grant.sectionTipo, grant.sectionId);
-	const items =
-		record !== null ? (readComponentItems(record, grant.componentTipo, model) ?? []) : [];
-	if (hasExistingTranscription(items, lang)) {
+	const { withTransaction } = await import('../db/postgres.ts');
+	try {
+		return await withTransaction(() => saveIfSliceEmpty({ grant, table, model, lang, data }));
+	} catch (error) {
+		// The refused save rolled back with the door's transaction; the caller
+		// still gets the save's own message, never a throw.
+		if (error instanceof TranscriptSaveRefused) return { saved: false, msg: error.refusal };
+		throw error;
+	}
+}
+
+/**
+ * A save that answered ok:false INSIDE the door's transaction. The save joins
+ * that transaction, so its own refusal rollback (runSaveAtomically) no longer
+ * applies — the door owns the choice and makes it here: throw, roll back
+ * whatever the refused save wrote, map back to an outcome outside (the
+ * pdf_transcription TranscriptionRefused shape).
+ */
+class TranscriptSaveRefused extends Error {
+	/** The save door's own public refusal (its ok:false message), carried as data. */
+	constructor(readonly refusal: string) {
+		super(refusal);
+	}
+}
+
+/** The locked write's coordinates: the grant, its resolved table/model, the slice and the text. */
+interface LockedTranscriptWrite {
+	grant: { sectionTipo: string; sectionId: number; componentTipo: string; userId: number };
+	table: string;
+	model: string;
+	lang: string;
+	data: string;
+}
+
+/**
+ * THE FILL-WHEN-EMPTY DECISION IS TAKEN ON THE LOCKED ROW (RCD-40 twin; the
+ * sibling of pdf_transcription decideUnderLock). Inside the caller's
+ * transaction: lock the row (readMatrixKeyForUpdate — held to COMMIT, refuses
+ * outside a transaction), re-read the items through the read chokepoint on the
+ * same connection, decide, and save — the save JOINS the transaction. An
+ * unlocked check let a curator transcript committed between the check and the
+ * write be REPLACED by the machine one (the update addresses item 1). A vanished
+ * row reads as empty: the save that follows refuses it. A refused save THROWS
+ * (TranscriptSaveRefused) so the door's transaction rolls back what it wrote.
+ */
+async function saveIfSliceEmpty(write: LockedTranscriptWrite): Promise<TranscriptionSaveOutcome> {
+	const { grant, model, lang, data } = write;
+	// The slice the save WRITES: a non-translatable target without lang
+	// versions stores lg-nolan whatever the job's lang — checking the request
+	// lang there never sees the stored transcript and the id-1 update replaces it.
+	const { effectiveSaveLang } = await import('../ontology/resolver.ts');
+	const sliceLang = await effectiveSaveLang(grant.componentTipo, model, lang);
+	if (hasExistingTranscription(await lockedTargetItems(write), sliceLang)) {
 		return {
 			saved: false,
 			msg: 'component already has data — skipped (delete the existing data to re-transcribe)',
 		};
 	}
-
 	const { saveComponentData } = await import('../section/record/save_component.ts');
 	const result = await saveComponentData({
 		componentTipo: grant.componentTipo,
@@ -467,10 +513,33 @@ export async function saveTranscriptionResult(
 		changedData: [{ action: 'update', id: 1, key: 0, value: { id: 1, value: data, lang } }],
 		userId: grant.userId,
 	});
-	return {
-		saved: result.ok,
-		msg: result.ok ? 'OK. Transcription saved' : result.message,
-	};
+	if (!result.ok) throw new TranscriptSaveRefused(result.message);
+	return { saved: true, msg: 'OK. Transcription saved' };
+}
+
+/** The target component's items read AFTER taking the row lock ([] when the row is gone). */
+async function lockedTargetItems(write: LockedTranscriptWrite): Promise<unknown[]> {
+	const { grant, table, model } = write;
+	const { getColumnNameByModel } = await import('../ontology/resolver.ts');
+	const { readMatrixKeyForUpdate } = await import('../db/matrix_write.ts');
+	const { readMatrixRecord } = await import('../db/matrix.ts');
+	const { readComponentItems } = await import('../resolve/component_data.ts');
+	const column = getColumnNameByModel(model);
+	if (column === null) {
+		throw new DedaloError('request.invalid_tipo', {
+			coordinates: { tipo: grant.componentTipo, section_tipo: grant.sectionTipo },
+		});
+	}
+	const locked = await readMatrixKeyForUpdate(
+		table,
+		grant.sectionTipo,
+		grant.sectionId,
+		column as MatrixJsonbColumn,
+		grant.componentTipo,
+	);
+	if (locked === null) return [];
+	const record = await readMatrixRecord(table, grant.sectionTipo, grant.sectionId);
+	return record === null ? [] : (readComponentItems(record, grant.componentTipo, model) ?? []);
 }
 
 /** The write door's name for a transcript written by this module (the grant's `door`). */

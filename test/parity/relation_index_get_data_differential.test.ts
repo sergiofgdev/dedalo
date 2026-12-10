@@ -1,8 +1,10 @@
 /**
  * Phase 6 gate: relation_index get_data differential — offset-aware inverse
- * paging + the pool-accumulation child quirk (locator pass i re-emits every
- * pool record so far; offset 0 seeds the pool with the pointing section's
- * representative record, later pages don't).
+ * paging + the record pool's children (offset 0 seeds the pool with the
+ * pointing section's representative record, later pages don't). PHP re-emitted
+ * every pool record so far on each locator pass; TS emits each pool record
+ * once — PHP's last pass (WC-2026-11-28-relation-index-pool-dump-linear, PHP
+ * side collapsed by collapseRelationIndexPoolDump, fixture untouched).
  */
 // GENERIC-TLD MIGRATED 2026-08-19 (phase 4 pilot, WC-2026-08-19-test-tld-replay).
 // The RQO names the CLONED thesaurus term (testcult1/1) and its cloned
@@ -20,6 +22,7 @@ import { dropTestCorpus, ensureTestCorpus } from '../../src/core/test_data/test_
 import {
 	adoptEntriesArrayContract,
 	adoptTipoIdMap,
+	collapseRelationIndexPoolDump,
 	normalizeSectionIdTypes,
 	stripCorpusScaleFields,
 } from './normalize.ts';
@@ -34,10 +37,37 @@ const INDEX_COMPONENT = 'testcult1020';
  */
 const CORPUS_SCOPE = [SECTION, `${'rsc'}205`];
 
+/**
+ * `phpRaw` / `collapsed`: the frozen PHP data[] length and its length once the
+ * pool re-dumps are collapsed (WC-2026-11-28-relation-index-pool-dump-linear:
+ * index item + 3 columns × (2+3) / (1+2+3) pool passes → index item + 3 × 3).
+ * Pinned so the projection can neither go vacuous nor silently widen.
+ */
 const CASES = [
-	{ name: 'offset 0', limit: 2, offset: 0 },
-	{ name: 'offset 2', limit: 3, offset: 2 },
+	{ name: 'offset 0', limit: 2, offset: 0, phpRaw: 16, collapsed: 10, seedDropped: 3 },
+	{ name: 'offset 2', limit: 3, offset: 2, phpRaw: 19, collapsed: 10, seedDropped: 0 },
 ];
+
+/**
+ * WC-2026-12-06-relation-index-context-seed (RCX-126), applied to the PHP side
+ * only: PHP seeded the offset-0 pool with each pointing section's MIN(section_id)
+ * record — here rsc205/1, which does NOT point at the term — and emitted its
+ * related_list cells. TS seeds from a POINTER and emits no non-pointer row. Drops
+ * the pool rows (after the index item) whose record is not among the index
+ * item's own entries (the page's pointers); the count is pinned per case, so the
+ * projection cannot widen into hiding a real pointer row.
+ */
+function dropNonPointerSeedRows(items: readonly Record<string, unknown>[]): {
+	items: Record<string, unknown>[];
+	dropped: number;
+} {
+	const [index, ...pool] = items;
+	if (index === undefined) return { items: [], dropped: 0 };
+	const entries = (Array.isArray(index.entries) ? index.entries : []) as Record<string, unknown>[];
+	const pointers = new Set(entries.map((entry) => `${entry.section_tipo}_${entry.section_id}`));
+	const kept = pool.filter((item) => pointers.has(`${item.section_tipo}_${item.section_id}`));
+	return { items: [index, ...kept], dropped: pool.length - kept.length };
+}
 
 function rqoOf(limit: number, offset: number): Record<string, unknown> {
 	return {
@@ -244,10 +274,18 @@ describe.if(hasPhpCredentials())(
 				// record. Without them the index would resolve 0 items here.)
 				expect((pair?.php ?? []).length).toBeGreaterThan(1);
 				expect((pair?.ts ?? []).length).toBeGreaterThan(1);
-				const phpItems = stripCorpusScaleFields((pair?.php ?? []).map(comparable), gate);
+				const phpDump = stripCorpusScaleFields((pair?.php ?? []).map(comparable), gate);
 				const tsItems = stripCorpusScaleFields((pair?.ts ?? []).map(comparable), gate);
-				expect(phpItems.length).toBeGreaterThan(1);
-				// ORDER matters here: the pool-accumulation duplicates are positional.
+				expect(phpDump.length).toBe(testCase.phpRaw);
+				// WC-2026-11-28-relation-index-pool-dump-linear: PHP's per-pass
+				// re-dumps collapsed to its last pass (proved pure repeats).
+				const collapsedItems = collapseRelationIndexPoolDump(phpDump).items;
+				expect(collapsedItems.length).toBe(testCase.collapsed);
+				// WC-2026-12-06-relation-index-context-seed: no non-pointer seed row.
+				const seedless = dropNonPointerSeedRows(collapsedItems);
+				expect(seedless.dropped).toBe(testCase.seedDropped);
+				const phpItems = seedless.items;
+				// ORDER matters here: pool order (the page's pointers).
 				expect(tsItems).toEqual(phpItems);
 			});
 			test(`${testCase.name}: related_list column context matches PHP`, () => {

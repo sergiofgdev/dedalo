@@ -3,24 +3,29 @@
  * secret guard. Every host effect is injected — nothing here touches a real host.
  */
 import { describe, expect, test } from 'bun:test';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { removeScratchDir, scratchDir } from '../../../test/helpers/scratch_dir';
 import type { ProvisionDeps } from '../src/provision/cli';
 import {
-  EXIT,
-  INIT_VERB,
   declarationTrustProblems,
+  EXIT,
   guarded,
   hostDeps,
+  INIT_HANDOVER_NAME,
+  INIT_VERB,
   parseArgs,
   run,
   secretShapedAssignment,
   siblingProblems,
+  takeInitHandover,
   usageLines,
 } from '../src/provision/cli';
-import type { LockHandle, LockHolder, LockMode } from '../src/provision/lock';
-import { LockBusy, LockRefused } from '../src/provision/lock';
+import { STAGE_DIR_NAME } from '../src/provision/init/constants';
 import type { HostDeclaration } from '../src/provision/layout';
 import { derive } from '../src/provision/layout';
+import type { LockHandle, LockHolder, LockMode } from '../src/provision/lock';
+import { LockBusy, LockRefused } from '../src/provision/lock';
 import type { PathFacts } from '../src/provision/plan';
 import { ENGINE_KEYS, TOKEN_PLACEHOLDER } from '../src/provision/render/engine_fragment';
 import { TLS_VALIDITY } from '../src/provision/tls';
@@ -251,6 +256,47 @@ describe('init dispatch (spec §2.3)', () => {
     });
     expect(bad.exitCode).toBe(EXIT.USAGE);
     expect(bad.stderr.toString()).toContain('init writes the declaration; give the draft with --draft');
+  });
+
+  // review4 of 802b6157df: install.sh runs init as a child while its fapolicyd rule is staged and
+  // reads ONE sign — the hand-over mark in the stage (its cwd). beta9 review4 S2 follow-up: the
+  // entry takes NOTHING; init takes it only once it can own the rule (run.ts, after the guards and
+  // INIT_BASE's ancestry: init_run.test.ts). An init ending earlier — a bad flag, the guards — leaves
+  // it, and install.sh undoes the rule itself.
+  test("the entry never takes install.sh's hand-over mark: a bad flag or a guard refusal leaves it; another verb too", () => {
+    const root = scratchDir('cli_handover', { realpath: true });
+    try {
+      const stage = join(root, STAGE_DIR_NAME);
+      const elsewhere = join(root, 'elsewhere');
+      mkdirSync(stage);
+      mkdirSync(elsewhere);
+      const cli = join(import.meta.dir, '..', 'src', 'provision', 'cli.ts');
+      const start = (cwd: string, ...argv: string[]) => {
+        writeFileSync(join(cwd, INIT_HANDOVER_NAME), '');
+        return Bun.spawnSync({ cmd: [process.execPath, cli, ...argv], cwd, env: { PATH: '/usr/bin:/bin' }, stdout: 'pipe', stderr: 'pipe' });
+      };
+      const refused = start(stage, 'init', 'test', '--dry-run');
+      expect(refused.exitCode).toBe(EXIT.REFUSED); // the guards refused a hand start: init never owned the rule
+      expect(existsSync(join(stage, INIT_HANDOVER_NAME))).toBe(true);
+      const usage = start(stage, 'init', 'test', '--no-such-flag');
+      expect(usage.exitCode).toBe(EXIT.USAGE);
+      expect(existsSync(join(stage, INIT_HANDOVER_NAME))).toBe(true);
+      start(elsewhere, 'init', 'test', '--dry-run');
+      expect(existsSync(join(elsewhere, INIT_HANDOVER_NAME))).toBe(true); // not a stage: not ours
+      start(stage, 'check', '--declaration', '/x');
+      expect(existsSync(join(stage, INIT_HANDOVER_NAME))).toBe(true); // not init: nothing handed over
+      // a mark that cannot be removed is said, never thrown (init runs all the same)
+      const said: string[] = [];
+      const blocked = join(root, 'blocked', STAGE_DIR_NAME);
+      mkdirSync(join(blocked, INIT_HANDOVER_NAME), { recursive: true });
+      takeInitHandover(blocked, line => said.push(line));
+      expect(said).toHaveLength(1);
+      expect(said[0]).toStartWith(`provision init: cannot remove the hand-over mark ${join(blocked, INIT_HANDOVER_NAME)}: `);
+      takeInitHandover(join(root, 'absent', STAGE_DIR_NAME), line => said.push(line));
+      expect(said).toHaveLength(1); // absent: nothing to say
+    } finally {
+      removeScratchDir(root);
+    }
   });
 
   test('guarded and siblingProblems are exported for init (spec §2.2)', () => {
@@ -485,8 +531,8 @@ describe('render / check / apply', () => {
   test('apply → OK (0); then check → OK (0) and a second apply writes nothing', () => {
     const h = harness();
     expect(exec(h, ['apply', 'test'])).toBe(EXIT.OK);
-    // 11 artifacts and state files, the two host lock files (created empty once, spec S12) and the provision record.
-    expect(h.out.at(-1)).toBe("provision: instance 'test' converged (14 file(s) written)");
+    // 13 artifacts and state files (the audit rotation's unit and timer among them), the two host lock files (created empty once, spec S12) and the provision record.
+    expect(h.out.at(-1)).toBe("provision: instance 'test' converged (16 file(s) written)");
     const after = h.host.mutations;
     expect(exec(h, ['check', 'test'])).toBe(EXIT.OK);
     expect(exec(h, ['apply', 'test'])).toBe(EXIT.OK);

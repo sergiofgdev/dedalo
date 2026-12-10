@@ -120,6 +120,18 @@ Everything checkable is checked BEFORE a write, and a refusal names what it foun
    was in the source. Archive the target sections together and the question does not arise.
 5. **Media**: a target file that exists with the same bytes is skipped; with different bytes it is
    refused unless `--on-existing-media overwrite`.
+6. **Media ownership** (RCX-185 — a manifest is untrusted input, so is its media list): a
+   `media.files[].path` at the media root or through a dot segment (the `.publication/`
+   access-control marker store, `.htaccess`, the generated nginx rule files, the test-media
+   marker), or naming an owner `(section_tipo, section_id)` that is not an archived record, is
+   refused at plan time. Every remaining path must be one the engine's media grammar derives for
+   its owner (`deriveSectionMediaPaths` over the archived record's own media column, every quality
+   × extension + the posterframe, against the destination's ontology) — checked right after the
+   ontology commit (the grammar needs the nodes, which may arrive with the archive) and before any
+   row or file is written. No override.
+7. **Security sections**: an archived `dd128` (users) or `dd234` (profiles) section is refused unless
+   the operator names it (`--security-sections dd128,dd234`; `securitySections`) — an account or a
+   grant is never a side effect of moving records. No override beyond naming it.
 
 Then: the ontology subtree is written (one transaction, under the projection lock of every tld it
 writes — ordered against rebuild, teardown and the per-record and lifecycle doors). Under that lock,
@@ -140,8 +152,13 @@ the same transaction as its rows would resolve to no table. The ontology commit 
 Every restored row DECLARES the engine's post-write obligations through `afterRecordWrite` (the
 same hook the create and duplicate doors end in): the save event that drops data-derived caches,
 the security reaction (a restored users/profiles row is judged like a save), and the RAG index
-event — so a restored record reaches the vector store like any other. Pinned by
-`write_obligations_tripwire` (the restore is a raw `matrix_write` caller that reaches the hook).
+event — so a restored record reaches the vector store like any other — and WHAT it changed, for
+the observer cascade: a new row is a birth of the archived columns, an overwritten one a replace
+of each key's live value by the archived one, so the records that observe a restored record (a
+mirror, an info widget, a copy law outside the archive) are recomputed as after the Time
+Machine's whole-record restore (WC-2026-11-30-archive-restore-observed; gate
+`archive_restore_observers_native`). Pinned by `write_obligations_tripwire` (the restore is a raw
+`matrix_write` caller that reaches the hook).
 
 The reader side is confined too: every path a manifest names (`ontology.file`, `sections[].file`,
 `media[].path`) is resolved and refused if it escapes the archive directory BEFORE it is read — a

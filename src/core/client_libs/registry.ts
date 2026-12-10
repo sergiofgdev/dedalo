@@ -170,6 +170,15 @@ export const CLIENT_LIBS: Readonly<Record<string, ClientLib>> = {
 		probe: 'dist/easy.qrcode.min.js',
 		note: 'The QR tool. Was a copy committed under its own `lib/` directory with no digest.',
 	},
+	'dom-to-image': {
+		// dom-to-image-more: renders a DOM subtree (a Leaflet map, its tiles and
+		// vectors) to a PNG/JPEG Blob in the browser. The UMD dist binds
+		// `domtoimage` on the global object, so it is loaded as a classic script.
+		base: 'node_modules/dom-to-image-more',
+		source: 'npm',
+		probe: 'dist/dom-to-image-more.min.js',
+		note: 'Renders a map view to an image for download.',
+	},
 	svgedit: {
 		// Was a vendored ~7.2.x-era build (2.0 MB) with no upstream package. 7.4.2 is a
 		// verified drop-in: same default export, all 29 methods + 3 properties
@@ -253,9 +262,19 @@ export function isDevMode(): boolean {
 	return readString('DEDALO_DEV_MODE') === 'true';
 }
 
+/**
+ * The registered lib of `id`, or null — THE allowlist lookup. An OWN key only
+ * (RCX-181): `CLIENT_LIBS` is an object literal, so a bare index answers
+ * `constructor` / `toString` / `__proto__` with Object.prototype's members and
+ * an anonymous GET of one threw a 500 instead of the 404.
+ */
+export function registeredClientLib(id: string): ClientLib | null {
+	return Object.hasOwn(CLIENT_LIBS, id) ? (CLIENT_LIBS[id] as ClientLib) : null;
+}
+
 /** Absolute filesystem root for a lib id, or null when the id is not registered. */
 export function libRoot(id: string): string | null {
-	const lib = CLIENT_LIBS[id];
-	if (lib === undefined) return null;
+	const lib = registeredClientLib(id);
+	if (lib === null) return null;
 	return resolve(projectRoot, lib.base);
 }

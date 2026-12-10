@@ -229,6 +229,7 @@ import {
 	type Secrets,
 	secretsFromEnv,
 } from '../src/core/install/run_files.ts';
+import { NOTICE_TEXT } from '../src/core/install/screen_text.ts';
 import { ABORT_AND_START_AGAIN } from '../src/core/install/step_loop.ts';
 import { plainReporter as plainRunReporter } from '../src/core/install/ui_plain/reporter.ts';
 
@@ -337,6 +338,24 @@ async function printStatus(): Promise<never> {
 }
 
 if (invocation.status && invocation.errors.length === 0) await printStatus();
+
+// ── --refresh-units (RCD-04: the one maintenance verb, from the verified stage only) ──
+
+/**
+ * `sudo sh install.sh --release <archive> --release-sha256 <sha> -- --route
+ * production --instance <i> --refresh-units`: re-stage the instance's root-run
+ * scripts and re-render its units from its frozen plan, then exit (0 done, 1
+ * refused, 77 not root). The logic and every refusal:
+ * src/core/install/host/production/refresh_units_verb.ts.
+ */
+async function refreshUnits(): Promise<never> {
+	const { runRefreshUnitsCli } = await import(
+		'../src/core/install/host/production/refresh_units_cli.ts'
+	);
+	process.exit(runRefreshUnitsCli(String(invocation.raw.instance), invocation.allowDowngrade));
+}
+
+if (invocation.refreshUnits && invocation.errors.length === 0) await refreshUnits();
 
 // ── which front end (before ANY read or write) ───────────────────────────────
 
@@ -1459,7 +1478,7 @@ async function interactiveInstall(
 			plan.answers.route === 'production' &&
 			process.geteuid?.() !== 0 &&
 			(processEnvValue('DEDALO_INSTALL_HOST_ROOT') ?? '') === ''
-				? 'the production route runs as root: quit, then sudo sh install.sh (the same arguments)'
+				? NOTICE_TEXT.productionQuitRoot
 				: null,
 		...(invocation.writeAnswersPath === undefined
 			? {}

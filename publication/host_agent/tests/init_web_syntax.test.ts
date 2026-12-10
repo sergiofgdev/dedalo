@@ -29,6 +29,7 @@ import { fpmPoolBody } from '../src/provision/render/fpm_pool';
 import { nginxMapIncludeRenderer } from '../src/provision/render/nginx_map_include';
 import { PENDING_FACTS } from '../src/provision/render/types';
 import { apacheWebInclude, nginxWebInclude, webIncludePath } from '../src/provision/render/web_include';
+import { scratchPath } from './fixtures/instance';
 import { tlsDeclaration, unixDeclaration } from './fixtures/provision_declaration';
 
 const LINUX = process.platform === 'linux';
@@ -68,7 +69,7 @@ function scratchLayout(base: HostDeclaration, flavor: 'debian' | 'el', server: '
 }
 
 beforeAll(() => {
-  const dir = join(import.meta.dir, '..', '.test-tmp', 'init_web_syntax');
+  const dir = scratchPath('init_web_syntax');
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   SCRATCH = realpathSync(dir);

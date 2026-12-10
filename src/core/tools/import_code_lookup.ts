@@ -76,7 +76,7 @@ import type { MatrixJsonbColumn } from '../db/matrix.ts';
 import { DedaloError } from '../errors/index.ts';
 import { decodeHtmlSpecialChars } from '../resolve/html_text.ts';
 import type { Principal } from '../security/permissions.ts';
-import type { LinkField, MappedField, MappedRecord } from './import_execute.ts';
+import type { CodeClaim, LinkField, MappedField, MappedRecord } from './import_execute.ts';
 
 /** The component an identifier is matched against: the section's CODE component. */
 export interface ImportCodeTarget {
@@ -217,12 +217,16 @@ async function readItems(
 	const { getMatrixTableFromTipo, getModelByTipo } = await import('../ontology/resolver.ts');
 	const { isMatrixTable, readMatrixRecord } = await import('../db/matrix.ts');
 	const { readComponentItems } = await import('../resolve/component_data.ts');
+	const { resolveDataTipo } = await import('../ontology/alias.ts');
 	const table = await getMatrixTableFromTipo(sectionTipo);
-	const model = await getModelByTipo(componentTipo);
+	// RCX-082: a component_alias stores under its TARGET's key — read the DATA tipo,
+	// exactly as `storedKeyOf` does, or every alias lookup answers "none".
+	const dataTipo = await resolveDataTipo(componentTipo);
+	const model = await getModelByTipo(dataTipo);
 	if (table === null || model === null || !isMatrixTable(table)) return [];
 	const record = await readMatrixRecord(table, sectionTipo, sectionId);
 	if (record === null) return [];
-	return readComponentItems(record, componentTipo, model) ?? [];
+	return readComponentItems(record, dataTipo, model) ?? [];
 }
 
 async function storedValues(
@@ -456,8 +460,11 @@ export async function findSectionIdsByFoldedText(
 		'../ontology/resolver.ts'
 	);
 	const { readSectionIdsByFoldedValue } = await import('../db/matrix.ts');
+	const { resolveDataTipo } = await import('../ontology/alias.ts');
 	const table = await getMatrixTableFromTipo(target.sectionTipo);
-	const model = await getModelByTipo(target.componentTipo);
+	// RCX-082: the stored key of a component_alias is its target's (data) tipo.
+	const dataTipo = await resolveDataTipo(target.componentTipo);
+	const model = await getModelByTipo(dataTipo);
 	const column = model === null ? null : getColumnNameByModel(model);
 	if (table === null || column !== 'string') {
 		throw new DedaloError('internal.invariant', {
@@ -465,7 +472,7 @@ export async function findSectionIdsByFoldedText(
 			coordinates: { section_tipo: target.sectionTipo, component_tipo: target.componentTipo },
 		});
 	}
-	return readSectionIdsByFoldedValue(table, target.sectionTipo, column, target.componentTipo, text);
+	return readSectionIdsByFoldedValue(table, target.sectionTipo, column, dataTipo, text);
 }
 
 /**
@@ -596,6 +603,13 @@ export interface CodedRecord {
 	 * name two different records name neither.
 	 */
 	altCodes?: readonly string[];
+	/**
+	 * LEGACY spellings (Zotero: the bare key a record stored without its library,
+	 * T1-7 library ruling 2026-11-27), asked ONLY when `code` + `altCodes` found
+	 * no holder — so a holder of the scoped identity always wins over a legacy
+	 * one, never "two records". MARC21 never sets it.
+	 */
+	fallbackCodes?: readonly string[];
 	fields: MappedField[];
 	links?: LinkField[];
 }
@@ -673,7 +687,7 @@ export async function resolveMappedCodes(
 		target === undefined
 			? noSearch
 			: (filter, subject) => candidateIds(target, filter, { principal, options: {}, subject });
-	return resolveBatch(mapped, target, label, search);
+	return resolveBatch(mapped, { target, label, search, unscoped: false });
 }
 
 /**
@@ -708,7 +722,7 @@ export async function resolveMappedCodesInWholeSection(
 	}
 	const target = idTarget && { sectionTipo, componentTipo: idTarget.componentTipo };
 	const search = target === undefined ? noSearch : wholeSectionSearch(target);
-	const records = await resolveBatch(mapped, target, label, search);
+	const records = await resolveBatch(mapped, { target, label, search, unscoped: true });
 	return records.map((record) =>
 		record.sectionId === null ? record : { ...record, unscopedMatch: true as const },
 	);
@@ -717,42 +731,107 @@ export async function resolveMappedCodesInWholeSection(
 /** The search of a batch with no code component: never asked (`resolveBatch`). */
 const noSearch: CandidateSearch = async () => [];
 
+/** How one batch is resolved: the code component, the refusal's label, the search, its scope. */
+interface BatchLookup {
+	target: ImportCodeTarget | undefined;
+	label: string;
+	search: CandidateSearch;
+	/** The search sees the whole section (`resolveMappedCodesInWholeSection`). */
+	unscoped: boolean;
+}
+
 /** The batch law of {@link resolveMappedCodes}, over whichever search narrows. */
 async function resolveBatch(
 	mapped: readonly CodedRecord[],
-	target: ImportCodeTarget | undefined,
-	label: string,
-	search: CandidateSearch,
+	lookup: BatchLookup,
 ): Promise<MappedRecord[]> {
 	const records: MappedRecord[] = [];
 	const seen = new Set<string>();
 	for (const record of mapped) {
 		const sectionId =
-			target === undefined ? null : await addressForRecord(record, seen, target, label, search);
+			lookup.target === undefined
+				? null
+				: await addressForRecord(record, seen, { ...lookup, target: lookup.target });
 		records.push({
 			sectionId,
 			fields: record.fields,
 			...(record.links === undefined ? {} : { links: record.links }),
+			...claimOf(record, lookup),
 		});
 	}
 	return records;
+}
+
+/**
+ * The SPELLINGS an identifier is claimed under (`CodeClaim.codes`): the code and
+ * its `altCodes`, trimmed, blanks dropped. The ONE derivation — every door that
+ * creates a record keyed by a code claims through it (import_execute.ts
+ * `lockCodeClaim`), the bibliography acquisition included
+ * (tools/tool_bibliography_acquisition/server/lib/domain/publication_claim.ts), so
+ * two doors keying one section + component can never spell one identifier apart.
+ */
+export function claimSpellings(code: string, altCodes: readonly string[] = []): string[] {
+	return [code, ...altCodes].map((spelling) => spelling.trim()).filter((s) => s !== '');
+}
+
+/**
+ * The record's identifier CLAIM for the executor (`MappedRecord.codeClaim`,
+ * RCD-22): the plan was made outside any transaction, so a record planned as a
+ * create or an address claims its spellings and asks THIS lookup again, in its
+ * transaction. None without an identifier or a code component.
+ */
+function claimOf(record: CodedRecord, lookup: BatchLookup): { codeClaim?: CodeClaim } {
+	const target = lookup.target;
+	if (target === undefined || record.code === null) return {};
+	return {
+		codeClaim: {
+			sectionTipo: target.sectionTipo,
+			componentTipo: target.componentTipo,
+			codes: claimSpellings(record.code, record.altCodes),
+			holder: () => holderOfRecord(record, target, lookup.search),
+			...(lookup.unscoped ? { unscoped: true as const } : {}),
+		},
+	};
+}
+
+/** Claim one code for this batch, refusing a code another record already carried. */
+function claimBatchCode(code: string, seen: Set<string>, label: string): void {
+	if (seen.has(code)) {
+		throw batchRefusal(
+			`The ${label} '${code}' is carried by more than one record of this import, ` +
+				`so it does not identify one record. Nothing was imported — fix the file.`,
+		);
+	}
+	seen.add(code);
 }
 
 /** One record's address (null = create), refusing a code the batch already carried. */
 async function addressForRecord(
 	record: CodedRecord,
 	seen: Set<string>,
-	target: ImportCodeTarget,
-	label: string,
-	search: CandidateSearch,
+	lookup: BatchLookup & { target: ImportCodeTarget },
 ): Promise<number | null> {
 	if (record.code === null) return null;
-	if (seen.has(record.code)) {
-		throw batchRefusal(
-			`The ${label} '${record.code}' is carried by more than one record of this import, ` +
-				`so it does not identify one record. Nothing was imported — fix the file.`,
-		);
-	}
-	seen.add(record.code);
-	return holderOfCodes([record.code, ...(record.altCodes ?? [])], target, search);
+	claimBatchCode(record.code, seen, lookup.label);
+	return holderOfRecord(record, lookup.target, lookup.search);
+}
+
+/**
+ * The record holding a coded record's identifier: its spellings first, then —
+ * only when none holds them — its legacy `fallbackCodes`. Asked at plan time
+ * and again under the executor's claim ({@link claimOf}).
+ */
+async function holderOfRecord(
+	record: CodedRecord,
+	target: ImportCodeTarget,
+	search: CandidateSearch,
+): Promise<number | null> {
+	const scoped = await holderOfCodes(
+		[record.code ?? '', ...(record.altCodes ?? [])],
+		target,
+		search,
+	);
+	const fallback = record.fallbackCodes ?? [];
+	if (scoped !== null || fallback.length === 0) return scoped;
+	return holderOfCodes(fallback, target, search);
 }

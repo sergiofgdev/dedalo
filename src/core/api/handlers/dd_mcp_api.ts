@@ -90,6 +90,7 @@ import type {
 	AgentLoopEvent,
 	AgentRunOptions,
 	AgentRunResult,
+	AgentTurnMeter,
 } from '../../../ai/agent/loop.ts';
 import {
 	type CatalogModel,
@@ -119,7 +120,7 @@ import {
 	toErrorBody,
 	toStreamFrame,
 } from '../../errors/index.ts';
-import { type AiSpendReservation, reserveAiSpend } from '../../security/ai_spend.ts';
+import { reserveAiSpend } from '../../security/ai_spend.ts';
 import type { Principal } from '../../security/permissions.ts';
 import type { Session } from '../../security/session_store.ts';
 import { assertToolGranted } from '../../tools/security.ts';
@@ -250,6 +251,50 @@ interface ParsedChatOptions {
 	uiContext?: AgentUiContext;
 }
 
+/** The role of a resent history entry, or null when it is neither. */
+function historyRole(entry: unknown): AgentHistoryEntry['role'] | null {
+	const role = (entry as { role?: unknown }).role;
+	return role === 'user' || role === 'assistant' ? role : null;
+}
+
+/** One resent history entry, or null when it is not `{role:user|assistant, text}`. */
+function historyEntryOf(entry: unknown): AgentHistoryEntry | null {
+	const role = historyRole(entry);
+	const text = (entry as { text?: unknown }).text;
+	if (role === null || typeof text !== 'string') return null;
+	// The seal is carried, never trusted here: the provider door verifies it
+	// (egress_door.ts) — a forged or stale one only withholds the answer.
+	const seal = (entry as { seal?: unknown }).seal;
+	const sealed = role === 'assistant' && typeof seal === 'string' && seal.length === 64;
+	return sealed ? { role, text, seal } : { role, text };
+}
+
+/** The entries of a resent history, or the first violation's message. */
+function historyEntriesOf(raw: unknown[]): AgentHistoryEntry[] | string {
+	const history: AgentHistoryEntry[] = [];
+	let bytes = 0;
+	for (const entry of raw) {
+		const parsed = historyEntryOf(entry);
+		if (parsed === null) return 'history entries must be {role:user|assistant, text}';
+		bytes += parsed.text.length;
+		history.push(parsed);
+	}
+	return bytes > HISTORY_MAX_BYTES ? `history exceeds ${HISTORY_MAX_BYTES} bytes` : history;
+}
+
+/** Parse + cap the client-resent history (entries and total text bytes). */
+function parseHistory(
+	raw: unknown,
+): { ok: true; value: AgentHistoryEntry[] } | { ok: false; message: string } {
+	if (raw === undefined) return { ok: true, value: [] };
+	if (!Array.isArray(raw)) return { ok: false, message: 'history must be an array' };
+	if (raw.length > HISTORY_MAX_ENTRIES) {
+		return { ok: false, message: `history exceeds ${HISTORY_MAX_ENTRIES} entries` };
+	}
+	const parsed = historyEntriesOf(raw);
+	return typeof parsed === 'string' ? { ok: false, message: parsed } : { ok: true, value: parsed };
+}
+
 /** Parse + cap the chat options; returns an error MESSAGE on any violation. */
 function parseAgentChatOptions(
 	options: Record<string, unknown>,
@@ -260,26 +305,8 @@ function parseAgentChatOptions(
 		return { ok: false, message: `question exceeds ${QUESTION_MAX_CHARS} chars` };
 	}
 
-	const history: AgentHistoryEntry[] = [];
-	if (options.history !== undefined) {
-		if (!Array.isArray(options.history)) return { ok: false, message: 'history must be an array' };
-		if (options.history.length > HISTORY_MAX_ENTRIES) {
-			return { ok: false, message: `history exceeds ${HISTORY_MAX_ENTRIES} entries` };
-		}
-		let bytes = 0;
-		for (const entry of options.history) {
-			const role = (entry as { role?: unknown }).role;
-			const text = (entry as { text?: unknown }).text;
-			if ((role !== 'user' && role !== 'assistant') || typeof text !== 'string') {
-				return { ok: false, message: 'history entries must be {role:user|assistant, text}' };
-			}
-			bytes += text.length;
-			history.push({ role, text });
-		}
-		if (bytes > HISTORY_MAX_BYTES) {
-			return { ok: false, message: `history exceeds ${HISTORY_MAX_BYTES} bytes` };
-		}
-	}
+	const history = parseHistory(options.history);
+	if (!history.ok) return history;
 
 	let images: AgentImage[] | undefined;
 	if (options.images !== undefined) {
@@ -357,7 +384,7 @@ function parseAgentChatOptions(
 			...(images !== undefined ? { images } : {}),
 			modeRequested: options.mode === 'write' ? 'write' : 'read',
 			...(modelId !== undefined ? { modelId } : {}),
-			history,
+			history: history.value,
 			...(uiContext !== undefined ? { uiContext } : {}),
 		},
 	};
@@ -376,7 +403,7 @@ function buildAgentRun(
 	model: CatalogModel;
 	provider: ReturnType<typeof resolveProvider>['provider'];
 	mode: 'read' | 'write';
-	runOptions: AgentRunOptions;
+	runOptions: Omit<AgentRunOptions, 'meter'>;
 } {
 	const { model, provider } = resolveProvider(parsed.modelId);
 	if (parsed.images !== undefined && parsed.images.length > 0 && !model.vision) {
@@ -384,7 +411,7 @@ function buildAgentRun(
 	}
 	const mode = parsed.modeRequested === 'write' && gates.allowWrite === true ? 'write' : 'read';
 	const external = model.egress === 'external';
-	const runOptions: AgentRunOptions = {
+	const runOptions: Omit<AgentRunOptions, 'meter'> = {
 		mode,
 		writableSections: gates.writableSections,
 		history: parsed.history,
@@ -452,24 +479,33 @@ function transcriptSummary(run: AgentRunResult): Record<string, unknown>[] {
 }
 
 /**
- * THE AGENT RUN IS METERED (closure Step 3, TOOLS-4; WC-2026-10-01-ai-spend-budget):
- * one run + the run's token reservation (the most output it can produce,
- * `agentRunTokenReservation`) are RESERVED against the caller's daily ledger
- * BEFORE the provider is touched — before `agent_chat_stream` opens its SSE
- * stream, so a refusal (`ai.budget_exhausted`, 429) is a JSON envelope. The
- * caller settles with the run's reported usage in `finally`.
+ * THE AGENT RUN IS METERED (closure Step 3, TOOLS-4; WC-2026-10-01-ai-spend-budget;
+ * per turn since RCX-030, WC-2026-11-30-agent-spend-per-turn):
+ *  - the RUN is charged here, BEFORE the provider is touched — before
+ *    `agent_chat_stream` opens its SSE stream, so a refusal (`ai.budget_exhausted`,
+ *    429) is a JSON envelope. The same reservation proves the day still has room
+ *    for one turn's output, then gives those tokens back at once: tokens are
+ *    charged per turn, by the meter below;
+ *  - every PROVIDER CALL of the run reserves its input ceiling + one turn's
+ *    output first (`AgentTurnMeter`, loop.ts) and settles with that turn's
+ *    reported usage — the day's counter never passes the limit, however large
+ *    the resent history and however many runs are in flight.
  */
 async function reserveAgentRun(
 	principal: Principal,
 	door: string,
 	model: CatalogModel,
-	agentRunTokenReservation: (maxTokensPerTurn: number) => number,
-): Promise<AiSpendReservation> {
-	return reserveAiSpend(principal, {
-		door,
-		runs: 1,
-		tokens: agentRunTokenReservation(modelTurnMaxTokens(model)),
-	});
+): Promise<AgentTurnMeter> {
+	const outputTokensPerTurn = modelTurnMaxTokens(model);
+	const run = await reserveAiSpend(principal, { door, runs: 1, tokens: outputTokensPerTurn });
+	await run.settle({ tokens: 0 });
+	return {
+		outputTokensPerTurn,
+		reserve: async (tokens) => {
+			const turn = await reserveAiSpend(principal, { door, tokens });
+			return { settle: (reported) => turn.settle({ tokens: reported ?? undefined }) };
+		},
+	};
 }
 
 /** Build a JSON-RPC 2.0 success body. */
@@ -612,31 +648,18 @@ export const mcpApiActions: Record<string, ActionHandler> = gateAgentActions({
 		}
 		const gates = requestGates(context);
 
-		const { runAgent, agentRunTokenReservation, reportedRunTokens } = await import(
-			'../../../ai/agent/loop.ts'
-		);
+		const { runAgent } = await import('../../../ai/agent/loop.ts');
 		// Catalog/config problems throw a public `ai.*` code — dispatch converts.
 		const setup = buildAgentRun(parsed.value, gates);
-		const reservation = await reserveAgentRun(
+		const meter = await reserveAgentRun(principal, 'dd_mcp_api.agent_chat', setup.model);
+		const run = await runAgent(
 			principal,
-			'dd_mcp_api.agent_chat',
-			setup.model,
-			agentRunTokenReservation,
+			parsed.value.images !== undefined
+				? { text: parsed.value.question, images: parsed.value.images }
+				: parsed.value.question,
+			setup.provider,
+			{ ...setup.runOptions, meter },
 		);
-		let run: AgentRunResult | undefined;
-		try {
-			run = await runAgent(
-				principal,
-				parsed.value.images !== undefined
-					? { text: parsed.value.question, images: parsed.value.images }
-					: parsed.value.question,
-				setup.provider,
-				setup.runOptions,
-			);
-		} finally {
-			// A failed run reports nothing: the reservation stays charged.
-			await reservation.settle({ tokens: reportedRunTokens(run?.usage) ?? undefined });
-		}
 		return {
 			status: 200,
 			body: ok(
@@ -669,18 +692,11 @@ export const mcpApiActions: Record<string, ActionHandler> = gateAgentActions({
 		}
 		const gates = requestGates(context);
 
-		const { runAgent, agentRunTokenReservation, reportedRunTokens } = await import(
-			'../../../ai/agent/loop.ts'
-		);
+		const { runAgent } = await import('../../../ai/agent/loop.ts');
 		const setup = buildAgentRun(parsed.value, gates);
 		const { model, provider, mode, runOptions } = setup;
 		// Reserved HERE, before the stream exists: a refusal is a JSON envelope.
-		const reservation = await reserveAgentRun(
-			principal,
-			'dd_mcp_api.agent_chat_stream',
-			model,
-			agentRunTokenReservation,
-		);
+		const meter = await reserveAgentRun(principal, 'dd_mcp_api.agent_chat_stream', model);
 		const requestId = context.requestId;
 		const parsedValue = parsed.value;
 
@@ -755,7 +771,7 @@ export const mcpApiActions: Record<string, ActionHandler> = gateAgentActions({
 								? { text: parsedValue.question, images: parsedValue.images }
 								: parsedValue.question,
 							provider,
-							{ ...runOptions, onEvent },
+							{ ...runOptions, meter, onEvent },
 						);
 						send('final', {
 							answer: run.answer,
@@ -770,9 +786,8 @@ export const mcpApiActions: Record<string, ActionHandler> = gateAgentActions({
 					} catch (error) {
 						send('error', agentErrorFrame(agentRunError(error, requestId)));
 					} finally {
-						// The loop runs to completion even after a client cancel, so the
-						// settlement always sees the whole run's reported usage.
-						await reservation.settle({ tokens: reportedRunTokens(run?.usage) ?? undefined });
+						// Every turn settled itself (the meter); the loop runs to completion
+						// even after a client cancel.
 						clearInterval(heartbeat);
 						closed = true;
 						try {

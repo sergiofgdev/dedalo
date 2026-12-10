@@ -70,12 +70,18 @@ import {
 } from 'bun:test';
 import { getCounters } from '../../src/core/api/counters.ts';
 import { handleMapTile } from '../../src/core/api/map_tile.ts';
+import { SECURITY_HEADERS } from '../../src/core/api/static_asset.ts';
 import { encodeForJsonb } from '../../src/core/db/json_codec.ts';
 import { readMatrixRecord } from '../../src/core/db/matrix.ts';
 import { readNestedItemsById } from '../../src/core/db/matrix_entry_read.ts';
 import { deleteMatrixRecord } from '../../src/core/db/matrix_write.ts';
 import { sql } from '../../src/core/db/postgres.ts';
 import { runWithQueryTap } from '../../src/core/db/query_tap.ts';
+import {
+	directTileHostsReads,
+	directTileHostsSettled,
+	loadConfiguredDirectTileHosts,
+} from '../../src/core/geo/direct_tile_hosts_loader.ts';
 import {
 	clearPrincipalBudgetsForTests,
 	PRINCIPAL_BUDGET_LIMITS,
@@ -259,6 +265,16 @@ const DEFAULT_SOURCES = [
 		url: 'http://localhost/{z}/{x}/{y}.png',
 		params: {},
 		attribution: '',
+	},
+	// WC-2026-12-07-map-sources-delivery: the browser fetches it itself — never relayed
+	{
+		id: 'direct_only',
+		label: 'Direct only',
+		type: 'xyz',
+		url: 'https://direct.example.org/{z}/{x}/{y}.png',
+		params: {},
+		attribution: 'Direct',
+		delivery: 'direct',
 	},
 ];
 
@@ -686,6 +702,9 @@ describe.if(DB_READY)('map tile proxy — gates, door and memory, end to end', (
 	afterAll(async () => {
 		await sweepIdentities();
 		expect(await dropSituation(SITUATION)).toBe(0);
+		// zero residue in the process-wide CSP list: the drop is an ontology write, so the hub
+		// re-reads, and the situation's direct host leaves the list before the next file runs
+		expect(await directTileHostsSettled()).not.toContain('direct.example.org');
 	});
 
 	// -----------------------------------------------------------------------
@@ -745,6 +764,7 @@ describe.if(DB_READY)('map tile proxy — gates, door and memory, end to end', (
 			['unknown default id', ask(named('nope'))],
 			['unknown built-in id', ask(builtin('nope'))],
 			['a rejected (broken) default', ask(named('broken'))],
+			['a DIRECT default (its terms forbid a relay)', ask(named('direct_only'))],
 			['a component that does not exist', ask(stored(1, TILE, RECORD, SECTION, 'zztile77'))],
 		];
 		for (const [label, pending] of refusals) {
@@ -863,6 +883,65 @@ describe.if(DB_READY)('map tile proxy — gates, door and memory, end to end', (
 		const headers = JSON.stringify([...response.headers.entries()]);
 		expect(headers).not.toContain('tok_DEFAULT_SECRET');
 		expect(headers).not.toContain('default.example.org');
+	});
+
+	test('the page CSP admits the host of the situation’s DIRECT default, read from the real ontology', async () => {
+		const hosts = await loadConfiguredDirectTileHosts();
+		expect(hosts).toContain('direct.example.org');
+		// the RELAYED defaults' hosts stay out: the proxy fetches them, not the page
+		expect(hosts).not.toContain('default.example.org');
+		const imgSrc = (SECURITY_HEADERS['Content-Security-Policy'] ?? '')
+			.split(';')
+			.map((d) => d.trim())
+			.find((d) => d.startsWith('img-src '));
+		expect(imgSrc?.split(' ')).toContain('direct.example.org');
+	});
+
+	test('an ONTOLOGY WRITE re-reads the direct hosts by itself (added, then removed), coalesced to at most two reads', async () => {
+		const imgSrc = () =>
+			(SECURITY_HEADERS['Content-Security-Policy'] ?? '')
+				.split(';')
+				.map((d) => d.trim())
+				.find((d) => d.startsWith('img-src '))
+				?.split(' ') ?? [];
+		const HUB_DIRECT = {
+			id: 'hub_direct',
+			label: 'Added by a write',
+			type: 'xyz',
+			url: 'https://hub.example.org/{z}/{x}/{y}.png',
+			params: {},
+			attribution: 'Hub',
+			delivery: 'direct',
+		};
+		const withHubDefault = {
+			...SITUATION,
+			nodes: SITUATION.nodes.map((node) =>
+				node.tipo === GEO
+					? { ...node, properties: { map_sources: [...DEFAULT_SOURCES, HUB_DIRECT] } }
+					: node,
+			),
+		};
+		await directTileHostsSettled();
+		expect(imgSrc()).not.toContain('hub.example.org');
+		// ONE transaction upserting every node of the situation: one hub fire per node, replayed
+		// after COMMIT — the loader is never called here, only the hub reaches it
+		const readsBefore = directTileHostsReads();
+		try {
+			await ensureSituation(withHubDefault);
+			expect(await directTileHostsSettled()).toContain('hub.example.org');
+			expect(imgSrc()).toContain('hub.example.org');
+			expect(
+				directTileHostsReads() - readsBefore,
+				'a bulk write costs at most two reads',
+			).toBeGreaterThan(0);
+			expect(directTileHostsReads() - readsBefore).toBeLessThanOrEqual(2);
+		} finally {
+			// the administrator removes it: the host leaves the served policy without a restart
+			await ensureSituation(SITUATION);
+		}
+		expect(await directTileHostsSettled()).not.toContain('hub.example.org');
+		expect(imgSrc()).not.toContain('hub.example.org');
+		expect(imgSrc()).toContain('direct.example.org');
 	});
 
 	test('a built-in goes to its provider with the door’s identity, the installation as Referer and no cookie of ours', async () => {
@@ -1190,11 +1269,38 @@ describe.if(DB_READY)('map tile proxy — gates, door and memory, end to end', (
 				['image/webp', 'webp x', webpHeader('VP8X', 100_000, 100_000, 4_096)],
 				['image/webp', 'webp lossless', webpHeader('VP8L', 16_000, 16_000, 4_096)],
 				['image/png', 'png past the area ceiling', pngHeader(2_048, 2_049, 4_096)],
+				// RCX-229: a small logical screen, a huge FRAME (the browser decodes the frame)
+				[
+					'image/gif',
+					'gif frame past the screen',
+					gifHeader(256, 256, 4_096, [{ left: 0, top: 0, width: 60_000, height: 60_000 }]),
+				],
+				[
+					'image/gif',
+					'gif frame offset past the ceiling',
+					gifHeader(256, 256, 4_096, [{ left: 4_000, top: 0, width: 16, height: 16 }]),
+				],
 			];
 			const noSize: [string, string, Uint8Array][] = [
 				['image/png', 'a signature and nothing else', pngHeader(1, 1).subarray(0, 8)],
 				['image/jpeg', 'a scan before any frame', Uint8Array.from([0xff, 0xd8, 0xff, 0xda, 0, 2])],
 				['image/gif', 'a header cut short', gifHeader(1, 1).subarray(0, 8)],
+				// RCX-229: an animation is not a tile (decode work per frame), and blocks the walk
+				// cannot read are no size
+				[
+					'image/gif',
+					'an animated gif',
+					gifHeader(256, 256, 0, [
+						{ left: 0, top: 0, width: 256, height: 256 },
+						{ left: 0, top: 0, width: 256, height: 256 },
+					]),
+				],
+				['image/gif', 'a screen and no frame', gifHeader(256, 256, 4_096, [])],
+				[
+					'image/gif',
+					'an unknown block',
+					Uint8Array.from([...gifHeader(256, 256, 0, []).subarray(0, 13), 0x99, 0x3b]),
+				],
 			];
 			for (const [index, [type, label, body]] of [...bombs, ...noSize].entries()) {
 				peer.respond = () => imageResponse(body, type);
@@ -1210,6 +1316,13 @@ describe.if(DB_READY)('map tile proxy — gates, door and memory, end to end', (
 				peer.respond = () => imageResponse(pngHeader(side, side, 4_096));
 				expect((await ask(stored(1, `z=8&x=${index}&y=0`))).status, `${side} px`).toBe(200);
 			}
+			// …and a still GIF whose one frame sits inside its screen is a tile
+			peer.respond = () =>
+				imageResponse(
+					gifHeader(256, 256, 0, [{ left: 16, top: 16, width: 64, height: 64 }]),
+					'image/gif',
+				);
+			expect((await ask(stored(1, 'z=8&x=9&y=0'))).status, 'still gif, inner frame').toBe(200);
 		} finally {
 			warn.mockRestore();
 		}

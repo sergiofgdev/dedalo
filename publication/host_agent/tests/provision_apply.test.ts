@@ -4,12 +4,13 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { ProvisionExec } from '../src/provision/exec_contract';
 import { MAP_RENDERER_FILES, rendererDigest } from '../src/provision/host_map_renderer';
 import { BACKUP_SUFFIX, CREATED_SUFFIX, RELOAD_POLL, TEMP_SUFFIX, apply, hostIo, lockHostProvision, observeHost } from '../src/provision/apply';
 import { NO_MODULE, SELINUX_MODULE_FILE, SELINUX_MODULE_NAME } from '../src/provision/selinux_module';
 import type { ProvisionIo } from '../src/provision/apply';
+import { auditRotateTimerPath, auditRotateUnitPath } from '../src/provision/render/audit_rotate';
 import type { AgentLayout, HostDeclaration } from '../src/provision/layout';
 import { PUBHOST_GROUP, derive } from '../src/provision/layout';
 import type { Action, HostLockRef, RendererInstallAction, WriteAction } from '../src/provision/plan';
@@ -17,6 +18,7 @@ import { PlanRefused, RENDERERS, plan } from '../src/provision/plan';
 import { recordPath } from '../src/provision/retire';
 import { unixDeclaration } from './fixtures/provision_declaration';
 import { FAKE_TOKEN, FakeHost, FakeInitHost } from './support/provision_fake_host';
+import { scratchPath } from './fixtures/instance';
 
 const l = derive(unixDeclaration());
 
@@ -39,6 +41,8 @@ describe('apply on a fresh host', () => {
       l.sudoersPath,
       l.v2ScratchUnitPath,
       l.v2UnitPath,
+      auditRotateUnitPath(l),
+      auditRotateTimerPath(l),
       l.agentUnitPath,
       // LAST: the provision record (retire.ts) — the v1 tree this declaration provisions.
       recordPath(l),
@@ -565,7 +569,7 @@ describe('observeHost + hostIo on a real scratch tree (spec S9-S11, §5.9 facts)
   // SEAMS: every path is a scratch override (paths.*, state_root, agent_dir, bun_bin); the
   // configtest binary is pointed into the scratch tree; commands are a stub; the SELinux config and
   // /proc/self/mountinfo come through options.readText. Runs as the developer's uid.
-  const dir = join(import.meta.dir, '..', '.test-tmp', 'provision_apply_fs');
+  const dir = scratchPath('provision_apply_fs');
   let root = '';
   let layout: AgentLayout;
   const calls: string[] = [];
@@ -622,7 +626,11 @@ describe('observeHost + hostIo on a real scratch tree (spec S9-S11, §5.9 facts)
     for (const sub of ['bin', 'agent/src/rules', 'agent/src/provision', 'agent/src/instance', 'conf.d', 'host/nginx_map/contrib', 'host/map_renderer', 'srv/media', 'etc/test']) {
       mkdirSync(join(root, sub), { recursive: true });
     }
-    for (const file of MAP_RENDERER_FILES) writeFileSync(join(root, 'agent', file), `// ${file}\n`);
+    for (const file of MAP_RENDERER_FILES) {
+      // every directory of the closure, whatever it grows to (src/media/web_access.ts, C10)
+      mkdirSync(dirname(join(root, 'agent', file)), { recursive: true });
+      writeFileSync(join(root, 'agent', file), `// ${file}\n`);
+    }
     writeFileSync(join(root, 'bin/bun'), 'BUN-BYTES');
     chmodSync(join(root, 'bin/bun'), 0o755);
     writeFileSync(join(root, 'host/nginx_map/contrib/test.json'), '{}');

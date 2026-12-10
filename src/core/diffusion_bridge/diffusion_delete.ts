@@ -52,6 +52,7 @@ import {
 	pruneInBatches,
 	pruneStepResult,
 } from '../db/batched_prune.ts';
+import { sessionWallClockCutoff } from '../db/db_timestamp.ts';
 import { isInTransaction, sql } from '../db/postgres.ts';
 import { DedaloError } from '../errors/index.ts';
 import { fsyncDirectory } from '../files/durable.ts';
@@ -68,6 +69,7 @@ import {
 	publishedRecordFilePath,
 	sanitizePublishedFileName,
 } from './published_files.ts';
+import { type MatrixVerdict, recordPublicationVerdicts } from './record_verdict.ts';
 import { fileTargetLockKey, withDeleteDoorLock } from './target_lock.ts';
 
 // The sanitizer is the producer's (published_files.ts); the name stays exported
@@ -197,8 +199,24 @@ export interface NativeSqlDeleteTarget {
 	section_tipo?: string;
 }
 
+/**
+ * THE VERDICT RE-ASKED UNDER THE DELETE-DOOR LOCK (W7 review #13). A settle
+ * proves the record no longer belongs in the public tier BEFORE it removes
+ * anything — but that read holds no lock, and a restore + republish landing
+ * between it and the DELETE would be removed. Every delete door
+ * (executeSqlDeleteTargets per database, unlinkPublishedFiles per directory)
+ * calls this INSIDE its withDeleteDoorLock, right before the removal: a run's
+ * batch revalidates under the SAME lock, so a republish is either already
+ * written (then this answers false and nothing is removed) or waits for the
+ * lock and writes the record back after. false = remove NOTHING (the target
+ * stays unconfirmed); absent = a caller with no verdict to keep (a record
+ * delete's own unpublish).
+ */
+export type StillOwed = () => Promise<boolean>;
+
 type NativeSqlDeleteExecutor = (
 	targets: NativeSqlDeleteTarget[],
+	stillOwed?: StillOwed,
 ) => Promise<{ deleted: string[]; errors: string[] }>;
 
 /**
@@ -273,11 +291,18 @@ export function resetNativeMediaIndexForTests(): void {
  * compiler refuses an element without a database or table label, so a
  * delete-side target with an empty name has NOTHING to unpublish — terminal,
  * never pending (PUB-02: these rows used to sit at the head of the retry
- * queue forever).
+ * queue forever). A table another section also claims is terminal too
+ * (RCX-056): deleting by section_id there could remove the other's record.
+ * Exported for its gate; deleteDiffusionRecord is its one caller.
  */
-function sqlTargetTerminalReason(target: DiffusionSqlTarget): string | null {
+export function sqlTargetTerminalReason(target: DiffusionSqlTarget): string | null {
 	if (target.database_name === '') return 'sql element has no database node — never published';
 	if (target.table_name === '') return 'sql element has no table label — never published';
+	// RCX-056: rows keyed (section_id, lang) only — a DELETE by section_id would
+	// remove the other section's record of the same id. Nothing is deleted.
+	if (target.shared_with !== undefined && target.shared_with.length > 0) {
+		return `table '${target.database_name}.${target.table_name}' is also claimed by section(s) ${target.shared_with.join(', ')} — its rows cannot be attributed to one section, so nothing is deleted; give each section its own table`;
+	}
 	return null;
 }
 
@@ -296,6 +321,8 @@ export async function deleteDiffusionRecord(
 	 * record's; absent → every element of the section.
 	 */
 	onlyElementTipos?: readonly string[],
+	/** Re-asked under each delete door's lock before its removal (StillOwed). */
+	stillOwed?: StillOwed,
 ): Promise<DiffusionDeleteOutcome> {
 	const outcome: DiffusionDeleteOutcome = { deleted: [], pending: [], terminal: [] };
 	// Hoisted so the dd1758 fold below sees the SAME (restricted) target set
@@ -317,6 +344,8 @@ export async function deleteDiffusionRecord(
 				target.type,
 				sectionTipo,
 				sectionId,
+				undefined,
+				stillOwed,
 			);
 			if (unlinked.kind === 'unpublished') outcome.deleted.push(targetKey(target));
 			else if (unlinked.kind === 'terminal') {
@@ -353,6 +382,7 @@ export async function deleteDiffusionRecord(
 				sectionTipo,
 				sectionId,
 				outcome,
+				stillOwed,
 			);
 		}
 	} catch (error) {
@@ -390,8 +420,12 @@ async function executeNativeSqlDeletes(
 	sectionTipo: string,
 	sectionId: number,
 	outcome: DiffusionDeleteOutcome,
+	stillOwed?: StillOwed,
 ): Promise<void> {
-	const native = await executor(nativeDeleteTargetsOf(sqlTargets, sectionTipo, sectionId));
+	const native = await executor(
+		nativeDeleteTargetsOf(sqlTargets, sectionTipo, sectionId),
+		stillOwed,
+	);
 	const confirmed = new Set(native.deleted);
 	for (const target of sqlTargets) {
 		const key = targetKey(target);
@@ -643,12 +677,138 @@ export function diffusionActionContains(
  */
 export const RETRY_STAMP_KEY = 'dd1758_retry';
 
+/**
+ * WHO DECIDED a pending unpublish — misc.dd1758_decided_by (W7 review #6). A
+ * row the RUNNER ledgers (src/diffusion/runner.ts removeOrLedgerDebt) records a
+ * removal its full gate decided: a table-level `is_publishable:false`, a gate
+ * that failed closed, or the record's flag — and its MariaDB rows are ALREADY
+ * deleted; only the withdrawal (media markers) is owed. The matrix flag alone
+ * cannot overrule that: a 'publishable' verdict never supersedes such a row, the
+ * retry completes the withdrawal (a record publishable again is written back,
+ * markers included, by its next run). Kept OUTSIDE the retry stamp, which every
+ * attempt rebuilds. Absent = the delete door's row (record deleted / unflagged),
+ * which a restore does supersede (RCX-055).
+ */
+export const DECIDED_BY_KEY = 'dd1758_decided_by';
+export const DECIDED_BY_RUNNER = 'runner';
+
+/**
+ * SQL: a dd1758 row whose unpublish is still OWED — action unpublish_pending and
+ * NOT superseded (RCX-055: a superseded row's record was restored and publishes
+ * again; it owes nothing and is history). Terminal rows still owe (reported
+ * debt, never retried). THE ONE predicate every debt reader asks — the retry
+ * queue, the prune, the public-tier debt count, the server-control count and
+ * the inspector's publication state — so a new stamp cannot reach some of them
+ * and not others. Unqualified columns (`misc`): the row's own table.
+ */
+export function owedUnpublishClause(columnRef: string, bind: (payload: string) => string): string {
+	const pending = diffusionActionContains(columnRef, DIFFUSION_ACTION.unpublishPending, bind);
+	return `(${pending} AND ${NOT_SUPERSEDED})`;
+}
+
+/** The superseded half of {@link owedUnpublishClause}: only a pending row is ever stamped. */
+export const NOT_SUPERSEDED = `(misc->'${RETRY_STAMP_KEY}'->>'superseded') IS NULL`;
+
+/** Why a publication run superseded a row (W7 review 2 #1). */
+export const REPUBLISHED_REASON =
+	'record was published again by its element — the public copy is current; the unpublish is no longer owed';
+
+/**
+ * A PUBLICATION SETTLES THE DEBT IT OUTRAN (W7 review 2 #1). The runner calls
+ * this inside its fenced unit, with the rows it just wrote: every OWED dd1758
+ * row of these records for THIS element that a RUN decided is superseded, in
+ * the same transaction as the write. Without it a runner-decided row
+ * (DECIDED_BY_RUNNER — probeRowOwed never reads it 'live') outlived the
+ * republish, and the next retry REMOVED the freshly published record.
+ *
+ * ONLY the runner's own debt (W7 review 3 #1): a delete door's intent row can be
+ * committed WHILE this unit writes (the unit checked existence before), and this
+ * READ COMMITTED statement sees it — superseding it would leave a deleted record
+ * public with no debt anywhere. A matrix-decided row is settled by the matrix
+ * read at settle time (probeRowOwed 'live' → RESTORED_REASON), never here.
+ * A record-level row (no element) is left alone: it addresses every element,
+ * and this run published one. The stamp MERGES into the retry object (attempts
+ * kept). Returns how many rows it superseded.
+ */
+export async function supersedeOwedUnpublishesOnPublish(
+	sectionTipo: string,
+	sectionIds: readonly number[],
+	elementTipo: string,
+): Promise<number> {
+	const match = elementTipo.match(/^([a-z]+)([0-9]+)$/);
+	if (sectionIds.length === 0 || match === null) return 0;
+	await ensureDiffusionActivityTable();
+	const { encodeForJsonb } = await import('../db/json_codec.ts');
+	// $1 = the stamp (a literal bind in the SET position), then the WHERE binds.
+	const params: string[] = [encodeForJsonb({ superseded: REPUBLISHED_REASON })];
+	const bind = (value: string) => `$${params.push(value)}`;
+	const owed = owedUnpublishClause('relation', bind);
+	const ids = sectionIds.map((id) => bind(String(id))).join(', ');
+	const rows = (await sql.unsafe(
+		`UPDATE "${activityTable()}"
+		 SET misc = jsonb_set(
+		         COALESCE(misc, '{}'::jsonb),
+		         '{${RETRY_STAMP_KEY}}',
+		         COALESCE(misc->'${RETRY_STAMP_KEY}', '{}'::jsonb) || $1::text::jsonb
+		     )
+		 WHERE section_tipo = 'dd1758'
+		   AND ${owed}
+		   AND misc->>'${DECIDED_BY_KEY}' = ${bind(DECIDED_BY_RUNNER)}
+		   AND relation->'dd1763'->0->>'section_tipo' = ${bind(sectionTipo)}
+		   AND relation->'dd1763'->0->>'section_id' IN (${ids})
+		   AND relation->'dd1766'->0->>'section_tipo' = ${bind(`${match[1]}0`)}
+		   AND relation->'dd1766'->0->>'section_id' = ${bind(String(canonicalizeStoredSectionId(match[2])))}
+		 RETURNING section_id`,
+		params,
+	)) as { section_id: number }[];
+	return rows.length;
+}
+
+/** Is the row still OWED right now (not superseded, not flipped)? The locked re-check's first read. */
+async function rowStillOwed(rowId: number): Promise<boolean> {
+	const params: (string | number)[] = [rowId];
+	const owed = owedUnpublishClause('relation', (payload) => `$${params.push(payload)}`);
+	const rows = (await sql.unsafe(
+		`SELECT 1 FROM "${activityTable()}" WHERE section_tipo = 'dd1758' AND section_id = $1 AND ${owed}`,
+		params,
+	)) as unknown[];
+	return rows.length > 0;
+}
+
+/** Every OWED unpublish row, terminal ones included — the server-control widget's count. */
+export async function countOwedUnpublishes(): Promise<number> {
+	await ensureDiffusionActivityTable();
+	const params: string[] = [];
+	const owed = owedUnpublishClause('relation', (payload) => `$${params.push(payload)}`);
+	const rows = (await sql.unsafe(
+		`SELECT count(*)::int AS n FROM "${activityTable()}" WHERE section_tipo = 'dd1758' AND ${owed}`,
+		params,
+	)) as { n: number }[];
+	return rows[0]?.n ?? 0;
+}
+
 export interface RetryStamp {
 	attempts: number;
 	/** ISO instant of the last unsuccessful attempt; null before the first. */
 	last_attempt: string | null;
 	/** Present ⇔ the row is terminal (never retried, always reported). */
 	terminal?: string;
+	/**
+	 * Present ⇔ the record was restored (RCX-055): the row owes nothing — never
+	 * retried, not counted as debt, prunable as history.
+	 */
+	superseded?: string;
+}
+
+/** The row's misc: its retry stamp and who decided it (each only when given). */
+function ledgerMiscOf(entry: {
+	retry?: RetryStamp;
+	decidedBy?: typeof DECIDED_BY_RUNNER;
+}): Record<string, unknown> {
+	const misc: Record<string, unknown> = {};
+	if (entry.retry !== undefined) misc[RETRY_STAMP_KEY] = entry.retry;
+	if (entry.decidedBy !== undefined) misc[DECIDED_BY_KEY] = entry.decidedBy;
+	return misc;
 }
 
 export async function logDiffusionActivity(entry: {
@@ -660,6 +820,8 @@ export async function logDiffusionActivity(entry: {
 	now?: Date;
 	/** A retry stamp to write with the row (terminal rows are born stamped). */
 	retry?: RetryStamp;
+	/** The runner's own debt (DECIDED_BY_KEY): a restore never supersedes it. */
+	decidedBy?: typeof DECIDED_BY_RUNNER;
 }): Promise<number> {
 	const now = entry.now ?? new Date();
 	const relation: Record<string, unknown[]> = {
@@ -710,7 +872,7 @@ export async function logDiffusionActivity(entry: {
 	}
 	const { encodeForJsonb } = await import('../db/json_codec.ts');
 	await ensureDiffusionActivityTable();
-	const misc = entry.retry === undefined ? {} : { [RETRY_STAMP_KEY]: entry.retry };
+	const misc = ledgerMiscOf(entry);
 	const inserted = (await sql.unsafe(
 		`INSERT INTO "${activityTable()}" (section_tipo, relation, string, date, number, misc)
 		 VALUES ('dd1758', $1::text::jsonb, $2::text::jsonb, $3::text::jsonb, $4::text::jsonb, $5::text::jsonb)
@@ -740,7 +902,8 @@ export async function logDiffusionActivity(entry: {
  * PENDING ROWS ARE NEVER PRUNED, whatever the window says. A dd1767 = 3
  * (unpublish pending) row is outstanding DEBT to a public target, not history:
  * dropping it would leave a withdrawn record live on a public site with nothing
- * left in the system to say it should not be.
+ * left in the system to say it should not be. A SUPERSEDED pending row (its
+ * record was restored, RCX-055) owes nothing and is pruned like history.
  *
  * The window itself lives in the retention registry (core/retention/prune.ts);
  * the statement lives here, because this module owns the table.
@@ -800,7 +963,8 @@ async function pruneSettledLedgerStep(
 		params.push(value);
 		return `$${params.length}`;
 	};
-	const pending = diffusionActionContains('relation', DIFFUSION_ACTION.unpublishPending, bind);
+	// A superseded pending row (record restored, RCX-055) owes nothing: history.
+	const owed = owedUnpublishClause('relation', bind);
 	const keyset =
 		after === null
 			? ''
@@ -810,7 +974,7 @@ async function pruneSettledLedgerStep(
 		: ', d AS (SELECT 1 WHERE false)';
 	const rows = (await sql.unsafe(
 		`WITH b AS (SELECT "timestamp" AS ts, id FROM "${table}"
-		            WHERE "timestamp" < $1 AND NOT ${pending}${keyset}
+		            WHERE "timestamp" < ${sessionWallClockCutoff('$1')} AND NOT ${owed}${keyset}
 		            ORDER BY "timestamp", id LIMIT $2)${removal},
 		      l AS (SELECT ts::text AS last_ts, id AS last_id FROM b ORDER BY ts DESC, id DESC LIMIT 1)
 		 SELECT (SELECT count(*) FROM b)::int AS seen, (SELECT count(*) FROM d)::int AS deleted,
@@ -822,15 +986,18 @@ async function pruneSettledLedgerStep(
 }
 
 /** One pending dd1758 row as the retry/settle loop reads it. */
-interface PendingRow {
+export interface PendingRow {
 	section_id: number;
 	target_section: string | null;
 	target_id: string | null;
 	element_section: string | null;
 	element_id: string | null;
+	/** DECIDED_BY_KEY: 'runner' for the runner's own debt; absent/null for the delete door's. */
+	decided_by?: string | null;
 }
 
 const PENDING_ROW_PROJECTION = `section_id,
+	        misc->>'${DECIDED_BY_KEY}' AS decided_by,
 	        relation->'dd1763'->0->>'section_tipo' AS target_section,
 	        relation->'dd1763'->0->>'section_id' AS target_id,
 	        relation->'dd1766'->0->>'section_tipo' AS element_section,
@@ -854,14 +1021,10 @@ function pendingRowsWhere(): { where: string; params: string[] } {
 	// projected target/element ids read identically in both typed forms; only
 	// the ACTION probe needs the shape tolerance (D16 + dual-form).
 	const params: string[] = [];
-	const pendingProbe = diffusionActionContains(
-		'relation',
-		DIFFUSION_ACTION.unpublishPending,
-		(payload) => `$${params.push(payload)}`,
-	);
+	const owed = owedUnpublishClause('relation', (payload) => `$${params.push(payload)}`);
 	return {
 		where: `section_tipo = 'dd1758'
-		   AND ${pendingProbe}
+		   AND ${owed}
 		   AND (misc->'${RETRY_STAMP_KEY}'->>'terminal') IS NULL`,
 		params,
 	};
@@ -919,31 +1082,221 @@ export async function retryPendingDiffusion(
  */
 async function settlePendingRow(
 	row: PendingRow & { target_section: string; target_id: string },
+	probes: SettleProbes = DEFAULT_SETTLE_PROBES,
 ): Promise<boolean> {
 	const element = pendingRowElementTipo(row.element_section, row.element_id);
+	const sectionId = Number(row.target_id);
+	const blocked = await settlePreconditions(row, element, sectionId, probes);
+	if (blocked !== null) return blocked;
+	const recheck = lockedRecheck(probes, row, sectionId);
 	const retry = await deleteDiffusionRecord(
 		row.target_section,
-		Number(row.target_id),
+		sectionId,
 		false, // the pending row already represents the intent — no new rows
 		undefined,
 		// D10b (fixed 2026-08-09): restrict the retry to THIS row's element
 		// (PHP retry_pending `only_element_tipos`). Without it the flip below
 		// — record-level `retry.deleted.length > 0` — marks a still-failing
 		// element 'unpublished' because a SIBLING element succeeded.
-		element === null ? undefined : [element],
+		elementRestriction(element),
+		recheck.stillOwed,
 	);
 	// Settled ⇔ something confirmed AND nothing this row addresses is still
 	// owed: the AND law of the element fold, applied to the row. For an
 	// element-restricted row that is the element's own targets; for a
 	// record-level row (resolution threw at delete time) it is EVERY element —
 	// one confirmed sibling must not flip a row that still owes another.
-	const settled =
-		retry.deleted.length > 0 && retry.pending.length === 0 && retry.terminal.length === 0;
-	if (settled) {
-		await flipPendingRowUnpublished(row.section_id);
-		return true;
+	if (!isSettled(retry)) return settleUnfinished(row.section_id, retry, recheck.verdict);
+	// The record came back AFTER a door removed it under the lock (the locked
+	// re-check still said owed): its public copy is gone, but 'unpublished'
+	// would be a false entry for a live record — superseded. Its next
+	// publication run writes it back, exactly as for any record re-flagged
+	// publishable after an unpublish.
+	const after = await probeRowOwed(probes, row, sectionId);
+	if (after === 'live') return supersedePendingRow(row.section_id, RESTORED_DURING_REASON);
+	await flipPendingRowUnpublished(row.section_id);
+	return true;
+}
+
+/**
+ * The proofs a settle needs BEFORE it removes anything; the row's finished
+ * answer when one fails (stamped / superseded / terminal), null to go on.
+ *
+ * P1 (RCX-055): the debt is the unpublish of a record that no longer BELONGS in
+ * the public tier (deleted, or flagged not publishable). A record brought back
+ * (Time Machine undelete, bulk revert, a re-flag) is publishable again —
+ * unpublishing it would remove a live record from the public tier and ledger it
+ * 'unpublished'. Asked of the ONE verdict door (record_verdict.ts); a read that
+ * fails touches nothing and the row stays pending.
+ * P2 (RCX-200): the row's element must still address the section. An empty
+ * target set can never settle, so it is TERMINAL (reported), never rotated.
+ */
+async function settlePreconditions(
+	row: PendingRow & { target_section: string },
+	element: string | null,
+	sectionId: number,
+	probes: SettleProbes,
+): Promise<boolean | null> {
+	const before = await probeRowOwed(probes, row, sectionId);
+	if (before === 'unknown') return stampAttempt(row.section_id, null);
+	if (before === 'live') return supersedePendingRow(row.section_id, RESTORED_REASON);
+	const addressed = await addressedTargetCount(probes, row.target_section, element);
+	if (addressed === null) return stampAttempt(row.section_id, null);
+	if (addressed > 0) return null;
+	return stampAttempt(row.section_id, noLongerAddressedReason(row.target_section, element));
+}
+
+/** The locked re-check's last answer; 'settled' = the row itself no longer owes (superseded meanwhile). */
+type LockedVerdict = 'live' | 'gone' | 'unknown' | 'settled' | null;
+
+/**
+ * The verdict a delete door re-asks under its lock (StillOwed), remembering the
+ * last answer: 'gone' = still owed; 'live' or 'unknown' = remove nothing (a read
+ * that fails touches nothing — fail closed).
+ */
+function lockedRecheck(
+	probes: SettleProbes,
+	row: PendingRow & { target_section: string },
+	sectionId: number,
+): { stillOwed: StillOwed; verdict: LockedVerdict } {
+	const recheck = {
+		verdict: null as LockedVerdict,
+		stillOwed: async () => {
+			// W7 review 2 #1: a publication run that held the target before this
+			// door superseded the row in its own unit — the debt is gone, whatever
+			// the matrix says (a runner row never reads 'live').
+			if (!(await rowStillOwed(row.section_id))) {
+				recheck.verdict = 'settled';
+				return false;
+			}
+			recheck.verdict = await probeRowOwed(probes, row, sectionId);
+			return recheck.verdict === 'gone';
+		},
+	};
+	return recheck;
+}
+
+/**
+ * A retry that did not settle: superseded when the locked re-check found the
+ * record publishable again (a door removed nothing), else one more attempt.
+ */
+function settleUnfinished(
+	rowId: number,
+	retry: DiffusionDeleteOutcome,
+	lockedVerdict: LockedVerdict,
+): Promise<boolean> {
+	if (lockedVerdict === 'settled') return Promise.resolve(true);
+	if (lockedVerdict === 'live') return supersedePendingRow(rowId, RESTORED_REASON);
+	return stampAttempt(rowId, terminalReasonOf(retry));
+}
+
+/** The element restriction of a row: its own element, or none (record-level row). */
+function elementRestriction(element: string | null): string[] | undefined {
+	return element === null ? undefined : [element];
+}
+
+/** Something confirmed and nothing still owed (pending or terminal). */
+function isSettled(retry: DiffusionDeleteOutcome): boolean {
+	return retry.deleted.length > 0 && retry.pending.length === 0 && retry.terminal.length === 0;
+}
+
+/** The reads a settle proves its preconditions with — the seam a gate injects faults through. */
+export interface SettleProbes {
+	/** The matrix's verdict per id (record_verdict.ts). */
+	verdicts(sectionTipo: string, sectionIds: readonly number[]): Promise<Map<number, MatrixVerdict>>;
+	/** The section's publication targets. */
+	targets(sectionTipo: string): Promise<readonly DiffusionSqlTarget[]>;
+}
+
+const DEFAULT_SETTLE_PROBES: SettleProbes = {
+	verdicts: recordPublicationVerdicts,
+	targets: getSectionDiffusionTargets,
+};
+
+/** Test hook: the settle loop with its probes injected (fault-injection matrix). */
+export async function settlePendingRowForTests(
+	row: PendingRow & { target_section: string; target_id: string },
+	probes: SettleProbes,
+): Promise<boolean> {
+	return settlePendingRow(row, probes);
+}
+
+const RESTORED_REASON =
+	'record is publishable again (restored or re-flagged) — the unpublish is superseded; it publishes on its next run';
+const RESTORED_DURING_REASON =
+	'record became publishable again while its unpublish ran — its public copy was removed and returns on its next publication run';
+
+/**
+ * The record verdict AS THIS ROW reads it: the runner's own debt (its rows are
+ * already gone; DECIDED_BY_KEY) is never 'live' — the matrix flag cannot see
+ * the plan override or the failed gate that decided it (W7 review #6).
+ */
+async function probeRowOwed(
+	probes: SettleProbes,
+	row: PendingRow & { target_section: string },
+	sectionId: number,
+): Promise<'live' | 'gone' | 'unknown'> {
+	const verdict = await probeRecordLive(probes, row.target_section, sectionId);
+	return verdict === 'live' && row.decided_by === DECIDED_BY_RUNNER ? 'gone' : verdict;
+}
+
+/**
+ * live = the record belongs in the public tier (publishable); gone = the
+ * unpublish is owed (absent / unpublishable / unknown section); unknown = the
+ * read failed — fail closed: touch nothing.
+ */
+async function probeRecordLive(
+	probes: SettleProbes,
+	sectionTipo: string,
+	sectionId: number,
+): Promise<'live' | 'gone' | 'unknown'> {
+	if (!Number.isSafeInteger(sectionId) || sectionId < 1) return 'gone';
+	try {
+		const verdict = (await probes.verdicts(sectionTipo, [sectionId])).get(sectionId);
+		if (verdict === undefined) return 'unknown';
+		return verdict === 'publishable' ? 'live' : 'gone';
+	} catch (error) {
+		console.error(
+			`[diffusion] could not read whether ${sectionTipo}/${sectionId} still owes its unpublish — it stays pending:`,
+			error,
+		);
+		return 'unknown';
 	}
-	await stampPendingRow(row.section_id, terminalReasonOf(retry));
+}
+
+/** How many targets the row addresses (restricted to its element); null when resolution failed. */
+async function addressedTargetCount(
+	probes: SettleProbes,
+	sectionTipo: string,
+	element: string | null,
+): Promise<number | null> {
+	try {
+		const targets = await probes.targets(sectionTipo);
+		return restrictToElements(targets, elementRestriction(element)).length;
+	} catch (error) {
+		console.error(
+			`[diffusion] target resolution for ${sectionTipo} failed (row stays pending):`,
+			error,
+		);
+		return null;
+	}
+}
+
+function noLongerAddressedReason(sectionTipo: string, element: string | null): string {
+	return element === null
+		? `section '${sectionTipo}' no longer has any publication target — rows (if any) in its former targets are not removable by retry`
+		: `element '${element}' no longer publishes section '${sectionTipo}' — rows (if any) in its former target are not removable by retry`;
+}
+
+/** The stamp keys a verdict adds: none, `terminal`, or `superseded`. */
+function stampPatch(verdict: string | null | { superseded: string }): Record<string, string> {
+	if (verdict === null) return {};
+	return typeof verdict === 'string' ? { terminal: verdict } : verdict;
+}
+
+/** Stamp one more attempt (or terminal); the row was not settled. */
+async function stampAttempt(rowId: number, terminal: string | null): Promise<false> {
+	await stampPendingRow(rowId, terminal);
 	return false;
 }
 
@@ -974,26 +1327,43 @@ async function flipPendingRowUnpublished(rowId: number): Promise<void> {
 		         ((relation->'${DIFFUSION_ACTION_COMPONENT}'->0) - 'section_id')
 		             || jsonb_build_object('${DIFFUSION_ACTION_KEY}', $2::int)
 		     )
-		 WHERE section_tipo = 'dd1758' AND section_id = $1`,
+		 WHERE section_tipo = 'dd1758' AND section_id = $1 AND ${NOT_SUPERSEDED}`,
 		[rowId, DIFFUSION_ACTION.unpublished],
 	);
 }
 
-/** attempts + 1, last_attempt = now (+ the terminal reason when given). */
-async function stampPendingRow(rowId: number, terminal: string | null): Promise<void> {
+/**
+ * SUPERSEDED (RCX-055): the record this row owed an unpublish for exists again.
+ * The row leaves the retry queue and the debt count (it owes nothing), keeps
+ * its unpublish_pending action (no unpublish happened — never flipped to
+ * 'unpublished'), and is prunable like settled history. True: the row is done.
+ */
+async function supersedePendingRow(rowId: number, reason: string): Promise<true> {
+	await stampPendingRow(rowId, { superseded: reason });
+	return true;
+}
+
+/**
+ * attempts + 1, last_attempt = now (+ the terminal / superseded reason when given),
+ * MERGED into the stamp: a superseded/terminal key another writer set is kept.
+ */
+async function stampPendingRow(
+	rowId: number,
+	verdict: string | null | { superseded: string },
+): Promise<void> {
 	const { encodeForJsonb } = await import('../db/json_codec.ts');
 	await sql.unsafe(
 		`UPDATE "${activityTable()}"
 		 SET misc = jsonb_set(
 		         COALESCE(misc, '{}'::jsonb),
 		         '{${RETRY_STAMP_KEY}}',
-		         jsonb_build_object(
+		         COALESCE(misc->'${RETRY_STAMP_KEY}', '{}'::jsonb) || jsonb_build_object(
 		             'attempts', COALESCE((misc->'${RETRY_STAMP_KEY}'->>'attempts')::int, 0) + 1,
 		             'last_attempt', $2::text
 		         ) || $3::text::jsonb
 		     )
 		 WHERE section_tipo = 'dd1758' AND section_id = $1`,
-		[rowId, new Date().toISOString(), encodeForJsonb(terminal === null ? {} : { terminal })],
+		[rowId, new Date().toISOString(), encodeForJsonb(stampPatch(verdict))],
 	);
 }
 
@@ -1257,6 +1627,8 @@ export async function unlinkPublishedFiles(
 	sectionTipo: string,
 	sectionId: number,
 	mediaRoot?: string,
+	/** Re-asked under the directory's lock before any unlink (StillOwed). */
+	stillOwed?: StillOwed,
 ): Promise<UnlinkOutcome> {
 	try {
 		const resolved = await resolvePublishedFile(
@@ -1268,8 +1640,8 @@ export async function unlinkPublishedFiles(
 		);
 		if (resolved.kind === 'terminal') return resolved;
 		if (resolved.kind === 'unavailable') return { kind: 'pending', reason: resolved.reason };
-		const held = await withDeleteDoorLock(fileTargetLockKey(type, resolved.dirLabel), async () =>
-			unlinkRecordFiles(resolved.path, type),
+		const held = await withDeleteDoorLock(fileTargetLockKey(type, resolved.dirLabel), () =>
+			unlinkIfStillOwed(resolved.path, type, stillOwed),
 		);
 		if (!held.acquired) {
 			return {
@@ -1278,12 +1650,28 @@ export async function unlinkPublishedFiles(
 					'publication target busy (another writer holds it) — the unpublish stays pending for the retry queue',
 			};
 		}
+		if (!held.value) return { kind: 'pending', reason: NOT_OWED_UNDER_LOCK };
 		return { kind: 'unpublished' }; // nothing to unlink = already removed (idempotent)
 	} catch (error) {
 		console.error('published-file unlink failed:', error);
 		return { kind: 'pending', reason: 'published-file unlink failed (see log)' };
 	}
 }
+
+/** Under the directory's lock: re-ask the verdict, then unlink (false = not owed, nothing removed). */
+async function unlinkIfStillOwed(
+	filePath: string,
+	type: string,
+	stillOwed: StillOwed | undefined,
+): Promise<boolean> {
+	if (stillOwed !== undefined && !(await stillOwed())) return false;
+	unlinkRecordFiles(filePath, type);
+	return true;
+}
+
+/** The answer of a door whose locked re-check found the record not owed any more. */
+export const NOT_OWED_UNDER_LOCK =
+	'record is not owed an unpublish any more (re-checked under the delete-door lock) — nothing removed';
 
 /** Unlink one record's file (+ the rdf legacy variants), then fsync the directory. */
 function unlinkRecordFiles(filePath: string, type: string): void {

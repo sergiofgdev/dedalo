@@ -32,24 +32,25 @@ import { Database } from 'bun:sqlite';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { privateDir, readEnv } from '../../config/env.ts';
-import { readString } from '../../config/readers.ts';
+import { readNumber } from '../../config/readers.ts';
 import { DedaloError } from '../errors/dedalo_error.ts';
 import { dropAuthMarker } from '../media/protection.ts';
+import { throttleSource } from './throttle_source.ts';
 
 /** Session cookie name — TS-native, distinct from any PHP cookie. */
 export const SESSION_COOKIE = 'dedalo_ts_session';
 
-const SESSION_TTL_SECONDS = Number(readString('SESSION_TTL_SECONDS')); // 12h
+const SESSION_TTL_SECONDS = readNumber('SESSION_TTL_SECONDS'); // 12h
 /**
  * Absolute session lifetime (L3): a session is rejected once it is older than
  * this since CREATION, regardless of activity — an idle-only TTL let a session
  * used at least once per window live forever, so a stolen token never aged out.
  * Default 30 days; set 0 to disable the absolute cap (idle-only).
  */
-const SESSION_ABSOLUTE_TTL_SECONDS = Number(readString('SESSION_ABSOLUTE_TTL_SECONDS'));
-export const LOGIN_MAX_ATTEMPTS = Number(readString('LOGIN_MAX_ATTEMPTS'));
-export const LOGIN_ATTEMPT_WINDOW_SECONDS = Number(readString('LOGIN_ATTEMPT_WINDOW'));
-export const LOGIN_LOCKOUT_SECONDS = Number(readString('LOGIN_LOCKOUT_SECONDS'));
+const SESSION_ABSOLUTE_TTL_SECONDS = readNumber('SESSION_ABSOLUTE_TTL_SECONDS');
+export const LOGIN_MAX_ATTEMPTS = readNumber('LOGIN_MAX_ATTEMPTS');
+export const LOGIN_ATTEMPT_WINDOW_SECONDS = readNumber('LOGIN_ATTEMPT_WINDOW');
+export const LOGIN_LOCKOUT_SECONDS = readNumber('LOGIN_LOCKOUT_SECONDS');
 /**
  * Account-global lockout threshold (per-username, IP-independent). A DEFENSE against
  * IP-rotation brute force that the per-IP bucket alone cannot stop. Deliberately
@@ -57,7 +58,7 @@ export const LOGIN_LOCKOUT_SECONDS = Number(readString('LOGIN_LOCKOUT_SECONDS'))
  * account with a burst of bad passwords (a self-inflicted DoS). Set it very high
  * to effectively disable the account dimension.
  */
-export const LOGIN_ACCOUNT_MAX_ATTEMPTS = Number(readString('LOGIN_ACCOUNT_MAX_ATTEMPTS'));
+export const LOGIN_ACCOUNT_MAX_ATTEMPTS = readNumber('LOGIN_ACCOUNT_MAX_ATTEMPTS');
 
 /**
  * SOURCE-GLOBAL lockout threshold: failed logins from ONE address, whatever
@@ -78,7 +79,7 @@ export const LOGIN_ACCOUNT_MAX_ATTEMPTS = Number(readString('LOGIN_ACCOUNT_MAX_A
  * the address behind a large institution's NAT is exactly the case that needs to
  * raise it, and a code edit is not a knob.
  */
-export const LOGIN_SOURCE_MAX_ATTEMPTS = Number(readString('LOGIN_SOURCE_MAX_ATTEMPTS'));
+export const LOGIN_SOURCE_MAX_ATTEMPTS = readNumber('LOGIN_SOURCE_MAX_ATTEMPTS');
 
 /** One authenticated session as the dispatch layer consumes it. */
 export interface Session {
@@ -230,6 +231,12 @@ database.exec(`
 		attempted_at INTEGER NOT NULL
 	);
 	CREATE INDEX IF NOT EXISTS idx_attempts_key ON login_attempts(attempt_key, attempted_at);
+	CREATE INDEX IF NOT EXISTS idx_attempts_time ON login_attempts(attempted_at);
+	CREATE TABLE IF NOT EXISTS revocation_epoch (
+		id INTEGER PRIMARY KEY CHECK (id = 1),
+		epoch INTEGER NOT NULL
+	);
+	INSERT OR IGNORE INTO revocation_epoch (id, epoch) VALUES (1, 0);
 	CREATE TABLE IF NOT EXISTS password_resets (
 		reset_key TEXT PRIMARY KEY,
 		user_id INTEGER NOT NULL,
@@ -377,6 +384,66 @@ export function createSession(
 	return rawToken;
 }
 
+// ---------------------------------------------------------------------------
+// THE REVOCATION EPOCH (RC deep audit RCX-050). A login reads the account once,
+// spends ~100 ms in the Argon2 verify, then INSERTs a session. An account
+// revocation (deactivation, password change, deletion — revocation.ts) that
+// COMMITs inside that window ends only the sessions that EXIST when it runs;
+// the login's INSERT came after and lived for the whole TTL. So every
+// revocation bumps this epoch BEFORE it deletes, and a login mints its session
+// only at the epoch it read BEFORE its account read — one sqlite statement
+// (INSERT … SELECT … WHERE epoch = ?), no window between the check and the act.
+// Process-shared by construction: the epoch lives in the same store as the rows.
+// GLOBAL, not per user: the login does not know the user id before its account
+// read, and reading a per-user epoch after that read would admit the race. A
+// refused mint re-reads the account and retries (security/auth.ts).
+// ---------------------------------------------------------------------------
+
+/** The current revocation epoch. */
+export function currentRevocationEpoch(): number {
+	const row = database.query('SELECT epoch FROM revocation_epoch WHERE id = 1').get() as {
+		epoch: number;
+	} | null;
+	return row?.epoch ?? 0;
+}
+
+/** Advance the epoch: every login that read the account before now mints nothing. */
+export function bumpRevocationEpoch(): void {
+	database.query('UPDATE revocation_epoch SET epoch = epoch + 1 WHERE id = 1').run();
+}
+
+/**
+ * {@link createSession}, but only when the revocation epoch still equals `epoch`
+ * — the value the login read before its account read. Null = a revocation ran
+ * in between; nothing was inserted.
+ */
+export function createSessionAtEpoch(
+	epoch: number,
+	session: { userId: number; username: string; isGlobalAdmin: boolean; mediaKey: string | null },
+): string | null {
+	const rawToken =
+		crypto.randomUUID().replaceAll('-', '') + crypto.randomUUID().replaceAll('-', '');
+	const csrfToken =
+		crypto.randomUUID().replaceAll('-', '') + crypto.randomUUID().replaceAll('-', '');
+	const result = database
+		.query(
+			`INSERT INTO sessions (token_hash, user_id, username, is_global_admin, csrf_token, created_at, last_seen, media_key)
+			 SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE (SELECT epoch FROM revocation_epoch WHERE id = 1) = ?`,
+		)
+		.run(
+			sha256Hex(rawToken),
+			session.userId,
+			session.username,
+			session.isGlobalAdmin ? 1 : 0,
+			csrfToken,
+			nowSeconds(),
+			nowSeconds(),
+			session.mediaKey,
+			epoch,
+		);
+	return result.changes === 1 ? rawToken : null;
+}
+
 /**
  * Persist a per-session language override (PHP change_lang → $_SESSION). Only
  * the languages supplied are written; passing `undefined` leaves that column
@@ -399,6 +466,38 @@ export function setSessionLangs(
 	}
 }
 
+/**
+ * Is `rawToken` a live session RIGHT NOW — answered READ-ONLY: no last_seen touch,
+ * no destroy of an expired row, no Session built. For the API body door, which must
+ * pick a byte cap BEFORE reading a body (RCX-001 / D2) and must not refresh a
+ * session for a request it may still refuse (712d168dc7 review #1). It authorizes
+ * nothing: the dispatch context is resolved again, by getSession, after the body.
+ */
+export function sessionTokenIsLive(rawToken: string): boolean {
+	const row = database
+		.query('SELECT created_at, last_seen FROM sessions WHERE token_hash = ?')
+		.get(sha256Hex(rawToken)) as SessionClocks | null;
+	return row !== null && sessionRowIsLive(row, nowSeconds());
+}
+
+/** The two clocks of a session row that decide whether it is alive. */
+interface SessionClocks {
+	readonly created_at: number;
+	readonly last_seen: number;
+}
+
+/**
+ * THE ONE LIVENESS RULE of a stored session row: within the idle TTL of its
+ * last use AND (when configured) within the absolute TTL of its creation (L3).
+ * getSession and the read-only probe sessionTokenIsLive both ask THIS, so the
+ * body cap's caller class can never disagree with the session the dispatcher
+ * gets (712d168dc7 slices review S2 #2/#5; gate: session_liveness_probe_native).
+ */
+function sessionRowIsLive(row: SessionClocks, now: number): boolean {
+	if (now - row.last_seen > SESSION_TTL_SECONDS) return false;
+	return !(SESSION_ABSOLUTE_TTL_SECONDS > 0 && now - row.created_at > SESSION_ABSOLUTE_TTL_SECONDS);
+}
+
 /** Resolve a raw token to a live session (touching last_seen); null if invalid/expired. */
 export function getSession(rawToken: string): Session | null {
 	const row = database
@@ -418,15 +517,8 @@ export function getSession(rawToken: string): Session | null {
 		media_key: string | null;
 	} | null;
 	if (row === null) return null;
-	if (nowSeconds() - row.last_seen > SESSION_TTL_SECONDS) {
-		destroySession(rawToken);
-		return null;
-	}
-	// Absolute lifetime cap (L3): even a continuously-used session must expire.
-	if (
-		SESSION_ABSOLUTE_TTL_SECONDS > 0 &&
-		nowSeconds() - row.created_at > SESSION_ABSOLUTE_TTL_SECONDS
-	) {
+	// Idle TTL + absolute lifetime cap (L3) — the one rule, sessionRowIsLive.
+	if (!sessionRowIsLive(row, nowSeconds())) {
 		destroySession(rawToken);
 		return null;
 	}
@@ -434,15 +526,7 @@ export function getSession(rawToken: string): Session | null {
 	database
 		.query('UPDATE sessions SET last_seen = ? WHERE token_hash = ?')
 		.run(touchedAt, sha256Hex(rawToken));
-	let sqoSession: Record<string, unknown> = {};
-	if (row.sqo_session !== null && row.sqo_session !== '') {
-		try {
-			sqoSession = JSON.parse(row.sqo_session) as Record<string, unknown>;
-		} catch (error) {
-			// A corrupt map must not kill the session — report and start empty.
-			console.error('[session_store] corrupt sqo_session JSON dropped', error);
-		}
-	}
+	const sqoSession = parseSessionSqoMap(row.sqo_session);
 	return {
 		userId: row.user_id,
 		username: row.username,
@@ -464,6 +548,38 @@ export function getSession(rawToken: string): Session | null {
 				? Math.max(0, SESSION_ABSOLUTE_TTL_SECONDS - (touchedAt - row.created_at))
 				: null,
 	};
+}
+
+/**
+ * The most a session's stored navigation map may hold (RC deep RCX-135), in
+ * JSON characters, for EVERY section together. The SQO is a client value
+ * (passthrough keys, unbounded strings) and getSession parses the whole map on
+ * EVERY request of the session: an unbounded map let one reader park ~1 GB in its
+ * row and stall the shared event loop on each later request. A real navigation
+ * state (filters, order, a page of locators per section) is a few KiB.
+ */
+export const SESSION_SQO_MAX_CHARS = 1024 * 1024;
+
+/**
+ * A stored `sqo_session` column as a map: empty for none, for a corrupt blob
+ * (reported — it must not kill the session), and for one over the cap (a row
+ * written before the bound is dropped unparsed, never parsed per request).
+ */
+function parseSessionSqoMap(raw: string | null): Record<string, unknown> {
+	if (raw === null || raw === '') return {};
+	if (raw.length > SESSION_SQO_MAX_CHARS) {
+		console.warn(`[session_store] oversized sqo_session (${raw.length} chars) dropped unparsed`);
+		return {};
+	}
+	try {
+		const parsed = JSON.parse(raw) as unknown;
+		if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+			return parsed as Record<string, unknown>;
+		}
+	} catch (error) {
+		console.error('[session_store] corrupt sqo_session JSON dropped', error);
+	}
+	return {};
 }
 
 /**
@@ -545,23 +661,24 @@ function rewriteSessionSqo(session: Session, apply: (map: Record<string, unknown
 			return;
 		}
 
-		let stored: Record<string, unknown> = {};
-		if (row.sqo_session !== null && row.sqo_session !== '') {
-			try {
-				const parsed = JSON.parse(row.sqo_session) as unknown;
-				if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-					stored = parsed as Record<string, unknown>;
-				}
-			} catch (error) {
-				// Same policy as getSession: a corrupt blob is dropped, not fatal.
-				console.error('[session_store] corrupt sqo_session JSON dropped', error);
-			}
-		}
+		const stored = parseSessionSqoMap(row.sqo_session);
 
+		const before = JSON.stringify(stored);
 		apply(stored);
+		const serialized = JSON.stringify(stored);
+		// THE SIZE BOUND (RC deep RCX-135), at the one writer: a map that grew past
+		// the cap is not stored — this request's navigation is simply not
+		// remembered. A shrink (dropSessionSqo) always lands.
+		if (serialized.length > before.length && serialized.length > SESSION_SQO_MAX_CHARS) {
+			console.warn(
+				`[session_store] navigation SQO not stored: the session's map would be ${serialized.length} chars (cap ${SESSION_SQO_MAX_CHARS})`,
+			);
+			outcome.merged = JSON.parse(before) as Record<string, unknown>;
+			return;
+		}
 		database
 			.query('UPDATE sessions SET sqo_session = ? WHERE token_hash = ?')
-			.run(JSON.stringify(stored), tokenHash);
+			.run(serialized, tokenHash);
 		outcome.merged = stored;
 	});
 	merge.immediate();
@@ -703,9 +820,14 @@ export function throttleIdentity(identity: string): string {
  * caller-written, so its LENGTH is the caller's too — up to Bun's ~16 KiB header
  * cap — and it lands in `login_attempts.attempt_key` + `idx_attempts_key` on
  * every denial: the same row+index amplification, on the other axis.
+ *
+ * The source is first CANONICALIZED (`throttleSource`): one bucket per IPv4 address
+ * (an IPv4-mapped `::ffff:a.b.c.d` included) and per IPv6 /64, whatever the
+ * spelling — so rotating the low bits of one end site's allocation cannot mint a
+ * fresh bucket per attempt (RC delta 2026-11-27, the engine twin of RCD-25).
  */
 export function buildThrottleKey(namespace: string, username: string, ip: string): string {
-	return `${namespace}|${throttleIdentity(username)}|${throttleIdentity(ip)}`;
+	return `${namespace}|${throttleIdentity(username)}|${throttleIdentity(throttleSource(ip))}`;
 }
 
 /**
@@ -729,9 +851,11 @@ export function buildAccountThrottleKey(namespace: string, username: string): st
  * count above the real proxy depth, a spoofed hop mints fresh buckets on all
  * three. What this bound guarantees is that rotating it stays cheap for the
  * ENGINE — a bounded key per attempt, self-pruned at the window + lockout.)
+ * Canonicalized like `buildThrottleKey`'s source: an IPv6 caller is bounded per
+ * /64, or this volume bound would be one rotated address away from nothing.
  */
 export function buildSourceThrottleKey(namespace: string, ip: string): string {
-	return `${namespace}|src|${throttleIdentity(ip)}`;
+	return `${namespace}|src|${throttleIdentity(throttleSource(ip))}`;
 }
 
 /**
@@ -759,11 +883,27 @@ export function recordFailedAttempt(attemptKey: string): void {
 		.run(attemptKey, nowSeconds());
 	// Opportunistic residue GC (audit S3-46): attempts older than the sliding
 	// window + lockout can never influence a throttle decision again, yet the
-	// table previously grew forever. One indexed DELETE per failed login is
-	// cheap and keeps the store bounded without a background timer.
+	// table previously grew forever. One DELETE per failed attempt, on its own
+	// index (idx_attempts_time — before RCX-137 it was a full scan per attempt on
+	// the synchronous handle), keeps the store bounded without a background timer.
 	database
 		.query('DELETE FROM login_attempts WHERE attempted_at < ?')
 		.run(nowSeconds() - (LOGIN_ATTEMPT_WINDOW_SECONDS + LOGIN_LOCKOUT_SECONDS));
+}
+
+/**
+ * RESERVE one attempt on every bucket, or none (RC deep RCX-132). The check and
+ * the record are ONE synchronous step on the sqlite handle — no await between
+ * them — so a concurrent burst cannot all pass the check before the first
+ * failure is recorded (the old check, await the Argon2 verify, then record).
+ * Returns false, recording nothing, when ANY bucket is locked. A caller whose
+ * attempt turns out good gives its slots back (`clearAttempts` /
+ * `releaseAttempt`); a refusal keeps them — the attempt is already counted.
+ */
+export function reserveAttempts(buckets: readonly { key: string; max: number }[]): boolean {
+	if (buckets.some((bucket) => isThrottled(bucket.key, bucket.max))) return false;
+	for (const bucket of buckets) recordFailedAttempt(bucket.key);
+	return true;
 }
 
 /** Give back the newest attempt of `attemptKey` (a reserved slot whose action
@@ -889,14 +1029,49 @@ export function loadPasswordReset(resetId: string): PasswordResetEntry | null {
 	};
 }
 
-/** Bump the wrong-guess counter; returns the new count (0 when the entry vanished). */
-export function incrementPasswordResetAttempts(resetId: string): number {
-	const key = sha256Hex(resetId);
-	database.query('UPDATE password_resets SET attempts = attempts + 1 WHERE reset_key = ?').run(key);
+/**
+ * RESERVE one verify attempt on a pending reset (RC deep RCX-132): ONE statement
+ * that counts the attempt and returns the entry, only while the entry is live
+ * and under `maxAttempts`. The attempt is counted BEFORE the code is verified, so
+ * a concurrent burst gets at most `maxAttempts` verifies per issued code, not
+ * one per request that arrived before the first wrong guess was recorded.
+ * Null: no entry, expired, or the cap is spent.
+ */
+export function reservePasswordResetAttempt(
+	resetId: string,
+	maxAttempts: number,
+): PasswordResetEntry | null {
 	const row = database
-		.query('SELECT attempts FROM password_resets WHERE reset_key = ?')
-		.get(key) as { attempts: number } | null;
-	return row?.attempts ?? 0;
+		.query(
+			`UPDATE password_resets SET attempts = attempts + 1
+			  WHERE reset_key = ? AND attempts < ? AND expires >= ?
+			  RETURNING user_id, code_hash, expires, attempts`,
+		)
+		.get(sha256Hex(resetId), maxAttempts, nowSeconds()) as {
+		user_id: number;
+		code_hash: string;
+		expires: number;
+		attempts: number;
+	} | null;
+	if (row === null) return null;
+	return {
+		userId: row.user_id,
+		codeHash: row.code_hash,
+		expires: row.expires,
+		attempts: row.attempts,
+	};
+}
+
+/**
+ * CONSUME a verified reset (RC deep RCX-132): true only for the ONE caller that
+ * deleted the row. A matching code whose entry another request already burnt (the
+ * cap, a revocation, a concurrent consume) writes nothing.
+ */
+export function consumePasswordReset(resetId: string): boolean {
+	const rows = database
+		.query('DELETE FROM password_resets WHERE reset_key = ? RETURNING reset_key')
+		.all(sha256Hex(resetId)) as unknown[];
+	return rows.length === 1;
 }
 
 export function deletePasswordReset(resetId: string): void {
@@ -945,6 +1120,20 @@ export function ageSessionForTests(
 			.query('UPDATE sessions SET created_at = ? WHERE token_hash = ?')
 			.run(now - ages.createdSecondsAgo, sha256Hex(rawToken));
 	}
+}
+
+/**
+ * Test hook: one session row's clocks as stored (null: no row) — what a gate needs to
+ * prove a read did NOT touch `last_seen` and did NOT destroy an expired row. Same
+ * S1-18 guard as the mutators: a test store only.
+ */
+export function sessionClocksForTests(
+	rawToken: string,
+): { created_at: number; last_seen: number } | null {
+	assertTestSessionStore('sessionClocksForTests');
+	return database
+		.query('SELECT created_at, last_seen FROM sessions WHERE token_hash = ?')
+		.get(sha256Hex(rawToken)) as { created_at: number; last_seen: number } | null;
 }
 
 /** The S1-18 guard shared by every test-only mutator here (see resetSessionStoreForTests). */

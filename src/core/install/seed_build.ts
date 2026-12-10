@@ -96,6 +96,17 @@ import {
 	runPsql,
 	runPsqlScript,
 } from './pg_exec.ts';
+import {
+	acquireClusterLock,
+	type ClusterLock,
+	type LockSessionOptions,
+	type TeardownStep,
+	teardownThenRelease,
+} from './seed_build_lock.ts';
+
+// The lock key's one home is the lock door; re-exported for the panel's probe.
+export { SEED_BUILD_LOCK_KEY } from './seed_build_lock.ts';
+
 import { buildSeedManifest, type SeedManifest, writeSeedManifest } from './seed_manifest.ts';
 import {
 	DD_ONTOLOGY_SCAFFOLD_COLUMNS,
@@ -169,6 +180,8 @@ export interface SeedBuildOptions {
 	 * compile, the verify, the promotion, the landing — so a stopped build writes nothing more.
 	 */
 	signal?: AbortSignal;
+	/** GATE SEAM of the cluster lock session (seed_build_lock.ts) — production passes none. */
+	lockSession?: LockSessionOptions;
 }
 
 /** The ontology release manifest entry for one TLD (ontology.json active_ontologies). */
@@ -226,7 +239,6 @@ export interface ChildAnswer {
 
 const IDENTIFIER = /^[a-z_][a-z0-9_]*$/;
 const SAFE_PATH = /^[A-Za-z0-9_/.-]+$/;
-export const SEED_BUILD_LOCK_KEY = 'dedalo_seed_build';
 const CHILD_SCRIPT = join(projectRoot, 'scripts/seed_build_child.ts');
 
 /** A refused / failed step: the operator's sentence, under the registered code. */
@@ -237,6 +249,8 @@ function fail(sentence: string): never {
 /** The operator's sentence of a caught failure: ours verbatim; anything else is logged, not echoed. */
 function failureSentence(error: unknown): string {
 	if (isDedaloError(error) && error.publicMessage !== undefined) return error.publicMessage;
+	if (error instanceof Error && error.name === 'AbortError')
+		return 'the compile was stopped; the seed was not replaced';
 	console.error('seed_build: unexpected failure', error);
 	return 'an unexpected failure (see the server log)';
 }
@@ -277,8 +291,15 @@ async function psqlSqlOk(
 	sql: string,
 	what: string,
 	flags: readonly string[] = [],
+	signal?: AbortSignal,
+	appName?: string,
 ): Promise<string> {
-	const run = await runPsqlScript(conn, sql, { flags: ['-q', ...flags], database });
+	const run = await runPsqlScript(conn, sql, {
+		flags: ['-q', ...flags],
+		database,
+		signal,
+		appName,
+	});
 	return stdoutOrFail(run, what);
 }
 
@@ -288,8 +309,9 @@ async function psqlColumn(
 	database: string,
 	query: string,
 	what: string,
+	signal?: AbortSignal,
 ): Promise<string[]> {
-	const out = await psqlSqlOk(conn, database, query, what, ['-tA']);
+	const out = await psqlSqlOk(conn, database, query, what, ['-tA'], signal);
 	return out === '' ? [] : out.split('\n');
 }
 
@@ -318,25 +340,6 @@ function safePath(path: string): string {
 // The lock and the scratch databases
 // ---------------------------------------------------------------------------
 
-/** Held until `release()`: a psql session owning the cluster-wide advisory lock. */
-interface ClusterLock {
-	/** The backend holding the lock — re-checked before the seed is replaced. */
-	pid: string;
-	release: () => Promise<void>;
-}
-
-/** One `\n`-terminated line from a stream (a chunk is not a line). */
-async function readLine(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<string> {
-	const decoder = new TextDecoder();
-	let text = '';
-	while (!text.includes('\n')) {
-		const { value, done } = await reader.read();
-		if (done) break;
-		text += decoder.decode(value, { stream: true });
-	}
-	return text.split('\n')[0]?.trim() ?? '';
-}
-
 /** Refuse to replace the seed unless this run still holds the cluster lock. */
 async function assertLockHeld(conn: DbConnDescriptor, lock: ClusterLock): Promise<void> {
 	const held = await psqlColumn(
@@ -346,44 +349,6 @@ async function assertLockHeld(conn: DbConnDescriptor, lock: ClusterLock): Promis
 		'check the seed compile lock',
 	);
 	if (held.length === 0) fail('the seed compile lock was lost during the run — nothing written');
-}
-
-async function acquireClusterLock(conn: DbConnDescriptor): Promise<ClusterLock> {
-	const session = Bun.spawn(
-		[
-			resolvePgBinary('psql'),
-			'--dbname=postgres',
-			...connArgs(conn),
-			'-X',
-			'-w',
-			'-q',
-			'-tA',
-			'-v',
-			'ON_ERROR_STOP=1',
-		],
-		{ stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env: pgClientEnv(conn) },
-	);
-	session.stdin.write(
-		`SELECT pg_try_advisory_lock(hashtext('${SEED_BUILD_LOCK_KEY}'));\nSELECT pg_backend_pid();\n`,
-	);
-	await session.stdin.flush();
-	const reader = session.stdout.getReader();
-	const answer = await readLine(reader);
-	const pid = await readLine(reader);
-	reader.releaseLock();
-	const release = async () => {
-		session.stdin.end();
-		await session.exited;
-	};
-	if (answer !== 't') {
-		await release();
-		fail(
-			answer === 'f'
-				? 'another seed compile is running on this cluster (advisory lock held)'
-				: `cannot take the seed compile lock: ${(await new Response(session.stderr).text()).trim()}`,
-		);
-	}
-	return { pid, release };
 }
 
 async function isMarked(conn: DbConnDescriptor, database: string): Promise<boolean> {
@@ -397,26 +362,119 @@ async function isMarked(conn: DbConnDescriptor, database: string): Promise<boole
 }
 
 /**
- * isMarked for a database a LISTING named: null when it no longer exists (dropped between
- * the listing and the probe — by its own run's teardown, an operator), which is what a
- * sweep wants anyway. Any other probe failure still fails, loudly.
+ * A listed database now: `gone`, `invalid` (`datconnlimit = -2` — a DROP in
+ * progress, or one that was INTERRUPTED and left it for good: nothing can
+ * connect, only DROP works), or `valid`.
  */
-async function isMarkedIfPresent(
+async function databaseState(
 	conn: DbConnDescriptor,
 	database: string,
-): Promise<boolean | null> {
+	signal?: AbortSignal,
+): Promise<'gone' | 'invalid' | 'valid'> {
+	const [limit] = await psqlColumn(
+		conn,
+		'postgres',
+		`SELECT datconnlimit FROM pg_database WHERE datname = '${database}'`,
+		`re-list '${database}'`,
+		signal,
+	);
+	if (limit === undefined) return 'gone';
+	return limit === '-2' ? 'invalid' : 'valid';
+}
+
+/** Reads a database's scratch marker (isMarked; a gate's probe stands in for a DROP racing it). */
+export type MarkerProbe = (conn: DbConnDescriptor, database: string) => Promise<boolean>;
+
+/** A probe that failed on a still-valid database is re-judged this often, this far apart. */
+export const PROBE_RETRIES = 20;
+export const PROBE_RETRY_MS = 100;
+
+/**
+ * What a sweep does with a database a LISTING named: `gone` (dropped since the
+ * listing — its own run's teardown, an operator), `drop` (MARKED, or INVALID:
+ * an interrupted DROP leaks forever unless finished, and its marker cannot be
+ * read — no connection is allowed), `leave` (unmarked: someone else's).
+ * A probe that FAILS is re-judged from the state: a racing DROP … WITH (FORCE)
+ * terminates the probe BEFORE it marks the database invalid, so for a moment
+ * the database still reads valid. Still valid and still failing after
+ * PROBE_RETRIES (~2 s) is a real failure, and fails loudly.
+ */
+async function orphanVerdict(
+	conn: DbConnDescriptor,
+	database: string,
+	probe: MarkerProbe,
+): Promise<'gone' | 'drop' | 'leave'> {
+	for (let attempt = 0; ; attempt++) {
+		const state = await databaseState(conn, database);
+		if (state !== 'valid') return STATE_VERDICT[state];
+		const verdict = await probeVerdict(conn, database, probe, attempt >= PROBE_RETRIES);
+		if (verdict !== null) return verdict;
+		await Bun.sleep(PROBE_RETRY_MS);
+	}
+}
+
+/** A database that is not valid needs no probe: gone is skipped, invalid is dropped. */
+const STATE_VERDICT = { gone: 'gone', invalid: 'drop' } as const;
+
+/** The marker's verdict; a failed probe is null (re-judge) — or, on the last attempt, the failure. */
+async function probeVerdict(
+	conn: DbConnDescriptor,
+	database: string,
+	probe: MarkerProbe,
+	last: boolean,
+): Promise<'drop' | 'leave' | null> {
 	try {
-		return await isMarked(conn, database);
+		return (await probe(conn, database)) ? 'drop' : 'leave';
 	} catch (error) {
-		const still = await psqlColumn(
+		if (last) throw error;
+		return null;
+	}
+}
+
+/**
+ * DROP a scratch-named database (an invalid one included), tolerating a
+ * concurrent DROP of the same one: IF EXISTS, and a failure after which the
+ * database is GONE is that other DROP winning. Still there (invalid or not) =
+ * not dropped: it fails, so the caller reports it.
+ */
+export async function dropDatabaseIfPresent(
+	conn: DbConnDescriptor,
+	database: string,
+	what: string,
+	signal?: AbortSignal,
+): Promise<void> {
+	try {
+		await psqlSqlOk(
 			conn,
 			'postgres',
-			`SELECT 1 FROM pg_database WHERE datname = '${database}'`,
-			`re-list '${database}'`,
+			`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`,
+			what,
+			[],
+			signal,
+			SCRATCH_DROP_APP_NAME,
 		);
-		if (still.length === 0) return null;
-		throw error;
+	} catch (error) {
+		if (signal?.aborted) await terminateStoppedDrop(conn);
+		if ((await databaseState(conn, database, signal)) !== 'gone') throw error;
 	}
+}
+
+/** The scratch DROP sessions' application_name: a stopped DROP's backend is found by it. */
+export const SCRATCH_DROP_APP_NAME = `dedalo_seed_drop_${process.pid}`;
+
+/**
+ * A stopped DROP: its psql is killed, but a backend WAITING (a lock on the
+ * database) never notices its client went — it would DROP later, unasked.
+ * Terminate it; a failure here is only a log line (the stop is reported anyway).
+ */
+async function terminateStoppedDrop(conn: DbConnDescriptor): Promise<void> {
+	const run = await runPsqlScript(
+		conn,
+		`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = '${SCRATCH_DROP_APP_NAME}'`,
+		{ flags: ['-q', '-tA'], database: 'postgres', signal: AbortSignal.timeout(10_000) },
+	);
+	if (run.exitCode !== 0)
+		console.error('seed_build: a stopped scratch DROP not terminated', run.stderr);
 }
 
 /** A scratch database this run created: its name and the oid captured at CREATE. */
@@ -454,30 +512,41 @@ export async function createScratch(
 }
 
 /** Drop a database this run created — by the identity captured at CREATE, marker or not. */
-export async function dropScratch(conn: DbConnDescriptor, scratch: Scratch): Promise<void> {
+export async function dropScratch(
+	conn: DbConnDescriptor,
+	scratch: Scratch,
+	signal?: AbortSignal,
+): Promise<void> {
 	const [oid] = await psqlColumn(
 		conn,
 		'postgres',
 		`SELECT oid FROM pg_database WHERE datname = '${scratch.name}'`,
 		'probe the scratch database',
+		signal,
 	);
 	if (oid === undefined) return;
 	if (oid !== scratch.oid) {
 		fail(`'${scratch.name}' is not the database this run created (oid ${oid} ≠ ${scratch.oid})`);
 	}
-	await psqlSqlOk(
-		conn,
-		'postgres',
-		`DROP DATABASE "${scratch.name}" WITH (FORCE)`,
-		'drop the scratch database',
-	);
+	await dropDatabaseIfPresent(conn, scratch.name, 'drop the scratch database', signal);
+}
+
+/** The orphan sweep runs only under THE lock (ClusterLock.authoritative); a gate's lock is said, not swept. */
+async function sweepUnderLock(build: SeedBuild, lock: ClusterLock): Promise<void> {
+	if (lock.authoritative) {
+		const checked = await sweepOrphans(build.conn, build.readout.findings);
+		build.step(`orphan sweep: ${checked} scratch-named database(s) checked`);
+		return;
+	}
+	build.readout.findings.push('orphan sweep skipped: not the compile lock (gate lock session)');
 }
 
 /**
  * Under the lock, any `<prefix><digits>` database is an orphan of a run that
  * died — dropped when MARKED; an unmarked one is someone else's and only named.
+ * Answers how many were listed (the build's step line says the sweep ran).
  */
-async function sweepOrphans(conn: DbConnDescriptor, findings: string[]): Promise<void> {
+async function sweepOrphans(conn: DbConnDescriptor, findings: string[]): Promise<number> {
 	const alternatives = SEED_SCRATCH_PREFIXES.join('|');
 	const names = await psqlColumn(
 		conn,
@@ -485,22 +554,31 @@ async function sweepOrphans(conn: DbConnDescriptor, findings: string[]): Promise
 		`SELECT datname FROM pg_database WHERE datname ~ '^(${alternatives})[0-9]+$'`,
 		'list orphaned scratch databases',
 	);
-	for (const name of names.filter((candidate) => IDENTIFIER.test(candidate))) {
-		const marked = await isMarkedIfPresent(conn, name);
-		if (marked === null) continue; // dropped between the listing and the probe: already gone
-		if (marked) {
-			await psqlSqlOk(
-				conn,
-				'postgres',
-				`DROP DATABASE "${name}" WITH (FORCE)`,
-				`drop orphan '${name}'`,
-			);
-		} else {
-			findings.push(
-				`left alone: database '${name}' has the scratch naming but no ${SEED_BUILD_MARKER_TABLE}`,
-			);
-		}
+	const listed = names.filter((candidate) => IDENTIFIER.test(candidate));
+	for (const name of listed) await sweepOrphan(conn, name, findings);
+	return listed.length;
+}
+
+/**
+ * One listed scratch-named database, by its verdict (orphanVerdict): dropped
+ * when MARKED or INVALID, named when unmarked, skipped when gone. Exported for the
+ * concurrent-drop gate (it runs on ONE database it created, never a listing).
+ */
+export async function sweepOrphan(
+	conn: DbConnDescriptor,
+	name: string,
+	findings: string[],
+	probe: MarkerProbe = isMarked,
+): Promise<void> {
+	const verdict = await orphanVerdict(conn, name, probe);
+	if (verdict === 'gone') return;
+	if (verdict === 'drop') {
+		const byHand = `if it stays, drop it by hand as a superuser: DROP DATABASE "${name}" WITH (FORCE)`;
+		return dropDatabaseIfPresent(conn, name, `drop orphan '${name}' (${byHand})`);
 	}
+	findings.push(
+		`left alone: database '${name}' has the scratch naming but no ${SEED_BUILD_MARKER_TABLE}`,
+	);
 }
 
 // ---------------------------------------------------------------------------
@@ -1292,17 +1370,29 @@ async function verifyByInstall(build: SeedBuild): Promise<string[]> {
 	return verified.checks;
 }
 
-/** Teardown that must run whatever happened. */
-async function finishBuild(build: SeedBuild): Promise<void> {
-	rmSync(build.partFile, { force: true });
-	rmSync(build.stagingDir, { recursive: true, force: true });
-	for (const scratch of build.scratches) {
-		try {
-			await dropScratch(build.conn, scratch);
-		} catch (error) {
-			build.readout.findings.push(`scratch database not dropped: ${failureSentence(error)}`);
-		}
-	}
+/**
+ * Teardown that must run whatever happened, UNDER the lock (teardownThenRelease):
+ * the staging files, then each scratch database — bounded, failures reported.
+ */
+function teardownSteps(build: SeedBuild): TeardownStep[] {
+	return [
+		{
+			what: 'remove the staging files',
+			run: async () => {
+				rmSync(build.partFile, { force: true });
+				rmSync(build.stagingDir, { recursive: true, force: true });
+			},
+		},
+		...build.scratches.map((scratch) => scratchTeardownStep(build.conn, scratch)),
+	];
+}
+
+/** Drop one scratch of this run; the step's deadline signal kills the DROP's psql. */
+export function scratchTeardownStep(conn: DbConnDescriptor, scratch: Scratch): TeardownStep {
+	return {
+		what: `drop the scratch database '${scratch.name}'`,
+		run: (signal: AbortSignal) => dropScratch(conn, scratch, signal),
+	};
 }
 
 /** Step 7: the manifest is built from `.part` FIRST, then `.part` → seed, then the manifest. */
@@ -1354,8 +1444,8 @@ export async function buildInstallVersion(
 	let lock: ClusterLock | null = null;
 	try {
 		safePath(build.partFile);
-		lock = await acquireClusterLock(build.conn);
-		await sweepOrphans(build.conn, build.readout.findings);
+		lock = await acquireClusterLock(build.conn, options.signal, options.lockSession);
+		await sweepUnderLock(build, lock);
 		const manifest = await runLockedPhases(build, lock, options);
 		return {
 			msg: successMessage(build),
@@ -1367,8 +1457,9 @@ export async function buildInstallVersion(
 	} catch (error) {
 		throw withReadout(error, build.readout);
 	} finally {
-		await finishBuild(build);
-		await lock?.release();
+		await teardownThenRelease(teardownSteps(build), lock?.release, (what, error) =>
+			build.readout.findings.push(`not done (${what}): ${failureSentence(error)}`),
+		);
 	}
 }
 

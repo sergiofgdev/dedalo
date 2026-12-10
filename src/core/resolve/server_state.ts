@@ -168,6 +168,31 @@ function readStateText(path: string): string | null | Error {
 	}
 }
 
+/**
+ * THE wire shape of the operator's notification banner (RCX-139,
+ * WC-2026-12-06-notification-banner-shape): `{ msg, class_name }` while a
+ * message is set, `false` otherwise. The stored state is the bare string the
+ * check_config widget writes (`set_notification`); every door that tells the
+ * client about the banner — the environment's `page_globals.dedalo_notification`
+ * and every `update_lock_components_state` answer — serves THIS shape, so the
+ * banner shows the operator's text and a component activation never clears it.
+ */
+export function currentNotification(): false | { msg: string; class_name: 'warning' } {
+	const message = notificationMessage(getServerState().notification);
+	return message !== null ? { msg: message, class_name: 'warning' } : false;
+}
+
+/**
+ * THE blank rule of the notification (one place): a stored value is a message
+ * only when it is a string with a non-whitespace character. The writer
+ * (check_config set_notification) stores `false` for anything else, and every
+ * reader — the banner shape above, the environment's DEDALO_NOTIFICATION, the
+ * check_config status — asks this, so they cannot disagree on a "   ".
+ */
+export function notificationMessage(value: unknown): string | null {
+	return typeof value === 'string' && value.trim() !== '' ? value : null;
+}
+
 /** The stored state object — or, as a string, why the text is not one. */
 function parseStateText(raw: string): object | string {
 	if (raw.trim() === '') return 'the file is empty';

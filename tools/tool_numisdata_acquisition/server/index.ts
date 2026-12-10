@@ -7,7 +7,6 @@
  *
  */
 
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
 import { NO_LANG } from '../../../src/config/data_langs.ts';
 import { sanitizeClientSqo } from '../../../src/core/concepts/sqo.ts';
@@ -19,7 +18,7 @@ import {
 	toDedaloError,
 	toErrorBody,
 } from '../../../src/core/errors/index.ts';
-import { type HarvestDeps, harvestFetch } from '../../../src/core/harvest/harvest.ts';
+import { HARVEST_DEFAULT_MAX_BYTES, harvestFetch } from '../../../src/core/harvest/harvest.ts';
 import { stagingDir } from '../../../src/core/media/ingest/add_file.ts';
 import {
 	type DeferredTranscode,
@@ -32,15 +31,16 @@ import { cropCoinPair } from '../../../src/core/media/tools/crop_coin_pair.ts';
 import { nameKeysForQuality } from '../../../src/core/media/tools/files_info_persist.ts';
 import { labelByTipo } from '../../../src/core/ontology/labels.ts';
 import { getColumnNameByModel, getModelByTipo } from '../../../src/core/ontology/resolver.ts';
-import { getTldFromTipo } from '../../../src/core/ontology/tld.ts';
 import { toolAddNewElementAccess } from '../../../src/core/relations/save.ts';
 import { currentDataLang } from '../../../src/core/resolve/request_lang.ts';
 import { runSearch } from '../../../src/core/search/search_statement.ts';
 import { buildSearchSql } from '../../../src/core/search/sql_assembler.ts';
 import { createSectionRecord } from '../../../src/core/section/record/create_record.ts';
-import { deleteSectionRecord } from '../../../src/core/section/record/delete_record.ts';
+import { deleteRecordsThroughDoor } from '../../../src/core/section/record/delete_door.ts';
 import { saveComponentData } from '../../../src/core/section/record/save_component.ts';
 import { isRecordInScope } from '../../../src/core/security/record_scope.ts';
+import { withRunMintedOnFirstWrite } from '../../../src/core/tools/bulk_run_registry.ts';
+import { createBulkProcessRecord } from '../../../src/core/tools/import_execute.ts';
 import {
 	type ToolActionContext,
 	type ToolResponse,
@@ -48,6 +48,8 @@ import {
 	toolRequestId,
 } from '../../../src/core/tools/module.ts';
 import { acquireDedupLock } from './lib/acquisition/lock.ts';
+import { acquisitionHarvestDeps, acquisitionTargets as T } from './lib/domain/targets.ts';
+import { findCatalogueCode, findMetrologyStart } from './lib/extraction/parser-utils.ts';
 import { aureoAdapter } from './lib/sources/aureo/adapter.ts';
 import { biddrAdapter } from './lib/sources/biddr/adapter.ts';
 import { jesusvicoAdapter } from './lib/sources/jesusvico/adapter.ts';
@@ -55,158 +57,9 @@ import { numisbidsAdapter } from './lib/sources/numisbids/adapter.ts';
 import { sixbidAdapter } from './lib/sources/sixbid/adapter.ts';
 import type { RawSource, SourceAdapter } from './lib/sources/types.ts';
 
-/**
- * EVERY section and component tipo this tool reads or writes — ONE object, so a
- * gate can rebind the whole set to a scratch `zz*` situation
- * (`withAcquisitionSeamForTests`) instead of the tool's fixed install sections,
- * which the suite database never holds (the generic-TLD law). Production reads
- * `NUMISDATA_ACQUISITION_TARGETS`; no write path names a tipo any other way.
- */
-export interface AcquisitionTargets {
-	readonly object: string;
-	readonly weight: string;
-	readonly diameter: string;
-	readonly inventoryNumber: string;
-	readonly dateText: string;
-	readonly auctionRelation: string;
-	readonly obverseDesign: string;
-	readonly reverseDesign: string;
-	readonly publicRemark: string;
-	readonly sourceUri: string;
-	readonly auctionSection: string;
-	readonly auctionCompany: string;
-	readonly entitySection: string;
-	readonly entityName: string;
-	readonly auctionNumberTitle: string;
-	readonly auctionCode: string;
-	readonly typeRelation: string;
-	readonly typeSection: string;
-	readonly typeCode: string;
-	readonly typeCatalogueRelation: string;
-	readonly catalogueSection: string;
-	readonly catalogueName: string;
-	readonly obversePortal: string;
-	readonly reversePortal: string;
-	readonly imageSection: string;
-	readonly imageComponent: string;
-}
-
-export const NUMISDATA_ACQUISITION_TARGETS: AcquisitionTargets = Object.freeze({
-	object: 'numisdata4',
-	// material/mint/ruler/denomination/condition (thesaurus-linked) are still deliberately deferred.
-	weight: 'numisdata133', // component_number
-	diameter: 'numisdata135', // component_number
-	inventoryNumber: 'numisdata151', // component_input_text, "Inventory number"
-	dateText: 'numisdata1372', // component_input_text
-	auctionRelation: 'numisdata147', // component_autocomplete -> numisdata224
-	obverseDesign: 'numisdata763', // component_text_area, "Specific obverse design"
-	reverseDesign: 'numisdata1029', // component_text_area, "Specific reverse design"
-	// Fallback ONLY, when a description doesn't follow jesusvico's "A/...R/..."
-	// split: component_text_area, "Public remark".
-	publicRemark: 'numisdata150',
-	// component_iri "URI" (Documentation group), non-translatable. Real numisdata4 rows store it as
-	// [{id, iri, lang:'lg-nolan'}] (an external object page, e.g. a museum collection URL). Holds the
-	// lot's CANONICAL URL - rebuilt by its source adapter from the lot's own identity
-	// (SourceAdapter.canonicalLotUrl), only when that identity is known - and is the
-	// auction-independent dedup key.
-	sourceUri: 'numisdata275',
-
-	// numisdata224's own fields (confirmed via dd_ontology this session).
-	auctionSection: 'numisdata224',
-	// numisdata228 IS a relation, not free text (review item 9, confirmed against
-	// 14,759/14,780 real numisdata224 rows): component_autocomplete -> rsc106
-	// (Entity), display name on rsc116. Writing it as {id,value} text gets
-	// silently dropped by validateRelationInsert's PHP-era 'bad_form' compat path
-	// (saveComponentData still returns ok:true), so findExistingAuction's text
-	// match never hits and every batch created a duplicate Auction with no
-	// company linked. Resolved as a real relation below (findEntityByExactName /
-	// resolveCompanySelectionByName / linkCompany).
-	auctionCompany: 'numisdata228',
-	entitySection: 'rsc106',
-	entityName: 'rsc116', // the only field every real rsc106 record carries
-	// "Number & title" is a genuinely COMBINED field — formatAuctionNumberTitle
-	// uses the source's own title text, not the bare number. Since that's no
-	// longer a stable dedup key on its own, the bare number is ALSO written to
-	// `auctionCode` purely for findExistingAuction to match on.
-	auctionNumberTitle: 'numisdata230', // component_input_text
-	auctionCode: 'numisdata231', // component_input_text, "Code" (otherwise unused) — dedup key
-
-	// numisdata3 ("Type") — a shared scholarly catalog-classification record
-	// (Catalog system + Number, e.g. "ACIP" 1781). Read-only: findExistingType
-	// only ever LINKS to an existing Type, never creates one — it's a shared
-	// taxonomy entry (Mint/Denomination cross-links, weight/diameter averages
-	// computed across every linked object), and auto-fabricating one from
-	// scraped auction-house text risks polluting it in a way that's much harder
-	// to notice than an extra Auction record. No match -> left unlinked, reported.
-	typeRelation: 'numisdata161', // component_autocomplete -> numisdata3
-	typeSection: 'numisdata3',
-	typeCode: 'numisdata27', // component_input_text, "Code"/"Number"
-	typeCatalogueRelation: 'numisdata309', // component_select -> numisdata300
-	catalogueSection: 'numisdata300',
-	catalogueName: 'numisdata303', // component_input_text, e.g. "ACIP", "MIB", "RPC"
-
-	// Confirmed directly from the live numisdata256 ("Add images") ontology config.
-	obversePortal: 'numisdata164',
-	reversePortal: 'numisdata165',
-	imageSection: 'rsc170', // the shared "resource" image record type
-	imageComponent: 'rsc29', // component_image on rsc170
-});
-
 // The generic non-reciprocal link relation type used everywhere else in this
 // codebase; numisdata147 declares no config_relation.relation_type override.
 const RELATION_TYPE_LINK = 'dd151';
-
-/** What a gate rebinds: the targets, and the harvesting door's scripted site (HarvestDeps). */
-export interface AcquisitionSeam {
-	readonly targets: AcquisitionTargets;
-	readonly harvest?: HarvestDeps;
-}
-
-/**
- * THE SEAM. LIFECYCLE: request-scoped by construction — an AsyncLocalStorage
- * scope opened ONLY by `withAcquisitionSeamForTests` around one gate's call;
- * outside it the store is absent and the production targets + the real
- * harvesting transport apply. Carries no identity.
- */
-const acquisitionSeam = new AsyncLocalStorage<AcquisitionSeam>();
-
-/** The targets in force: a gate's rebinding inside its scope, else production. */
-function T(): AcquisitionTargets {
-	return acquisitionSeam.getStore()?.targets ?? NUMISDATA_ACQUISITION_TARGETS;
-}
-
-/** The harvesting door's deps in force (a gate's scripted site), else the real transport. */
-function harvestDeps(): HarvestDeps | undefined {
-	return acquisitionSeam.getStore()?.harvest;
-}
-
-/**
- * Run `work` with this tool rebound to `seam` — TEST ISOLATION ONLY: the write
- * gate (test/unit/tool_numisdata_acquisition_commit_native.test.ts) drives
- * commit_lots against a scratch `zz*` situation and a scripted image site.
- *
- * SCRATCH-ONLY: every rebound target must be the shipped tipo or sit under a
- * `zz` scratch TLD, else the seam REFUSES before `work` runs (internal.invariant;
- * ai_spend's seamLedger/seamLimits twin). The dd128 write census's `not-dd128`
- * verdict rests on the targets being module constants: a seam that could name
- * any section would be a second, unbounded way to address a write.
- * Gate: numisdata_acquisition_seam_scope_native.
- */
-export async function withAcquisitionSeamForTests<R>(
-	seam: AcquisitionSeam,
-	work: () => Promise<R>,
-): Promise<R> {
-	const shipped: Readonly<Record<string, string>> = { ...NUMISDATA_ACQUISITION_TARGETS };
-	for (const [field, tipo] of Object.entries(seam.targets)) {
-		if (tipo === shipped[field]) continue;
-		if (getTldFromTipo(tipo)?.startsWith('zz') === true) continue;
-		throw new DedaloError('internal.invariant', {
-			message: `tool_numisdata_acquisition: the test seam may only name zz scratch tipos ('${field}' = '${tipo}')`,
-			coordinates: { field, tipo },
-		});
-	}
-	return await acquisitionSeam.run(seam, work);
-}
 
 const IMPORT_KEY_DIR = 'numisdata_acquisition';
 
@@ -291,7 +144,7 @@ function findAdapterOrThrow(url: string) {
  * to hit the client's own retry timeout and collide with the idempotency
  * lock on the still-running attempt) — progress is published per page.
  */
-async function previewUrl(context: ToolActionContext): Promise<ToolResponse> {
+async function previewUrl(context: CommitContext): Promise<ToolResponse> {
 	const url = assertUrlOption(context.options);
 	const adapter = findAdapterOrThrow(url);
 
@@ -329,6 +182,30 @@ async function previewUrl(context: ToolActionContext): Promise<ToolResponse> {
 }
 
 /**
+ * Largest pasted page preview_html parses (RCX-007): the live path's own page ceiling
+ * (HARVEST_DEFAULT_MAX_BYTES, what preview_url would fetch at most), so pasting a page admits no
+ * more than fetching it would. Without it the only bound was the API's request-body cap, which is
+ * not this action's to rely on (it moves with the server's config), and the parse runs on the
+ * serving loop (preview_html is not backgroundRunnable).
+ */
+export const MAX_PREVIEW_HTML_BYTES = HARVEST_DEFAULT_MAX_BYTES;
+
+/** Refuse a pasted page over MAX_PREVIEW_HTML_BYTES (UTF-8) before any parsing. */
+function assertPreviewHtmlSize(html: string): void {
+	// A UTF-16 length over the cap is over it in UTF-8 too (no unit encodes to fewer bytes), so
+	// the byte count is only taken for a string that might fit.
+	const tooLarge =
+		html.length > MAX_PREVIEW_HTML_BYTES ||
+		Buffer.byteLength(html, 'utf8') > MAX_PREVIEW_HTML_BYTES;
+	if (tooLarge) {
+		throw new DedaloError('request.invalid_options', {
+			message: `preview_html: "html" exceeds ${MAX_PREVIEW_HTML_BYTES} bytes.`,
+			publicMessage: 'The pasted page is too large to preview; save a single catalogue page.',
+		});
+	}
+}
+
+/**
  * Parses a page the OPERATOR's own browser already fetched, instead of this
  * tool fetching it live — the fallback for a source whose own defenses block
  * automated retrieval outright (confirmed live for numisbids.com: HTTP 403
@@ -340,7 +217,7 @@ async function previewUrl(context: ToolActionContext): Promise<ToolResponse> {
  * Single-page only — no live fetch here to drive a pagination walk, so a
  * multi-page sale needs one preview_html call per page.
  */
-async function previewHtml(context: ToolActionContext): Promise<ToolResponse> {
+async function previewHtml(context: CommitContext): Promise<ToolResponse> {
 	const url = assertUrlOption(context.options);
 	const html = context.options.html;
 	if (typeof html !== 'string' || html.trim() === '') {
@@ -349,6 +226,7 @@ async function previewHtml(context: ToolActionContext): Promise<ToolResponse> {
 			publicMessage: "Paste or upload the saved page's HTML first.",
 		});
 	}
+	assertPreviewHtmlSize(html);
 
 	const adapter = findAdapterOrThrow(url);
 	// findAdapterOrThrow already confirmed the host belongs to a known source (each adapter's own
@@ -389,6 +267,31 @@ function parseLeadingNumber(value: unknown): number | null {
 	return match ? Number(match[0]) : null;
 }
 
+function trimTrailingPunctuation(text: string): string {
+	return text.trim().replace(/[.,;]\s*$/, '');
+}
+
+/**
+ * The reverse design text after "R/": cut where the metrology tail starts - a metal code or a
+ * bare weight, whichever comes first. A weight at the very end of the description (nothing after
+ * its dot) still counts, or the whole tail bled into the reverse design text. findMetrologyStart
+ * scans it linearly (RCX-142: the retired regex re-scanned a digit run from each digit).
+ */
+function reverseDesignBeforeMetrology(afterReverse: string): string {
+	const metrologyStart = findMetrologyStart(afterReverse);
+	return trimTrailingPunctuation(
+		metrologyStart !== null ? afterReverse.slice(0, metrologyStart) : afterReverse,
+	);
+}
+
+/** Where "A/" and the first "R/" after it start, or null when either is missing. */
+function designMarkers(description: string): { obverseStart: number; reverseStart: number } | null {
+	const obverseStart = description.indexOf('A/');
+	const reverseStart = description.indexOf('R/', obverseStart + 1);
+	if (obverseStart === -1 || reverseStart === -1 || reverseStart <= obverseStart) return null;
+	return { obverseStart, reverseStart };
+}
+
 /**
  * Splits a jesusvico.com description on its "A/" (Anverso) / "R/" (Reverso)
  * markers, cutting the reverse run where the metrology block starts. One
@@ -400,27 +303,11 @@ function splitJesusvicoDesign(description: string | null): {
 	obverse: string | null;
 	reverse: string | null;
 } {
-	if (description === null) return { obverse: null, reverse: null };
-	const obverseStart = description.indexOf('A/');
-	const reverseStart = description.indexOf('R/', obverseStart + 1);
-	if (obverseStart === -1 || reverseStart === -1 || reverseStart <= obverseStart) {
-		return { obverse: null, reverse: null };
-	}
-	const trimTrailingPunctuation = (text: string): string => text.trim().replace(/[.,;]\s*$/, '');
+	const markers = description === null ? null : designMarkers(description);
+	if (description === null || markers === null) return { obverse: null, reverse: null };
+	const { obverseStart, reverseStart } = markers;
 	const obverse = trimTrailingPunctuation(description.slice(obverseStart + 2, reverseStart));
-	const afterReverse = description.slice(reverseStart + 2);
-	// Lookahead, not a literal trailing \s (same fix as extractJesusvicoWeight):
-	// a weight mention at the very end of the description has nothing after the
-	// dot, so a literal \s there never matched and the whole metrology tail
-	// (weight included) bled into the reverse design text instead of being cut.
-	const metrologyMatch = afterReverse.match(
-		/\b(?:AE|AR|AV|AU|BI|Æ)\b|\d+(?:[.,]\d+)?\s*g\.?(?=\s|$|[,;)])/i,
-	);
-	const reverse = trimTrailingPunctuation(
-		metrologyMatch?.index !== undefined
-			? afterReverse.slice(0, metrologyMatch.index)
-			: afterReverse,
-	);
+	const reverse = reverseDesignBeforeMetrology(description.slice(reverseStart + 2));
 	return { obverse: obverse || null, reverse: reverse || null };
 }
 
@@ -430,6 +317,38 @@ function splitJesusvicoDesign(description: string | null): {
 function formatAuctionNumberTitle(auctionNumber: string, title: string | null): string {
 	const cleanTitle = title?.trim();
 	return cleanTitle ? cleanTitle : auctionNumber;
+}
+
+/**
+ * WHO writes, and under WHICH run (RCX-146): every write of a commit carries the
+ * batch's dd800 id, so the whole batch is undone by ONE bulk revert. Outside a
+ * commit run (a single picker create) the id is null.
+ */
+interface Writer {
+	userId: number;
+	bulkProcessId: number | null;
+}
+
+/** A tool context inside a commit run: the run's dd800 id rides it (null outside one). */
+/**
+ * The commit's context: the batch's run id once minted (every write stamps it), and the
+ * mint-at-first-write hook — a lot calls it before its first write, so a batch whose every lot is
+ * already imported leaves no dd800 behind (W5 review #13).
+ */
+type CommitContext = ToolActionContext & {
+	bulkProcessId?: number | null;
+	ensureRun?: () => Promise<void>;
+};
+
+function writerOf(context: CommitContext): Writer {
+	return { userId: context.userId, bulkProcessId: context.bulkProcessId ?? null };
+}
+
+/** The run-attributed birth: actor, now, an allocated id, and the run's dd800 id on the birth marker (RCX-146). */
+function runBirth(
+	context: CommitContext,
+): [number, Date, undefined, { bulkProcessId: number | null }] {
+	return [context.userId, new Date(), undefined, { bulkProcessId: context.bulkProcessId ?? null }];
 }
 
 /** Writes one field as a fresh 'set_data' (a bare {id, value} item).
@@ -442,7 +361,7 @@ async function writeField(
 	sectionTipo: string,
 	componentTipo: string,
 	value: string | number,
-	userId: number,
+	writer: Writer,
 	// Defaults to NO_LANG for the (majority) non-translatable call sites; a
 	// translatable component (numisdata150/231/763/1029/1372 - review item C5)
 	// must instead pass currentDataLang(), or the write lands in a slot the
@@ -455,7 +374,8 @@ async function writeField(
 		sectionTipo,
 		sectionId,
 		lang,
-		userId,
+		userId: writer.userId,
+		bulkProcessId: writer.bulkProcessId,
 		changedData: [{ action: 'set_data', value: [{ id: 1, value }] }],
 	});
 	if (!save.ok) {
@@ -482,14 +402,15 @@ async function writeIriField(
 	sectionTipo: string,
 	componentTipo: string,
 	iri: string,
-	userId: number,
+	writer: Writer,
 ): Promise<void> {
 	const save = await saveComponentData({
 		componentTipo,
 		sectionTipo,
 		sectionId,
 		lang: NO_LANG,
-		userId,
+		userId: writer.userId,
+		bulkProcessId: writer.bulkProcessId,
 		changedData: [{ action: 'set_data', value: [{ id: 1, iri }] }],
 	});
 	if (!save.ok) {
@@ -519,41 +440,63 @@ type ImageImportResult =
 
 /**
  * Deletes the rsc170 records one importImagesForLot call created (ids taken only from that call's
- * own save results - never a lookup), through the engine's delete door, which also strips the
- * portal locators pointing at them from the lot. Returns the ids whose deletion failed or was
+ * own save results - never a lookup), through the RECORD-DELETE DOOR (RCD-05, delete_door.ts):
+ * the engine strips the portal locators pointing at them from the lot, and the door writes the
+ * Activity DELETE row that pairs each record's NEW row - without it the Activity log names a
+ * record that was born and never says it is gone. Returns the ids whose deletion failed or was
  * refused. Best-effort by design (the face failure is what the caller reports), but never silent:
  * each failure is logged with its coordinates for the operator, and the id reaches the summary.
+ * A record already gone (a concurrent delete) is not orphaned: cleanup's goal is reached.
+ * Exported for tool_numisdata_acquisition_commit_native only.
  */
-async function removeCreatedImageRecords(
-	context: ToolActionContext,
+export async function removeCreatedImageRecords(
+	context: CommitContext,
 	sectionIds: readonly number[],
 ): Promise<number[]> {
 	const orphaned: number[] = [];
 	for (const imageSectionId of sectionIds) {
-		try {
-			const deleted = await deleteSectionRecord(T().imageSection, imageSectionId, context.userId);
-			if (deleted.refused !== undefined) {
-				console.error('[tool_numisdata_acquisition] image record cleanup refused', {
-					section_tipo: T().imageSection,
-					section_id: imageSectionId,
-					request_id: toolRequestId(context),
-				});
-				orphaned.push(imageSectionId);
-			}
-		} catch (cleanupError) {
-			console.error(
-				'[tool_numisdata_acquisition] image record cleanup failed',
-				{
-					section_tipo: T().imageSection,
-					section_id: imageSectionId,
-					request_id: toolRequestId(context),
-				},
-				cleanupError,
-			);
-			orphaned.push(imageSectionId);
-		}
+		if (!(await removeCreatedImageRecord(context, imageSectionId))) orphaned.push(imageSectionId);
 	}
 	return orphaned;
+}
+
+/** One removeCreatedImageRecords step: true when the door deleted the record (else logged). */
+async function removeCreatedImageRecord(
+	context: CommitContext,
+	imageSectionId: number,
+): Promise<boolean> {
+	const coordinates = {
+		section_tipo: T().imageSection,
+		section_id: imageSectionId,
+		request_id: toolRequestId(context),
+	};
+	try {
+		const outcome = await deleteRecordsThroughDoor({
+			principal: context.principal,
+			sectionTipo: T().imageSection,
+			targets: [imageSectionId],
+			mode: 'delete_record',
+			deleteWithChildren: false,
+			clientIp: context.clientIp,
+			revocationReason: 'numisdata acquisition image cleanup',
+			...(context.bulkProcessId != null
+				? { engine: { bulkProcessId: context.bulkProcessId } }
+				: {}),
+		});
+		if (outcome.deleted.includes(imageSectionId)) return true;
+		// Neither removed nor KEPT (notDeleted: a tree parent with children): the engine
+		// found no row — a concurrent delete got there first. Gone is what cleanup wants;
+		// reporting it as orphaned would name a record that no longer exists.
+		if (!outcome.notDeleted.includes(imageSectionId)) return true;
+		console.error('[tool_numisdata_acquisition] image record cleanup refused', coordinates);
+	} catch (cleanupError) {
+		console.error(
+			'[tool_numisdata_acquisition] image record cleanup failed',
+			coordinates,
+			cleanupError,
+		);
+	}
+	return false;
 }
 
 /**
@@ -565,7 +508,7 @@ async function removeCreatedImageRecords(
  * (obverse linked, reverse missing) is never left behind.
  */
 async function importImagesForLot(
-	context: ToolActionContext,
+	context: CommitContext,
 	lot: Record<string, unknown>,
 	sectionId: number,
 ): Promise<ImageImportResult> {
@@ -581,7 +524,7 @@ async function importImagesForLot(
 /** importImagesForLot's body. Pushes each rsc170 id into `createdIds` the moment its record exists,
  * so the caller can undo exactly what this call made when a later face fails. */
 async function importImagePair(
-	context: ToolActionContext,
+	context: CommitContext,
 	lot: Record<string, unknown>,
 	sectionId: number,
 	createdIds: number[],
@@ -618,7 +561,7 @@ async function importImagePair(
 			expectContentType: ['image/'],
 			maxBytes: 25 * 1024 * 1024,
 		},
-		harvestDeps(),
+		acquisitionHarvestDeps(),
 	);
 	if (!imageResponse.ok) {
 		throw new DedaloError('tool.action_failed', {
@@ -685,6 +628,7 @@ async function importImagePair(
 				sectionId,
 				lang: NO_LANG,
 				userId: context.userId,
+				bulkProcessId: context.bulkProcessId ?? null,
 				principal: context.principal,
 				// T0-2 / D3 REVISED: the portal create is a TOOL's — the server-minted
 				// access asks the SECTION level + target_sections, not the New button.
@@ -719,7 +663,12 @@ async function importImagePair(
 					tmpName: output.tmpName,
 					extension,
 				},
-				{ originalFileName: output.fileName, nameKeys: nameKeysForQuality(spec, undefined) },
+				{
+					originalFileName: output.fileName,
+					nameKeys: nameKeysForQuality(spec, undefined),
+					// the commit's run: its revert undoes the face's write-back too
+					bulkProcessId: context.bulkProcessId ?? null,
+				},
 			);
 			pending.push(ingested.transcode);
 			created.push({ portalTipo: output.portalComponentTipo, sectionId: createdSectionId });
@@ -744,10 +693,7 @@ type CompanySelection = { sectionId: number } | { create: true; name: string };
  * `{principal}` option), so it only sees Entities the caller can read — never
  * a hand-written SQL WHERE that bypasses the projects filter.
  */
-async function findEntityByExactName(
-	name: string,
-	context: ToolActionContext,
-): Promise<number | null> {
+async function findEntityByExactName(name: string, context: CommitContext): Promise<number | null> {
 	const sqo = sanitizeClientSqo({
 		section_tipo: [T().entitySection],
 		limit: 1,
@@ -775,7 +721,7 @@ async function findEntityByExactName(
  * picker normally provides for the batch's own auction. */
 async function resolveCompanySelectionByName(
 	name: string,
-	context: ToolActionContext,
+	context: CommitContext,
 ): Promise<CompanySelection> {
 	const existing = await findEntityByExactName(name, context);
 	return existing !== null ? { sectionId: existing } : { create: true, name };
@@ -794,7 +740,7 @@ async function resolveCompanySelectionByName(
  * outside any lock, so two concurrent "create new Entity 'X'" commits could
  * otherwise both miss each other and both create it (review item C4). */
 async function resolveCompanyEntityId(
-	context: ToolActionContext,
+	context: CommitContext,
 	selection: CompanySelection,
 ): Promise<number> {
 	if ('sectionId' in selection) return selection.sectionId;
@@ -802,8 +748,14 @@ async function resolveCompanyEntityId(
 		await acquireDedupLock('rsc106:name:', selection.name);
 		const existing = await findEntityByExactName(selection.name, context);
 		if (existing !== null) return existing;
-		const sectionId = await createSectionRecord(T().entitySection, context.userId);
-		await writeField(sectionId, T().entitySection, T().entityName, selection.name, context.userId);
+		const sectionId = await createSectionRecord(T().entitySection, ...runBirth(context));
+		await writeField(
+			sectionId,
+			T().entitySection,
+			T().entityName,
+			selection.name,
+			writerOf(context),
+		);
 		return sectionId;
 	});
 }
@@ -812,7 +764,7 @@ async function resolveCompanyEntityId(
  * shape as linkAuction/linkType below, not the free-text writeField call this
  * replaces. */
 async function linkCompany(
-	context: ToolActionContext,
+	context: CommitContext,
 	auctionSectionId: number,
 	entitySectionId: number,
 ): Promise<void> {
@@ -822,6 +774,7 @@ async function linkCompany(
 		sectionId: auctionSectionId,
 		lang: NO_LANG,
 		userId: context.userId,
+		bulkProcessId: context.bulkProcessId ?? null,
 		changedData: [
 			{
 				action: 'set_data',
@@ -857,7 +810,7 @@ async function linkCompany(
 async function findExistingAuction(
 	companyEntityId: number,
 	auctionNumber: string,
-	context: ToolActionContext,
+	context: CommitContext,
 ): Promise<number | null> {
 	const sqo = sanitizeClientSqo({
 		section_tipo: [T().auctionSection],
@@ -902,7 +855,7 @@ async function findExistingAuction(
 async function findExistingLot(
 	auctionSectionId: number,
 	lotNumber: string,
-	context: ToolActionContext,
+	context: CommitContext,
 ): Promise<number | null> {
 	const sqo = sanitizeClientSqo({
 		section_tipo: [T().object],
@@ -944,7 +897,7 @@ async function findExistingLot(
  */
 async function findExistingLotByUrl(
 	lotUrl: string,
-	context: ToolActionContext,
+	context: CommitContext,
 ): Promise<number | null> {
 	const sqo = sanitizeClientSqo({
 		section_tipo: [T().object],
@@ -973,7 +926,7 @@ async function findExistingLotByUrl(
 async function checkExistingAuctionStatus(
 	auctionHouse: string,
 	auctionNumber: string,
-	context: ToolActionContext,
+	context: CommitContext,
 ): Promise<{ exists: boolean; section_id: number | null }> {
 	if (auctionHouse === '' || auctionNumber === '') return { exists: false, section_id: null };
 	const entityId = await findEntityByExactName(auctionHouse, context);
@@ -991,7 +944,7 @@ async function checkExistingAuctionStatus(
  * commit_lots jobs for the same sale used to both miss the lookup and both
  * create the Auction — review item C4. */
 async function findOrCreateAuction(
-	context: ToolActionContext,
+	context: CommitContext,
 	companySelection: CompanySelection,
 	auctionNumber: string,
 	title: string | null,
@@ -1003,21 +956,21 @@ async function findOrCreateAuction(
 		const found = await findExistingAuction(entityId, auctionNumber, context);
 		if (found !== null) return { sectionId: found, created: false };
 
-		const sectionId = await createSectionRecord(T().auctionSection, context.userId);
+		const sectionId = await createSectionRecord(T().auctionSection, ...runBirth(context));
 		await linkCompany(context, sectionId, entityId);
 		await writeField(
 			sectionId,
 			T().auctionSection,
 			T().auctionNumberTitle,
 			formatAuctionNumberTitle(auctionNumber, title),
-			context.userId,
+			writerOf(context),
 		);
 		await writeField(
 			sectionId,
 			T().auctionSection,
 			T().auctionCode,
 			auctionNumber,
-			context.userId,
+			writerOf(context),
 			currentDataLang(),
 		);
 		return { sectionId, created: true };
@@ -1028,7 +981,7 @@ async function findOrCreateAuction(
  * real relation (numisdata147 carries a `source` config), so this goes
  * through save_component.ts's validateRelationInsert path. */
 async function linkAuction(
-	context: ToolActionContext,
+	context: CommitContext,
 	lotSectionId: number,
 	auctionSectionId: number,
 ): Promise<void> {
@@ -1038,6 +991,7 @@ async function linkAuction(
 		sectionId: lotSectionId,
 		lang: NO_LANG,
 		userId: context.userId,
+		bulkProcessId: context.bulkProcessId ?? null,
 		changedData: [
 			{
 				action: 'set_data',
@@ -1073,7 +1027,7 @@ type CatalogueIndex = Map<string, number>;
  * citation match (review item B3). `limit: 'all'` (set after sanitization,
  * the same override matchFreeName in tool_import_files uses): the index must
  * see every name the caller can read, not just the first page of them. */
-async function loadCatalogueIndex(context: ToolActionContext): Promise<CatalogueIndex> {
+async function loadCatalogueIndex(context: CommitContext): Promise<CatalogueIndex> {
 	const index: CatalogueIndex = new Map();
 	const sqo = sanitizeClientSqo({ section_tipo: [T().catalogueSection] });
 	// Server-side override AFTER the gate (same as tool_import_files' matchFreeName):
@@ -1122,9 +1076,9 @@ function extractCatalogueCitation(
 	if (!text) return null;
 	const names = [...catalogueIndex.keys()].sort((a, b) => b.length - a.length);
 	for (const name of names) {
-		const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-		const code = text.match(new RegExp(`\\b${escapedName}[\\s-]+(\\d+(?:[./]\\d+)?)`))?.[1];
-		if (code !== undefined) {
+		// `\b<name>[\s-]+(\d+(?:[./]\d+)?)` as a scan, not a runtime-built RegExp (RCX-142).
+		const code = findCatalogueCode(text, name);
+		if (code !== null) {
 			const catalogueSectionId = catalogueIndex.get(name);
 			if (catalogueSectionId !== undefined) {
 				return { catalogueName: name, catalogueSectionId, code };
@@ -1143,7 +1097,7 @@ function extractCatalogueCitation(
 async function findExistingType(
 	catalogueSectionId: number,
 	code: string,
-	context: ToolActionContext,
+	context: CommitContext,
 ): Promise<number | null> {
 	const sqo = sanitizeClientSqo({
 		section_tipo: [T().typeSection],
@@ -1178,7 +1132,7 @@ async function findExistingType(
 /** Links numisdata4's Type field to an EXISTING numisdata3 record — same
  * relation-write shape as linkAuction. */
 async function linkType(
-	context: ToolActionContext,
+	context: CommitContext,
 	lotSectionId: number,
 	typeSectionId: number,
 ): Promise<void> {
@@ -1188,6 +1142,7 @@ async function linkType(
 		sectionId: lotSectionId,
 		lang: NO_LANG,
 		userId: context.userId,
+		bulkProcessId: context.bulkProcessId ?? null,
 		changedData: [
 			{
 				action: 'set_data',
@@ -1263,7 +1218,7 @@ interface ResolvedAuction {
  * (house, number) — a distinct auction resolves once no matter how many
  * lots in the batch share it. */
 async function resolveAuctionCached(
-	context: ToolActionContext,
+	context: CommitContext,
 	cache: Map<string, ResolvedAuction>,
 	auctionHouse: string,
 	auctionNumber: string,
@@ -1299,7 +1254,7 @@ function splitSearchAuctionCategory(category: string): { house: string; label: s
  * it BEFORE the lot's birth transaction and links the result inside it. Best-effort: a failed
  * lookup is reported in `typeError` and leaves the lot unlinked, never fails it. */
 async function matchLotType(
-	context: ToolActionContext,
+	context: CommitContext,
 	description: string | null,
 	catalogueIndex: CatalogueIndex,
 ): Promise<{
@@ -1324,6 +1279,77 @@ async function matchLotType(
 }
 
 /**
+ * The Auction a lot names, FOUND WITHOUT WRITING (W5 review 3 #7): the company by its picked id or
+ * its exact name (resolveCompanyEntityId would CREATE a missing one), then the Auction by its
+ * (company, number) key. Null when either is absent, or the lot names no auction.
+ */
+async function peekExistingAuction(
+	context: CommitContext,
+	selection: CompanySelection,
+	auctionNumber: string,
+): Promise<number | null> {
+	if (auctionNumber === '') return null;
+	const entityId =
+		'sectionId' in selection
+			? selection.sectionId
+			: await findEntityByExactName(selection.name, context);
+	return entityId === null ? null : await findExistingAuction(entityId, auctionNumber, context);
+}
+
+/**
+ * The lot already imported, PROVED WITHOUT WRITING (W5 review #13): by its lot key under its
+ * Auction — the one this batch already resolved (the cache), else the one found read-only
+ * (`peekAuction`: resolving it here could create one; W5 review 3 #7 — the FIRST lot of a batch
+ * meets an empty cache, so a re-commit of lots with no URL key minted its run on lot 1) — or by
+ * its canonical URL. Unlocked and read-only: a miss is not a verdict (the locked re-check inside
+ * the birth transaction is), only a hit lets the lot skip before the batch mints its run.
+ */
+async function importedBeforeAnyWrite(
+	context: CommitContext,
+	auctionCache: Map<string, ResolvedAuction>,
+	auctionKey: string,
+	lotNumber: string,
+	lotUrlKey: string | null,
+	peekAuction: () => Promise<number | null>,
+): Promise<{ sectionId: number; auctionSectionId: number | null } | null> {
+	const auctionSectionId = auctionCache.get(auctionKey)?.sectionId ?? (await peekAuction());
+	const byLotKey =
+		auctionSectionId !== null && lotNumber !== ''
+			? await findExistingLot(auctionSectionId, lotNumber, context)
+			: null;
+	const sectionId =
+		byLotKey ?? (lotUrlKey !== null ? await findExistingLotByUrl(lotUrlKey, context) : null);
+	return sectionId === null ? null : { sectionId, auctionSectionId };
+}
+
+/** A lot that already exists: nothing written, its Auction as far as this batch resolved it. */
+function skippedLotResult(
+	l: Record<string, unknown>,
+	sectionId: number,
+	auctionSectionId: number | null,
+	auctionCreated: boolean | null,
+	auctionError: ApiErrorBody | null,
+): CommitOneLotResult {
+	return {
+		lot_identifier: l.lotIdentifier,
+		section_tipo: T().object,
+		section_id: sectionId,
+		error: null,
+		skipped: true,
+		fields_written: [],
+		auction_section_id: auctionSectionId,
+		auction_created: auctionSectionId === null ? auctionCreated : (auctionCreated ?? false),
+		auction_error: auctionError,
+		type_section_id: null,
+		type_citation: null,
+		type_error: null,
+		images_created: null,
+		images_error: null,
+		images_orphaned: [],
+	};
+}
+
+/**
  * Creates a numisdata4 record from one previewed lot, writes its fields, and
  * resolves/links Auction, Type, and image. Auction RESOLUTION and Type LOOKUP
  * are best-effort and run before the record exists (a failure is surfaced in
@@ -1336,7 +1362,7 @@ async function matchLotType(
  * splitSearchAuctionCategory) so it resolves against its real auction.
  */
 async function commitOneLot(
-	context: ToolActionContext,
+	context: CommitContext,
 	lot: Record<string, unknown>,
 	auctionHouse: string,
 	auctionNumber: string,
@@ -1392,6 +1418,30 @@ async function commitOneLot(
 		effectiveAuctionNumber = split?.label ?? '';
 		effectiveAuctionTitle = split?.label ?? null;
 	}
+
+	// ALREADY IMPORTED, proved before anything is written (W5 review #13): the batch's run is
+	// minted only by a lot that will write. The locked re-check below stays the dedup authority.
+	const imported = await importedBeforeAnyWrite(
+		context,
+		auctionCache,
+		`${effectiveAuctionHouse} ${effectiveAuctionNumber}`,
+		lotNumber,
+		lotUrlKey,
+		async () =>
+			effectiveAuctionHouse === ''
+				? null
+				: await peekExistingAuction(
+						context,
+						effectiveAuctionHouse === auctionHouse
+							? batchCompanySelection
+							: { create: true, name: effectiveAuctionHouse },
+						effectiveAuctionNumber,
+					),
+	);
+	if (imported !== null) {
+		return skippedLotResult(l, imported.sectionId, imported.auctionSectionId, false, null);
+	}
+	await context.ensureRun?.();
 
 	// Resolved BEFORE the lot record (review item G: "re-committing the same lots duplicates
 	// them") - a re-commit needs the Auction's section_id to check whether THIS lot already
@@ -1464,17 +1514,17 @@ async function commitOneLot(
 				skipped: true as const,
 			};
 		}
-		const newSectionId = await createSectionRecord(T().object, context.userId);
+		const newSectionId = await createSectionRecord(T().object, ...runBirth(context));
 
 		const written: string[] = [];
 		const weight = parseLeadingNumber(l.weight);
 		if (weight !== null) {
-			await writeField(newSectionId, T().object, T().weight, weight, context.userId);
+			await writeField(newSectionId, T().object, T().weight, weight, writerOf(context));
 			written.push(T().weight);
 		}
 		const diameter = parseLeadingNumber(l.diameter);
 		if (diameter !== null) {
-			await writeField(newSectionId, T().object, T().diameter, diameter, context.userId);
+			await writeField(newSectionId, T().object, T().diameter, diameter, writerOf(context));
 			written.push(T().diameter);
 		}
 		if (lotNumber !== '') {
@@ -1482,7 +1532,7 @@ async function commitOneLot(
 			// untrimmed l.lotNumber here (while the lookup compared against the trimmed one) meant a
 			// lot number with incidental whitespace never matched its own stored value on a
 			// re-commit's exact '==' search, duplicating the lot (review item: dedup gaps).
-			await writeField(newSectionId, T().object, T().inventoryNumber, lotNumber, context.userId);
+			await writeField(newSectionId, T().object, T().inventoryNumber, lotNumber, writerOf(context));
 			written.push(T().inventoryNumber);
 		}
 		if (typeof l.datePeriod === 'string' && l.datePeriod.trim() !== '') {
@@ -1491,7 +1541,7 @@ async function commitOneLot(
 				T().object,
 				T().dateText,
 				l.datePeriod,
-				context.userId,
+				writerOf(context),
 				currentDataLang(),
 			);
 			written.push(T().dateText);
@@ -1503,7 +1553,7 @@ async function commitOneLot(
 				T().object,
 				T().obverseDesign,
 				obverseDesign,
-				context.userId,
+				writerOf(context),
 				currentDataLang(),
 			);
 			written.push(T().obverseDesign);
@@ -1514,7 +1564,7 @@ async function commitOneLot(
 				T().object,
 				T().reverseDesign,
 				reverseDesign,
-				context.userId,
+				writerOf(context),
 				currentDataLang(),
 			);
 			written.push(T().reverseDesign);
@@ -1530,7 +1580,7 @@ async function commitOneLot(
 				T().object,
 				T().publicRemark,
 				description,
-				context.userId,
+				writerOf(context),
 				currentDataLang(),
 			);
 			written.push(T().publicRemark);
@@ -1538,7 +1588,7 @@ async function commitOneLot(
 		if (lotUrlKey !== null) {
 			// Written in the SAME canonical form findExistingLotByUrl matches on, inside the same
 			// transaction as the record: a lot is never committed without the key that dedups it.
-			await writeIriField(newSectionId, T().object, T().sourceUri, lotUrlKey, context.userId);
+			await writeIriField(newSectionId, T().object, T().sourceUri, lotUrlKey, writerOf(context));
 			written.push(T().sourceUri);
 		}
 		// The links, in the birth transaction (see above). The Auction was resolved before it
@@ -1555,23 +1605,7 @@ async function commitOneLot(
 	});
 
 	if (skipped) {
-		return {
-			lot_identifier: l.lotIdentifier,
-			section_tipo: T().object,
-			section_id: sectionId,
-			error: null,
-			skipped: true,
-			fields_written: [],
-			auction_section_id: auctionSectionId,
-			auction_created: auctionCreated,
-			auction_error: auctionError,
-			type_section_id: null,
-			type_citation: null,
-			type_error: null,
-			images_created: null,
-			images_error: null,
-			images_orphaned: [],
-		};
+		return skippedLotResult(l, sectionId, auctionSectionId, auctionCreated, auctionError);
 	}
 
 	let imagesCreated: string[] | null = null;
@@ -1675,7 +1709,7 @@ function batchLotUrlKeys(lots: readonly unknown[], sourceDomain: string): (strin
  * minutes, long enough to hit the client's retry window. Progress is
  * published per lot.
  */
-async function commitLots(context: ToolActionContext): Promise<ToolResponse> {
+async function commitLots(context: CommitContext): Promise<ToolResponse> {
 	const lots = context.options.lots;
 	if (!Array.isArray(lots) || lots.length === 0) {
 		throw new DedaloError('request.invalid_options', {
@@ -1760,67 +1794,86 @@ async function commitLots(context: ToolActionContext): Promise<ToolResponse> {
 	const results: CommitOneLotResult[] = [];
 	let counter = 0;
 	let stopped = false;
-	for (const [lotIndex, lot] of lots.entries()) {
-		// Checked at the loop boundary, same idiom as tool_import_files: a lot is committed whole or
-		// not at all (C1's own transaction already guarantees that per lot), so stopping HERE never
-		// leaves a half-written record - it just leaves the REST of the batch uncommitted, reported
-		// back as a partial summary rather than running to completion regardless of Stop (review item:
-		// "the cancel signal is never read" - a 3000-lot import at >=3s/request otherwise runs 2.5h+
-		// and holds its media lane slot the whole time, impossible to end).
-		if (context.signal?.aborted) {
-			stopped = true;
-			break;
-		}
-		if (lot === null || typeof lot !== 'object') continue;
-		counter += 1;
-		const l = lot as Record<string, unknown>;
-		const lotUrlKey = lotUrlKeys[lotIndex] ?? null;
-		context.publishProgress?.({
-			msg: `Creating record for lot ${typeof l.lotNumber === 'string' ? l.lotNumber : counter}`,
-			counter,
-			total: lots.length,
-		});
-		// Never narrow scope silently: a commitOneLot throw (e.g. its own
-		// transaction rolling back) must not abort the rest of the batch, or
-		// every lot already committed goes unreported and gets duplicated on
-		// retry (review item C1).
-		try {
-			results.push(
-				await commitOneLot(
-					context,
-					l,
-					auctionHouse,
-					auctionNumber,
-					auctionTitle,
-					auctionSourceDomain,
-					companySelection,
-					auctionCache,
-					catalogueIndex,
-					lotUrlKey,
-				),
-			);
-		} catch (error) {
-			results.push({
-				lot_identifier: l.lotIdentifier,
-				section_tipo: T().object,
-				section_id: null,
-				error: toErrorBody(toDedaloError(error)),
-				skipped: false,
-				fields_written: [],
-				auction_section_id: null,
-				auction_created: null,
-				auction_error: null,
-				type_section_id: null,
-				type_citation: null,
-				type_error: null,
-				images_created: null,
-				images_error: null,
-				images_orphaned: [],
-			});
-		}
-	}
+	// RCX-146: the batch is ONE bulk run — every create / save / delete of every lot carries its
+	// id, so the run can be listed and reverted as a whole. Minted at the batch's FIRST write (W5
+	// review #13): a re-commit of lots already imported writes nothing and leaves no empty dd800
+	// behind (bulk_process_id null).
+	const run: CommitContext = { ...context, bulkProcessId: null };
+	await withRunMintedOnFirstWrite(
+		() =>
+			createBulkProcessRecord(T().object, context.userId, {
+				bulkLabel: `Numisdata acquisition: ${lots.length} lot(s)${auctionHouse !== '' ? ` from ${auctionHouse}` : ''}`,
+			}),
+		async (firstWrite) => {
+			run.ensureRun = async () => {
+				run.bulkProcessId = await firstWrite.ensure();
+			};
+			for (const [lotIndex, lot] of lots.entries()) {
+				// Checked at the loop boundary, same idiom as tool_import_files: a lot is committed whole or
+				// not at all (C1's own transaction already guarantees that per lot), so stopping HERE never
+				// leaves a half-written record - it just leaves the REST of the batch uncommitted, reported
+				// back as a partial summary rather than running to completion regardless of Stop (review item:
+				// "the cancel signal is never read" - a 3000-lot import at >=3s/request otherwise runs 2.5h+
+				// and holds its media lane slot the whole time, impossible to end).
+				if (context.signal?.aborted) {
+					stopped = true;
+					break;
+				}
+				if (lot === null || typeof lot !== 'object') continue;
+				counter += 1;
+				const l = lot as Record<string, unknown>;
+				const lotUrlKey = lotUrlKeys[lotIndex] ?? null;
+				context.publishProgress?.({
+					msg: `Creating record for lot ${typeof l.lotNumber === 'string' ? l.lotNumber : counter}`,
+					counter,
+					total: lots.length,
+				});
+				// Never narrow scope silently: a commitOneLot throw (e.g. its own
+				// transaction rolling back) must not abort the rest of the batch, or
+				// every lot already committed goes unreported and gets duplicated on
+				// retry (review item C1).
+				try {
+					results.push(
+						await commitOneLot(
+							run,
+							l,
+							auctionHouse,
+							auctionNumber,
+							auctionTitle,
+							auctionSourceDomain,
+							companySelection,
+							auctionCache,
+							catalogueIndex,
+							lotUrlKey,
+						),
+					);
+				} catch (error) {
+					results.push({
+						lot_identifier: l.lotIdentifier,
+						section_tipo: T().object,
+						section_id: null,
+						error: toErrorBody(toDedaloError(error)),
+						skipped: false,
+						fields_written: [],
+						auction_section_id: null,
+						auction_created: null,
+						auction_error: null,
+						type_section_id: null,
+						type_citation: null,
+						type_error: null,
+						images_created: null,
+						images_error: null,
+						images_orphaned: [],
+					});
+				}
+			}
+		},
+	);
 
-	return ok({ results, stopped, lots_total: lots.length }, { requestId: toolRequestId(context) });
+	return ok(
+		{ results, stopped, lots_total: lots.length, bulk_process_id: run.bulkProcessId ?? null },
+		{ requestId: toolRequestId(context) },
+	);
 }
 
 export const tool: ToolServerModule = {

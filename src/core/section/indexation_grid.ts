@@ -54,7 +54,7 @@ import { memoizedReadMatrixRecord } from '../db/record_memo.ts';
 import { DedaloError } from '../errors/dedalo_error.ts';
 import { logError } from '../errors/log.ts';
 import { getLabels } from '../labels/catalog.ts';
-import { additionalPath as mediaBucketPath } from '../media/path.ts';
+import { additionalPath as mediaBucketPath, mediaSegmentExtension } from '../media/path.ts';
 import { versionedMediaUrl } from '../media/url_version.ts';
 import { appServedMediaSrc } from '../media/web_base_src.ts';
 import { termByTipo } from '../ontology/labels.ts';
@@ -71,6 +71,17 @@ import { buildRequestConfigForElement } from '../relations/request_config/build.
 import { decodeHtmlSpecialChars } from '../resolve/html_text.ts';
 import { optimizeTcIn, optimizeTcOut, secondsToTc, tcToSeconds } from '../resolve/optimize_tc.ts';
 import { currentApplicationLang, currentDataLang } from '../resolve/request_lang.ts';
+import {
+	createMarkIndex,
+	lastIndexAtOrBefore,
+	lineEndFrom,
+	type MarkIndex,
+	type MarkMatch,
+	type MarkShape,
+	markAt,
+	markShape,
+	stripMarks,
+} from '../resolve/tr_mark_scan.ts';
 import {
 	findInverseReferenceLocators,
 	findInverseReferenceLocatorsPast,
@@ -209,6 +220,12 @@ interface GridContext {
 	quoteGate?: IndexationQuoteGate;
 	/** Set by textAreaIndexationCell when the gate refused its quote: the row is withheld. */
 	quoteRefused: boolean;
+	/**
+	 * THE COLUMN GATE of THIS caller (RCX-122, WC-2026-12-06-indexation-grid-column-gate):
+	 * may the head / row column `tipo` be read at `sectionTipo`? The section
+	 * read's STEP-11 rule (ddoIsAuthorized). Absent = an internal build.
+	 */
+	columnGate?: (sectionTipo: string, tipo: string) => Promise<boolean>;
 	/** The svg-glyph path memo of THIS grid build (servedFragmentText). */
 	svgTagMemo: SvgTagPathMemo;
 	/** Untagged fragment previews of THIS grid build, keyed by capped source text. */
@@ -455,33 +472,6 @@ async function resolveAtoms(
 }
 
 /**
- * A component's flat scalar value read the way PHP get_additional_path /
- * component_image::get_id read sibling components (get_value → export atoms
- * flat string; instantiated with lang NOLAN): the lg-nolan slice, falling back
- * through the langData chain, items joined with ' | ' (single-item in every
- * live corpus record — rsc33 'Directorio' / rsc34 image_id are one-value).
- */
-async function flatSiblingValue(
-	ctx: GridContext,
-	componentTipo: string,
-	sectionTipo: string,
-	sectionId: string | number,
-): Promise<string> {
-	const model = (await getModelByTipo(componentTipo)) ?? '';
-	const items = await componentItems(ctx, sectionTipo, sectionId, componentTipo, model);
-	if (items.length === 0) return '';
-	let slice = sliceByLang(items, 'lg-nolan');
-	if (slice.length === 0) {
-		const { data, fallback } = await langData(ctx, items, componentTipo);
-		slice = data.length > 0 ? data : fallback;
-	}
-	return slice
-		.map((item) => (typeof item?.value === 'string' ? item.value : ''))
-		.filter((value) => value !== '')
-		.join(' | ');
-}
-
-/**
  * PHP media_common::get_external_source — properties.external_source names an
  * IRI component whose stored item on THIS record (non-empty dataframe AND iri)
  * overrides the media URL entirely (get_url returns it verbatim). Null in
@@ -517,6 +507,54 @@ async function externalSourceUrl(
 }
 
 /**
+ * The bucket folder a grid media cell names for ONE record (PHP
+ * get_additional_path): `properties.additional_path`'s sibling value through
+ * the WRITER's resolver (resolveAdditionalPathOverride → normalizeAdditionalPath:
+ * the slash normalisation AND the character law — `" < > & # ? % \`, controls,
+ * NUL, `.`/`..` segments refused), else the `max_items_folder` bucket. So the URL
+ * the cell hands out names the folder the ingest wrote, and a refused folder is
+ * never spelled raw into a URL (RCD-17 sibling: the grid had its own unchecked
+ * read, which also followed the data-lang chain the writer does not).
+ *
+ * `null` = the stored folder is REFUSED: that cell gets no URL (the caller's
+ * '', the no-media shape), the refusal is logged typed, the grid still answers
+ * — the same degrade as a refused image_id stem.
+ */
+export async function gridMediaBucket(
+	componentTipo: string,
+	sectionTipo: string,
+	sectionId: string | number,
+	record?: MatrixRecord | null,
+): Promise<string | null> {
+	const { resolveAdditionalPathOverride } = await import('../media/ontology_path.ts');
+	let named: string | null;
+	try {
+		named = await resolveAdditionalPathOverride(
+			componentTipo,
+			sectionTipo,
+			Number(sectionId),
+			record,
+		);
+	} catch (error) {
+		if (!(error instanceof DedaloError) || error.code !== 'media.invalid_identifier') throw error;
+		logError(error, { subsystem: 'indexation_grid' });
+		return null;
+	}
+	if (named !== null && named !== '') return named; // '' = declared, unfilled → bucket
+	const properties = (await getNode(componentTipo))?.properties as {
+		max_items_folder?: unknown;
+	} | null;
+	return mediaBucketPath(Number(sectionId), maxItemsFolderOf(properties?.max_items_folder));
+}
+
+/** `properties.max_items_folder` as the bucket rule reads it (number, numeric string, else null). */
+function maxItemsFolderOf(raw: unknown): number | null {
+	if (typeof raw === 'number') return raw;
+	if (typeof raw === 'string') return Number(raw) || null;
+	return null;
+}
+
+/**
  * The media grid-cell URL (PHP <media>::get_export_value with the grid's
  * fixed posture: mode 'indexation_list' ≠ 'edit' → thumb/posterframe quality;
  * caller ≠ 'tool_export' → relative URL; test_file=false → no disk stat):
@@ -530,9 +568,8 @@ async function externalSourceUrl(
  * - id (get_id :649): `{tipo}_{section_tipo}_{section_id}` (+ '_{data_lang}'
  *   when translatable); component_image (:158) first tries the external-source
  *   filename stem, then the properties.image_id sibling value.
- * - additional_path (:753): properties.additional_path sibling value (leading
- *   slash forced / trailing stripped; empty → fall through) else the
- *   max_items_folder bucket.
+ * - additional_path (:753): {@link gridMediaBucket} — the writer's folder rule;
+ *   a refused folder → '' (no URL), like a refused image_id stem.
  */
 async function mediaCellUrl(
 	ctx: GridContext,
@@ -590,37 +627,22 @@ async function mediaCellUrl(
 		if (await getTranslatableByTipo(ddo.tipo)) id += `_${ctx.dataLang}`;
 	}
 
-	// additional_path (PHP get_additional_path)
-	const properties = ((await getNode(ddo.tipo))?.properties ?? {}) as {
-		additional_path?: unknown;
-		max_items_folder?: unknown;
-	};
-	let bucket = '';
-	if (typeof properties.additional_path === 'string' && properties.additional_path !== '') {
-		let value = (
-			await flatSiblingValue(ctx, properties.additional_path, sectionTipo, sectionId)
-		).trim();
-		if (!value.startsWith('/')) value = `/${value}`;
-		if (value.endsWith('/')) value = value.slice(0, -1);
-		bucket = value; // '' when the sibling is empty (PHP empty() → bucket fallback)
-	}
-	if (bucket === '') {
-		const rawMax = properties.max_items_folder;
-		const maxItemsFolder =
-			typeof rawMax === 'number'
-				? rawMax
-				: typeof rawMax === 'string'
-					? Number(rawMax) || null
-					: null;
-		bucket = mediaBucketPath(Number(sectionId), maxItemsFolder);
-	}
+	// The folder: the WRITER's own rule (RCD-17 sibling) — a refused folder is
+	// this CELL's fault, the same degrade as a refused stem above.
+	const bucket = await gridMediaBucket(
+		ddo.tipo,
+		sectionTipo,
+		sectionId,
+		await readRecordOnce(ctx, sectionTipo, sectionId),
+	);
+	if (bucket === null) return '';
 
 	const mediaUrlBase = config.media.webBase;
 
 	// av/3d: posterframe grammar (no initial_media_path, no '//' cleanup)
 	if (model === 'component_av' || model === 'component_3d') {
 		return versionedMediaUrl(
-			`${mediaUrlBase}${spec.folder}/posterframe${bucket}/${id}.${config.media.avExtras.posterframeExtension}`,
+			`${mediaUrlBase}${spec.folder}/posterframe${bucket}/${id}.${mediaSegmentExtension('posterframe')}`,
 		);
 	}
 
@@ -634,11 +656,18 @@ async function mediaCellUrl(
 }
 
 /**
+ * The mode the grid's column components are built in (PHP) — BOTH the tools
+ * lookup's target mode and the `properties.mode` filter, one constant so the
+ * two cannot drift.
+ */
+const GRID_TOOL_MODE = 'indexation_list';
+
+/**
  * One registered tool's simple context for an element, with the element's
  * properties.tool_config[toolName] (override ddo_map applied) enriched in (PHP get_structure_context →
  * common::get_tools + the tool_config enrichment, the exact objects the av
  * text_area columns embed). `{}` when the tool does not apply to the element
- * (PHP array_find(...) ?? new stdClass()). Memoized per element+tool.
+ * or declares another `properties.mode` (PHP array_find(...) ?? new stdClass()). Memoized per element+tool.
  */
 async function elementToolContext(
 	ctx: GridContext,
@@ -657,17 +686,25 @@ async function elementToolContext(
 		};
 		const toolConfigBag = properties.tool_config ?? {};
 		const { getElementTools } = await import('../tools/registry.ts');
+		const { resolveElementToolConfig, toolShowsInMode } = await import(
+			'../tools/section_tool_context.ts'
+		);
 		const elementTools = await getElementTools({
 			model,
 			tipo: elementTipo,
 			sectionTipo: elementSectionTipo,
-			// PHP builds the grid's column components in 'indexation_list'.
-			mode: 'indexation_list',
+			mode: GRID_TOOL_MODE,
 			isComponent: model.startsWith('component_'),
 			translatable: await getTranslatableByTipo(elementTipo),
 			toolConfigKeys: Object.keys(toolConfigBag),
 		});
-		const tool = elementTools.tools.find((entry) => entry.name === toolName);
+		// The toolbars' mode rule, the ONE predicate (TOOLS-B5): a tool declaring
+		// another `properties.mode` does not apply here → `{}` (PHP read these
+		// contexts from the indexation_list structure_context->tools, already
+		// filtered at build_structure_context :1869).
+		const tool = elementTools.tools.find(
+			(entry) => entry.name === toolName && toolShowsInMode(entry, GRID_TOOL_MODE),
+		);
 		if (tool !== undefined) {
 			// PHP key order (tool ddo serialization puts `properties` after
 			// `model`) — reordered locally for byte parity on the grid wire.
@@ -688,7 +725,6 @@ async function elementToolContext(
 			// The one element stamp: ontology tool_config with the Tools-
 			// configuration / register override ddo_map (T1-43,
 			// WC-2026-11-12-tool-configuration-override).
-			const { resolveElementToolConfig } = await import('../tools/section_tool_context.ts');
 			const { enriched } = await resolveElementToolConfig(
 				toolName,
 				toolConfigBag[toolName],
@@ -736,7 +772,15 @@ async function atomsCell(
 // ---------------------------------------------------------------------------
 
 /**
- * PHP TR::get_mark_pattern indexIn/indexOut with id + the (.*) fragment.
+ * PHP TR::get_mark_pattern indexIn/indexOut with id + the (.*) fragment — the
+ * retired composite regex (non-global, the FIRST match):
+ *   `(\\[index-[a-z]-ID(-[^-]{0,22}-data:.*?:data)?\\])(.*)(\\[\\/index-[a-z]-ID(-[^-]{0,22}-data:.*?:data)?\\])`
+ * Linear here (RCD-02b; the regex was O(n²) on a line of opens with no close):
+ * the open candidates are tried left to right, each one's middle `(.*)` runs to
+ * the end of ITS line (JS `.`), and the greedy middle makes the close the LAST
+ * one starting in `[openEnd, lineEnd]` — found by binary search over the close
+ * positions collected once. A later payload closer of the same open only
+ * shrinks that window (same line), so the open's first success decides.
  * Exported for its outcome gate (server_codeql_hardening_native: the fragment
  * text is decoded ONCE — `&amp;lt;` stays `&lt;`, CodeQL #7936).
  */
@@ -751,25 +795,52 @@ export function fragmentFromTag(
 	tag_out: string | null;
 } | null {
 	if (tagId === '' || rawText === '') return null;
-	const escaped = tagId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-	const pattern = new RegExp(
-		`(\\[index-[a-z]-${escaped}(-[^-]{0,22}-data:.*?:data)?\\])(.*)(\\[\\/index-[a-z]-${escaped}(-[^-]{0,22}-data:.*?:data)?\\])`,
-	);
-	const match = pattern.exec(rawText);
-	if (match === null || match[3] === undefined) return null;
-	let text = match[3];
+	const index = createMarkIndex(rawText);
+	const found = firstTaggedSpan(index, tagId);
+	if (found === null) return null;
+	let text = rawText.slice(found.open.end, found.close.start);
 	if (text !== '') {
 		text = deleteMarks(text);
 		text = decodeHtmlSpecialChars(text);
 	}
-	const tagInPos = match.index;
 	return {
 		text,
-		tag_in_pos: tagInPos,
-		tag_out_pos: tagInPos + match[0].length,
-		tag_in: match[1] ?? null,
-		tag_out: match[4] ?? null,
+		tag_in_pos: found.open.start,
+		tag_out_pos: found.close.end,
+		tag_in: found.open.mark,
+		tag_out: found.close.mark,
 	};
+}
+
+/** The composite's first match: an open of `tagId` and the last close on its line. */
+function firstTaggedSpan(
+	index: MarkIndex,
+	tagId: string,
+): { open: MarkMatch; close: MarkMatch } | null {
+	const openShape = markShape({ types: ['index'], slash: 'none', id: tagId, tail: 'group' });
+	const closeShape = markShape({ types: ['index'], slash: 'required', id: tagId, tail: 'group' });
+	const closes = closesAtEveryStart(index, closeShape);
+	if (closes.length === 0) return null;
+	const closeStarts = closes.map((close) => close.start);
+	const { text } = index;
+	for (let at = text.indexOf('[index-'); at !== -1; at = text.indexOf('[index-', at + 1)) {
+		const open = markAt(index, at, openShape);
+		if (open === null) continue;
+		const close = closes[lastIndexAtOrBefore(closeStarts, lineEndFrom(index, open.end))];
+		if (close !== undefined && close.start >= open.end) return { open, close };
+	}
+	return null;
+}
+
+/** The close mark at EVERY start where one matches (non-global: no overlap rule), ascending. */
+function closesAtEveryStart(index: MarkIndex, closeShape: MarkShape): MarkMatch[] {
+	const closes: MarkMatch[] = [];
+	const { text } = index;
+	for (let at = text.indexOf('[/index-'); at !== -1; at = text.indexOf('[/index-', at + 1)) {
+		const close = markAt(index, at, closeShape);
+		if (close !== null) closes.push(close);
+	}
+	return closes;
 }
 
 /** PHP's untagged-fragment preview length (get_fragment_text_from_tag fallback). */
@@ -798,10 +869,10 @@ export async function servedFragmentText(
 ): Promise<string> {
 	if (tagged !== null) return appServedMediaSrc(tagged.text);
 	if (rawText === '') return '';
-	// DOS-01 (B5 review M1): bound the source BEFORE deleteMarks — its lazy
-	// `(-data:.*?:data)?` bodies are quadratic on unterminated openers (320 KB
-	// ≈ 3 s, per grid row). A 220-char preview needs far less than the same
-	// prefix every served preview sees.
+	// DOS-01 (B5 review M1): bound the source BEFORE deleteMarks. The mark
+	// scan is linear since RCD-02b; the cap stays as defence in depth (the
+	// served preview's other passes) — a 220-char preview needs far less than
+	// the same prefix every served preview sees.
 	const capped = rawText.length > LIST_SOURCE_CAP ? rawText.slice(0, LIST_SOURCE_CAP) : rawText;
 	const known = previews?.get(capped);
 	if (known !== undefined) return known;
@@ -810,17 +881,33 @@ export async function servedFragmentText(
 	return preview;
 }
 
-/** PHP TR::deleteMarks — strip every Dédalo [tag] mark family. */
+/**
+ * The grid's OWN deleteMarks grammar (PHP component_text_area_value's twin of
+ * TR::deleteMarks): label and payload INDEPENDENTLY optional, `/` allowed on
+ * every family — distinct from tr_marks.ts's DELETE families on purpose
+ * (unifying them would change what a fragment shows). The retired regexes:
+ *   `\\[\\/?(index|geo|page|note|draw|reference)-[a-z]-[0-9]{1,6}(-[^-]{0,22})?(-data:.*?:data)?\\]`
+ *   `\\[\\/?person-[a-z]-[0-9]{0,6}-[^-]{0,22}(-data:.*?:data)?\\]`
+ *   `\\[\\/?lang-[a-z]-[0-9]{1,6}-[^-]{0,22}(-data:.*?:data)?\\]`
+ *   `\\[\\/?svg-[a-z]-[0-9]{1,6}(-[^-]{0,22})?(-data:.*?:data)?\\]`
+ * now shapes of the linear scanner (RCD-02b), one pass each, in that order.
+ */
+const GRID_DELETE_SHAPES: readonly MarkShape[] = [
+	markShape({
+		types: ['index', 'geo', 'page', 'note', 'draw', 'reference'],
+		slash: 'optional',
+		tail: 'bothOptional',
+	}),
+	markShape({ types: ['person'], slash: 'optional', idMinDigits: 0, tail: 'labelThenOptional' }),
+	markShape({ types: ['lang'], slash: 'optional', tail: 'labelThenOptional' }),
+	markShape({ types: ['svg'], slash: 'optional', tail: 'bothOptional' }),
+];
+
+/** PHP TR::deleteMarks (the grid's grammar) — strip every Dédalo [tag] mark family. */
 function deleteMarks(text: string): string {
-	return text
-		.replace(/\[TC_[0-9]{1,2}:[0-9]{1,2}:[0-9]{1,2}(\.[0-9]{1,3})?_TC\]/g, '')
-		.replace(
-			/\[\/?(index|geo|page|note|draw|reference)-[a-z]-[0-9]{1,6}(-[^-]{0,22})?(-data:.*?:data)?\]/g,
-			'',
-		)
-		.replace(/\[\/?person-[a-z]-[0-9]{0,6}-[^-]{0,22}(-data:.*?:data)?\]/g, '')
-		.replace(/\[\/?lang-[a-z]-[0-9]{1,6}-[^-]{0,22}(-data:.*?:data)?\]/g, '')
-		.replace(/\[\/?svg-[a-z]-[0-9]{1,6}(-[^-]{0,22})?(-data:.*?:data)?\]/g, '');
+	let clean = text.replace(/\[TC_[0-9]{1,2}:[0-9]{1,2}:[0-9]{1,2}(\.[0-9]{1,3})?_TC\]/g, '');
+	for (const shape of GRID_DELETE_SHAPES) clean = stripMarks(clean, shape);
+	return clean;
 }
 
 /**
@@ -1365,6 +1452,7 @@ async function gridRowCells(
 	for (const ddo of childrenDdo) {
 		const currentSectionTipo =
 			ddo.section_tipo === locator.section_tipo ? locator.section_tipo : topTipo;
+		if (!(await gridColumnReadable(ctx, ddo, currentSectionTipo))) continue;
 		const currentSectionId = ddo.section_tipo === locator.section_tipo ? locator.section_id : topId;
 		const columnObj = { id: `${ddo.section_tipo}_${ddo.tipo}` };
 		const subDdoMap = arDdo.filter((child) => child.parent === ddo.tipo);
@@ -1382,6 +1470,48 @@ async function gridRowCells(
 		cells.push(gridCell);
 	}
 	return { rowCounts, cells };
+}
+
+/**
+ * A head / row column is served only when the caller may read it at the
+ * section it is read from — the section read's top-level rule (STEP 11,
+ * ddoIsAuthorized): a level-0 column is DROPPED, never floored (RCX-122,
+ * WC-2026-12-06-indexation-grid-column-gate). A top-level text_area is judged
+ * like any column: its TAGGED quote was already decided per row before any
+ * column is built (withholdUnquotableRows — refused ⇒ the row withheld and
+ * counted, on the same section + text_area pair), so a denied tagged quote
+ * never reaches here; any other text_area is a plain column (review of
+ * 6e0dc8f440..02aafadd0f S3 #2: the former exemption was unprovable, and
+ * redundant). Not re-judged, exactly as in the section read: a portal column's
+ * children inherit read through the authorized portal (subdatum,
+ * permissions.inheritSubdatumPermission) — the portal itself is what is judged;
+ * a NESTED quoted text_area keeps its own key (textAreaIndexationCell).
+ */
+async function gridColumnReadable(
+	ctx: GridContext,
+	ddo: GridDdo,
+	sectionTipo: string,
+): Promise<boolean> {
+	if (ctx.columnGate === undefined) return true;
+	return ctx.columnGate(sectionTipo, ddo.tipo);
+}
+
+/** The column gate of `principal`, memoized per (section, column) for one build. */
+function indexationColumnGate(
+	principal: Principal,
+): (sectionTipo: string, tipo: string) => Promise<boolean> {
+	const memo = new Map<string, Promise<boolean>>();
+	return (sectionTipo, tipo) => {
+		const key = `${sectionTipo}|${tipo}`;
+		let decision = memo.get(key);
+		if (decision === undefined) {
+			decision = import('../security/permissions.ts').then(({ ddoIsAuthorized }) =>
+				ddoIsAuthorized(principal, sectionTipo, tipo),
+			);
+			memo.set(key, decision);
+		}
+		return decision;
+	};
 }
 
 /** PHP indexation_grid::process_ddo_map (:603) — enrich + resolve 'self'. */
@@ -1916,6 +2046,7 @@ export async function buildIndexationGrid(
 		toolContexts: new Map(),
 		quoteGate,
 		quoteRefused: false,
+		columnGate: indexationColumnGate(principal),
 		svgTagMemo: createSvgTagPathMemo(),
 		untaggedPreviews: new Map(),
 	};

@@ -50,7 +50,7 @@ services:
   # The defaults below are intentionally boring: this port is NOT published, so
   # the database is reachable only from the other containers on this network.
   postgres:
-    image: postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42
+    image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-dedalo}
@@ -140,6 +140,12 @@ services:
       # the media-image configuration family.
       DEDALO_CONTAINER_IMAGE: ${DEDALO_IMAGE:-localhost/dedalo}
       DEDALO_CONTAINER_IMAGE_MODE: ${DEDALO_IMAGE_MODE:-build}
+      # THE WEB SERVER'S BODY LIMITS, as this stack's nginx files carry them (the
+      # engine's default caps + headroom — src/core/install/host/web/body_limits.ts).
+      # The engine's Check config card compares them with its live caps: raise
+      # SERVER_MAX_JSON_BODY_AUTH_BYTES or SERVER_MAX_BODY_BYTES in /private/.env and it
+      # names the nginx limit to set; set it, then this record in .dedalo.env.
+      DEDALO_PROXY_BODY_LIMITS: ${DEDALO_PROXY_BODY_LIMITS:-api=9437184,upload=301989888}
       # THE ENGINE PUBLISHES ITS OWN CLIENT. At every start it mirrors the client
       # tree of THIS image into the `client` volume and switches it atomically
       # (src/core/install/client_publish.ts); nginx serves it from there. A host
@@ -198,11 +204,22 @@ services:
       DEDALO_DEBUG_API_ERRORS: "false"
       # The engine never serves media here — nginx does, from the shared volume.
       MEDIA_DEV_ROUTE_ENABLED: "false"
+      # WHERE THE BACKUPS ARE (RCX-072, as in docker-compose.yml). The `backup`
+      # service below writes its dumps into the `backups` volume at /backups/db;
+      # the engine's default is <privateDir>/backups/db — a DIFFERENT, empty
+      # directory. Without this the panel reports no backup, every destructive
+      # maintenance door refuses as "no recent backup", and the restore door cannot
+      # reach the dump an image update took. The two halves name the same path.
+      DEDALO_BACKUP_DIR: /backups/db
     volumes:
-      - private:/private          # .env, sessions, ts_state.json, backups — SECRETS
+      - private:/private          # .env, sessions, ts_state.json — SECRETS
       - media:/srv/dedalo/media   # written by the engine, READ by the proxy
       - socket:/run/dedalo        # the unix socket, shared with the proxy
       - client:/srv/dedalo/client # the published client, READ by the proxy
+      # READ so the panel and the destructive doors SEE the nightly dumps; WRITE
+      # because the make_backup widget and the restore door work there too. Same
+      # volume the `backup` service writes.
+      - backups:/backups
     healthcheck:
       # THE 503 GETS A CONSUMER (P2-33 / OPS-09).
       #
@@ -223,8 +240,13 @@ services:
       # itself, which drains and exits, and `restart: unless-stopped` recycles
       # the container. No docker.sock handed to a container, no extra image.
       #
-      # It escalates only AFTER a first green probe, so it is inert during a slow
-      # boot and on an engine that refused to start (exit 78: not installed).
+      # It escalates only AFTER a first green probe OF THE SAME ENGINE (the arming
+      # is keyed on PID 1's identity, so a restart, a reboot or its own recycle
+      # starts unarmed — RCX-224), never while the engine's boot marker
+      # (/run/dedalo/booting) names a live pid (bounded: PID 1 under an hour old),
+      # and never on a red /health marked needs_human (failed boot migration, data
+      # version ahead): those need a human, not a recycle. So it is inert during a
+      # slow boot and on an engine that refused to start (exit 78: not installed).
       #
       # CADENCE: 3 x 30s ≈ 90 s to a recycle here — NOT systemd's 30 s.
       test: ["CMD", "/opt/dedalo/master_dedalo/scripts/ops/container_watchdog.sh", "--socket", "/run/dedalo/dedalo_ts.sock"]
@@ -238,7 +260,7 @@ services:
   # `include`s no generated rule files, so unlike the full stack it starts
   # immediately and needs no post-install wiring step.
   nginx:
-    image: nginx:1.31.9-alpine@sha256:fb4658584bd9a916ffb6f6e365f97c25cfdb2923801f551ea08356e695f14ff7
+    image: nginx:1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
     restart: unless-stopped
     depends_on:
       - dedalo
@@ -347,9 +369,11 @@ services:
       # Same media root the engine and the proxy use, mounted read-only below.
       MEDIA_PATH: /srv/dedalo/media
       DEDALO_BACKUP_STATE_DIR: /backups
-      # How many dated generations of the media originals and of /private to keep.
-      # A one-generation mirror propagates a mass deletion within a day; these are
-      # hard-linked, so a fortnight of them costs about one copy plus the changes.
+      # How many dated generations of the media originals and of /private to keep
+      # (hard-linked: a fortnight costs about one copy plus the changes), and how
+      # many nightly database dumps — each one a FULL dump, plus the newest of each
+      # of the last 12 months. A one-generation mirror propagates a mass deletion
+      # within a day; a series nothing prunes fills the disk (RCX-086).
       DEDALO_BACKUP_KEEP: "14"
     volumes:
       - ./deploy:/opt/dedalo/master_dedalo/deploy:ro
@@ -382,6 +406,7 @@ services:
           rm -rf "$$DEDALO_BACKUP_STATUS_DIR"
           "$$D/dedalo-backup-step.sh" run matrix_db \
             "$$D/dedalo-db-backup.sh" --label compose --dir /backups/db \
+            --keep "$$DEDALO_BACKUP_KEEP" --keep-monthly 12 \
             --db-key DB_NAME --host-key DB_HOST --port-key DB_PORT \
             --user-key DB_USER --password-key DB_PASSWORD \
             --pg-dump pg_dump --pg-restore pg_restore

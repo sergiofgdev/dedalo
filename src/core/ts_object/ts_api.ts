@@ -24,8 +24,9 @@
 
 import type { Rqo } from '../concepts/rqo.ts';
 import { coerceSectionId } from '../concepts/section_id.ts';
-import { clampClientLimit } from '../concepts/sqo.ts';
+import { CLIENT_MAX_LIMIT, clampClientLimit } from '../concepts/sqo.ts';
 import { readMatrixRecord } from '../db/matrix.ts';
+import { lockMatrixRowsForKeyShare } from '../db/matrix_write.ts';
 import { acquireNodeLock } from '../db/postgres.ts';
 import { DedaloError, isDedaloError, SectionIdRefused } from '../errors/index.ts';
 import { RELATION_TYPE_PARENT } from '../ontology/ontology_tipos.ts';
@@ -42,9 +43,14 @@ import {
 	sortChildren,
 	type TreeKeyWrite,
 } from '../relations/parent.ts';
+import {
+	assertParentRendersChild,
+	requireParentSectionWrite,
+} from '../relations/parent_link_rule.ts';
 import { createSectionRecord } from '../section/record/create_record.ts';
 import type { Principal } from '../security/permissions.ts';
 import { getPermissions } from '../security/permissions.ts';
+import { assertRecordWriteTarget, scopeRecordHits } from '../security/record_scope.ts';
 import { authorizeRecordCreate } from '../security/write_door.ts';
 import { scopeTargetsSection, type WriterChainScope } from '../security/writer_chain_scope.ts';
 import { withTreeTransaction } from './tree_locks.ts';
@@ -157,6 +163,50 @@ async function resolveTreePickerScope(
 		})();
 	}
 	return picker.resolved;
+}
+
+/**
+ * The sections a verified tree picker admits WITHOUT the principal's section
+ * grant — its writer component's targets (treeAdmission's 'scoped' leg), handed
+ * to the record-scope predicate as LEG 1 (security/record_scope.ts
+ * scopeRecords): the projects filter and the record ACL still apply to every
+ * record of them. Undefined when the request declares no picker.
+ */
+async function pickerAdmittedSections(
+	picker: TreePickerScope,
+	principal: Principal,
+): Promise<ReadonlySet<string> | undefined> {
+	const scope = await resolveTreePickerScope(picker, principal);
+	return scope === null ? undefined : new Set(scope.targets);
+}
+
+/**
+ * Mode B's client list, BOUNDED (RC deep audit RCX-107): the distinct
+ * addresses, first occurrence kept (parseChildData builds each once); more
+ * than CLIENT_MAX_LIMIT distinct entries is refused, never cut — a page of the
+ * tree is never that large, and a silent cut would hide nodes.
+ */
+function boundedClientChildren(children: readonly ParseLocator[]): ParseLocator[] {
+	if (!Array.isArray(children)) {
+		throw new DedaloError('request.invalid_options', {
+			coordinates: { action: 'get_children_data', field: 'source.children' },
+		});
+	}
+	const distinct = new Set<string>();
+	for (const locator of children) {
+		distinct.add(`${String(locator?.section_tipo)}_${String(locator?.section_id)}`);
+		if (distinct.size > CLIENT_MAX_LIMIT) {
+			throw new DedaloError('request.invalid_options', {
+				message: `get_children_data: source.children names more than ${CLIENT_MAX_LIMIT} distinct nodes`,
+				coordinates: {
+					action: 'get_children_data',
+					field: 'source.children',
+					max: CLIENT_MAX_LIMIT,
+				},
+			});
+		}
+	}
+	return [...children];
 }
 
 /** How `sectionTipo` is admitted (TreeAdmission). */
@@ -323,7 +373,16 @@ export async function getNodeData(rqo: Rqo, principal: Principal): Promise<TsApi
 	};
 	if (childrenTipo !== null && childrenTipo !== '') locator.from_component_tipo = childrenTipo;
 
-	const arChildrenData = await parseChildData([locator], areaModel, tsOptions, null, principal);
+	const arChildrenData = await parseChildData(
+		[locator],
+		areaModel,
+		tsOptions,
+		null,
+		principal,
+		await pickerAdmittedSections(picker, principal),
+	);
+	// A record outside the caller's scope (or missing) builds no node: the same
+	// `data: null` either way, so the answer is no existence oracle (RCX-012).
 	const [node] = await scopeNodes(arChildrenData, scopedSections, principal, picker);
 	return { data: node ?? null };
 }
@@ -442,6 +501,7 @@ async function childrenComponentPage(
 		tsOptions,
 		request.pagination,
 		principal,
+		await pickerAdmittedSections(picker, principal),
 	);
 	if (parentAdmission === 'scoped') {
 		childrenData.ar_children_data = await scopedChildrenPage(
@@ -466,7 +526,7 @@ async function clientChildrenList(
 	picker: TreePickerScope,
 ): Promise<TsApiOutcome> {
 	const { sectionTipo, sectionId, pagination } = request;
-	const children = request.children ?? [];
+	const children = boundedClientChildren(request.children ?? []);
 	const scopedSections = await requireTreeReadLevels(
 		principal,
 		children.map((locator) => locator.section_tipo),
@@ -481,6 +541,7 @@ async function clientChildrenList(
 		tsOptions,
 		parentLocator,
 		principal,
+		await pickerAdmittedSections(picker, principal),
 	);
 	const arChildrenData = await scopeNodes(builtChildren, scopedSections, principal, picker);
 	return { data: { ar_children_data: arChildrenData, pagination } };
@@ -534,6 +595,15 @@ export async function addChild(rqo: Rqo, principal: Principal): Promise<TsApiOut
 	try {
 		newSectionId = await withTreeTransaction(async () => {
 			await acquireNodeLock(sectionTipo, sectionId);
+			// RCD-21 review: the node the term is born under is a live record,
+			// KEY SHARE-locked to COMMIT — before the birth, so nothing is minted.
+			await requireLiveParent(
+				{ sectionTipo, sectionId },
+				{
+					publicMessage: 'The term was not created: the parent term does not exist',
+					coordinates: { section_tipo: sectionTipo, section_id: sectionId, action: 'add_child' },
+				},
+			);
 
 			const createdId = await createSectionRecord(sectionTipo, principal.userId);
 
@@ -606,6 +676,123 @@ export async function addChild(rqo: Rqo, principal: Principal): Promise<TsApiOut
 // ===========================================================================
 // UPDATE_PARENT_DATA (PHP :627).
 // ===========================================================================
+
+/** The addresses a move names (door-coerced). */
+interface MoveAddresses {
+	sectionTipo: string;
+	sectionId: number;
+	newParentSectionTipo: string;
+	newParentSectionId: number;
+}
+
+/**
+ * The write right of a move, judged BEFORE the transaction (RCD-21,
+ * WC-2026-11-28-update-parent-authz). The moved term's section is already at
+ * level 2 (SEC-11); on top of it:
+ *  - the NEW parent's section ≥ 2 — attaching a term under a node edits that
+ *    node's children (the same right its edit form's children component asks),
+ *    so a reader of a foreign thesaurus cannot graft into it;
+ *  - the moved RECORD inside the caller's projects (record_scope.ts, the target
+ *    gate of every record door; a non-positive id is refused for every caller).
+ * The old parent's link is removed on the child's record (moveParent answers
+ * from_not_found otherwise); the old parent's REMAINING children are renumbered,
+ * and those writes are judged where they land ({@link authorizeSiblingRenumber}).
+ */
+async function authorizeMove(principal: Principal, move: MoveAddresses): Promise<void> {
+	// THE GRANT of the one parent-link rule (relations/parent_link_rule.ts).
+	await requireParentSectionWrite(principal, move.newParentSectionTipo);
+	await assertRecordWriteTarget(move.sectionTipo, move.sectionId, principal, 'update_parent_data');
+}
+
+/**
+ * The siblings a move renumbers (recalculateSiblingOrders on the OLD parent)
+ * are written on THEIR records, so they are the caller's writes too (RCD-21
+ * review): level 2 on every sibling section and every sibling record inside
+ * the caller's projects — the save_order rule (RCD-20) for the same order
+ * writes. Asked only for the siblings whose order actually changes; one refusal
+ * rolls the whole move back.
+ */
+function authorizeSiblingRenumber(
+	principal: Principal,
+): (siblings: readonly { section_tipo: string; section_id: number }[]) => Promise<void> {
+	return async (siblings) => {
+		for (const sectionTipo of new Set(siblings.map((sibling) => sibling.section_tipo))) {
+			await requireSectionLevel(principal, sectionTipo, 2);
+		}
+		const inScope = new Set(await scopeRecordHits([...siblings], principal));
+		const outside = siblings.find((sibling) => !inScope.has(sibling));
+		if (outside === undefined) return;
+		throw new DedaloError('perm.out_of_scope', {
+			message: `update_parent_data: renumbering ${outside.section_tipo}/${String(outside.section_id)} is outside the caller's scope`,
+			coordinates: {
+				section_tipo: outside.section_tipo,
+				section_id: outside.section_id,
+				operation: 'update_parent_data',
+			},
+		});
+	};
+}
+
+/** A tree node address a mutation hangs a term under. */
+interface ParentAddress {
+	sectionTipo: string;
+	sectionId: number;
+}
+
+/** The matrix table the parent lives in, or null when its address names no node. */
+async function parentTable(parent: ParentAddress): Promise<string | null> {
+	const sectionTipo: unknown = parent.sectionTipo;
+	if (typeof sectionTipo !== 'string' || sectionTipo === '' || parent.sectionId < 1) {
+		return null;
+	}
+	return getMatrixTableFromTipo(sectionTipo);
+}
+
+/**
+ * The parent a term is hung under must be a RECORD, read under `FOR KEY SHARE`
+ * held to COMMIT (RCD-21): a never-existed address (exempt from the T1-19 target
+ * check, which only refuses DELETED targets) would leave the term under nothing,
+ * gone from every tree; and the lock keeps a concurrent delete of the parent
+ * from committing between this check and the link (the delete's FOR UPDATE
+ * waits, then its inverse search strips the new link). Taken after the advisory
+ * node locks and BEFORE the child row — the save door's pre-lock order,
+ * deadlock-free against that delete (section_record/locator_targets.ts). A
+ * section without a matrix table, or a non-positive id, addresses no node
+ * either. Both doors that write a parent link ask it: update_parent_data (the
+ * new parent) and add_child (the node the new term is born under).
+ */
+async function requireLiveParent(
+	parent: ParentAddress,
+	refusal: { publicMessage: string; coordinates: Record<string, string | number> },
+): Promise<void> {
+	const table = await parentTable(parent);
+	const present =
+		table === null
+			? []
+			: await lockMatrixRowsForKeyShare([
+					{ table, sectionTipo: parent.sectionTipo, sectionId: parent.sectionId },
+				]);
+	if (present.length > 0) return;
+	throw new DedaloError('resource.not_found', refusal);
+}
+
+async function requireLiveNewParent(move: MoveAddresses): Promise<void> {
+	const { newParentSectionTipo: sectionTipo, newParentSectionId: sectionId } = move;
+	await requireLiveParent(
+		{ sectionTipo, sectionId },
+		{
+			publicMessage: 'The term was not moved: the new parent term does not exist',
+			coordinates: {
+				section_tipo: move.sectionTipo,
+				section_id: move.sectionId,
+				new_parent_section_tipo: sectionTipo,
+				new_parent_section_id: sectionId,
+				action: 'update_parent_data',
+			},
+		},
+	);
+}
+
 export async function updateParentData(rqo: Rqo, principal: Principal): Promise<TsApiOutcome> {
 	const source = (rqo.source ?? {}) as Record<string, unknown>;
 	const sectionTipo = source.section_tipo as string;
@@ -624,6 +811,8 @@ export async function updateParentData(rqo: Rqo, principal: Principal): Promise<
 		source.new_parent_section_id,
 		'update_parent_data.new_parent_section_id',
 	);
+	const move: MoveAddresses = { sectionTipo, sectionId, newParentSectionTipo, newParentSectionId };
+	await authorizeMove(principal, move);
 
 	const parentTipo = await getParentTipo(sectionTipo);
 	if (parentTipo === null) {
@@ -632,6 +821,17 @@ export async function updateParentData(rqo: Rqo, principal: Principal): Promise<
 			coordinates: { section_tipo: sectionTipo, action: 'update_parent_data' },
 		});
 	}
+	// THE RENDER CHECK of the one parent-link rule (relations/parent_link_rule.ts):
+	// the new parent must be a node whose tree renders the moved term.
+	await assertParentRendersChild(
+		{
+			parentTipo,
+			childSectionTipo: sectionTipo,
+			childSectionId: sectionId,
+			parentSectionTipo: newParentSectionTipo,
+		},
+		'update_parent_data',
+	);
 
 	// PRE-mutation cycle guard — a FAST refusal only (unlocked, before the
 	// transaction). The authoritative check is moveParent's locked walk inside
@@ -662,6 +862,8 @@ export async function updateParentData(rqo: Rqo, principal: Principal): Promise<
 			for (const [tipo, id] of lockKeys) {
 				await acquireNodeLock(tipo, id);
 			}
+			// RCD-21: the new parent is a live record, KEY SHARE-locked to COMMIT.
+			await requireLiveNewParent(move);
 
 			const moved = await moveParent(
 				sectionTipo,
@@ -695,6 +897,7 @@ export async function updateParentData(rqo: Rqo, principal: Principal): Promise<
 				oldParentSectionTipo,
 				oldParentSectionId,
 				principal.userId,
+				authorizeSiblingRenumber(principal),
 			);
 		});
 	} catch (error) {
@@ -753,6 +956,58 @@ async function assertCompleteSiblingList(
 	});
 }
 
+/**
+ * save_order rewrites the order component ON EACH CHILD RECORD
+ * (`locator.section_tipo`, sortChildren), and the children of one parent may
+ * live in a section other than the request-named `source.section_tipo` (every
+ * hierarchy20 virtual shares one order component). So write (2) is required
+ * on EVERY distinct child section, refused up front, before the transaction:
+ * one unwritable section refuses the whole list — never half-applied. The
+ * parent record itself is not written, so its section is not gated here.
+ * RCD-20, WC-2026-11-28-save-order-section-binding.
+ */
+async function requireChildSectionsWrite(
+	principal: Principal,
+	arLocators: readonly { section_tipo: string }[],
+): Promise<void> {
+	for (const childSectionTipo of new Set(arLocators.map((locator) => locator.section_tipo))) {
+		await requireSectionLevel(principal, childSectionTipo, 2);
+	}
+}
+
+/**
+ * The section grant is not the whole write right: each child RECORD whose order
+ * is rewritten must also be inside the caller's projects (the record write
+ * target gate every record door applies — record_scope.ts). One out-of-scope
+ * child refuses the whole list, before the transaction. Batched: one scope probe
+ * per (section, chunk), never one per child. The non-positive-id refusal runs
+ * first and for every caller, global admins included (assertRecordWriteTarget's
+ * order). The parent is not gated: it is not written, and the complete-list rule
+ * already makes every child of it in-scope. RCD-20 review,
+ * WC-2026-11-28-save-order-section-binding.
+ */
+async function requireChildRecordsInScope(
+	principal: Principal,
+	arLocators: readonly { section_tipo: string; section_id: number }[],
+): Promise<void> {
+	for (const child of arLocators) {
+		if (child.section_id < 1) {
+			await assertRecordWriteTarget(child.section_tipo, child.section_id, principal, 'save_order');
+		}
+	}
+	const inScope = new Set(await scopeRecordHits([...arLocators], principal));
+	const outside = arLocators.find((child) => !inScope.has(child));
+	if (outside === undefined) return;
+	throw new DedaloError('perm.out_of_scope', {
+		message: `save_order: ${outside.section_tipo}/${String(outside.section_id)} is outside the caller's scope`,
+		coordinates: {
+			section_tipo: outside.section_tipo,
+			section_id: outside.section_id,
+			operation: 'save_order',
+		},
+	});
+}
+
 export async function saveOrder(rqo: Rqo, principal: Principal): Promise<TsApiOutcome> {
 	const source = (rqo.source ?? {}) as Record<string, unknown>;
 	const sectionTipo = source.section_tipo as string;
@@ -786,19 +1041,29 @@ export async function saveOrder(rqo: Rqo, principal: Principal): Promise<TsApiOu
 		});
 	}
 	const parentSectionId = coercedParentSectionId;
+	// RCD-20: the order lands on each CHILD's record, so write is required on
+	// every child section the list names — not only on the request-named one.
+	await requireChildSectionsWrite(principal, arLocators);
+	await requireChildRecordsInScope(principal, arLocators);
 
 	let result: Awaited<ReturnType<typeof sortChildren>>;
 	try {
 		result = await withTreeTransaction(async () => {
 			await acquireNodeLock(parentSectionTipo, parentSectionId);
 			await assertCompleteSiblingList(arLocators, parentSectionTipo, parentSectionId, sectionTipo);
-			return sortChildren(
+			const sorted = await sortChildren(
 				sectionTipo,
 				arLocators,
 				parentSectionTipo,
 				parentSectionId,
 				principal.userId,
 			);
+			// RCX-262: the dd_ontology order mirror rides THIS transaction (under the
+			// mirrored tlds' projection lock, developer-only — ontology_write.ts).
+			if (sorted !== false) {
+				await mirrorOrderToDdOntology(sorted, parentSectionTipo, parentSectionId, principal);
+			}
+			return sorted;
 		});
 	} catch (error) {
 		refuseRolledBack(error, 'save_order', {
@@ -821,10 +1086,19 @@ export async function saveOrder(rqo: Rqo, principal: Principal): Promise<TsApiOu
 	}
 
 	invalidateNode(parentSectionTipo, parentSectionId);
-	// mirror the new order into dd_ontology.order_number (Track B ontology_write).
+	return { data: result };
+}
+
+/** The new order into dd_ontology.order_number (ontology_write.ts syncOrderToDdOntology — inside the caller's transaction). */
+async function mirrorOrderToDdOntology(
+	sorted: Exclude<Awaited<ReturnType<typeof sortChildren>>, false>,
+	parentSectionTipo: string,
+	parentSectionId: number,
+	principal: Principal,
+): Promise<void> {
 	const { syncOrderToDdOntology } = await import('../ontology/ontology_write.ts');
 	await syncOrderToDdOntology(
-		result.map((change) => ({
+		sorted.map((change) => ({
 			value: change.value,
 			locator: {
 				section_tipo: change.locator.section_tipo,
@@ -833,7 +1107,6 @@ export async function saveOrder(rqo: Rqo, principal: Principal): Promise<TsApiOu
 		})),
 		parentSectionTipo,
 		parentSectionId,
+		principal,
 	);
-
-	return { data: result };
 }

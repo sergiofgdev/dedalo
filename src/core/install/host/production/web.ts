@@ -47,6 +47,7 @@ import type {
 	HostStepDefinition,
 } from '../contract.ts';
 import { executeCommands, requestOf, succeeded } from '../execute.ts';
+import { planBodyCaps } from '../facts.ts';
 import { binaryOf } from '../os_support.ts';
 import { hostRefuse } from '../refuse.ts';
 import { otherClaims, otherEntries, ownEntry, setMapOwner, updateEntry } from '../registry.ts';
@@ -67,7 +68,7 @@ import {
 	renderApacheCatchAll,
 	renderNginxCatchAll,
 } from '../web/catch_all.ts';
-import { nginxSites } from '../web/clash.ts';
+import { APACHE_MODULE_LINE, nginxSites } from '../web/clash.ts';
 import {
 	mapConfigHash,
 	mapInclude,
@@ -76,6 +77,7 @@ import {
 	nginxRulesDir,
 	productionMediaRules,
 	renderNginxSite,
+	sameMapRules,
 } from '../web/nginx.ts';
 import { mediaGated, type SiteInput } from '../web/site.ts';
 import {
@@ -122,6 +124,8 @@ export function siteText(ctx: HostPlanCtx, cert: SiteInput['cert']): string {
 		acme: ctx.answers.tls_mode === 'letsencrypt',
 		logDir: webFlavor(ctx).logDir,
 		mediaRules: productionMediaRules(ctx.paths.instance),
+		// The instance's own private/.env (a state frozen before the fact: the defaults).
+		bodyCaps: planBodyCaps(ctx.facts),
 	};
 	return ctx.facts.web.kind === 'nginx' ? renderNginxSite(input) : renderApacheSite(input);
 }
@@ -259,15 +263,20 @@ function ruleCopyArgv(ctx: HostPlanCtx): string[] {
 	];
 }
 
+/**
+ * The copy-and-reload of the rules nginx serves: the installer's copy argv plus
+ * `--reload <nginx> <service>`. null when nginx serves no copy (Apache, or the
+ * media gate off). The `--refresh-units` verb RUNS it (RCX-087).
+ */
+export function ruleRefreshArgv(ctx: HostPlanCtx): string[] | null {
+	if (ctx.facts.web.kind !== 'nginx' || !mediaGated(ctx.answers)) return null;
+	return [...ruleCopyArgv(ctx), '--reload', binaryOf(ctx.row, 'nginx'), webFlavor(ctx).service];
+}
+
 /** The operator's refresh after the engine regenerated its rules (told on Done). */
 export function ruleRefreshLine(ctx: HostPlanCtx): string {
-	const argv = [
-		...ruleCopyArgv(ctx),
-		'--reload',
-		binaryOf(ctx.row, 'nginx'),
-		webFlavor(ctx).service,
-	];
-	return `the media gate nginx serves is a root-owned COPY of the engine's rules: after changing the media access mode (or an update that changes them), refresh it as root — ${argv.join(' ')}`;
+	const argv = ruleRefreshArgv(ctx) ?? [];
+	return `the media gate nginx serves is a root-owned COPY of the engine's rules: after changing the media access mode, refresh it as root — ${argv.join(' ')} (after an update, the update run says when the copy is stale and offers --refresh-units, which runs this)`;
 }
 
 /** The standard ports where an operator's `default_server` stays the default (told). */
@@ -475,7 +484,7 @@ async function assertApacheModules(ctx: HostCtx): Promise<void> {
 			`listing Apache's modules failed (\`${query.argv.join(' ')}\`, exit ${result.exitCode}) — fix the Apache configuration, then run the installer with --resume`,
 		);
 	}
-	const loaded = [...result.stdout.matchAll(/^\s*(\w+)_module/gm)].map((m) => m[1] as string);
+	const loaded = [...result.stdout.matchAll(APACHE_MODULE_LINE)].map((m) => m[1] as string);
 	const missing = missingApacheModules(loaded);
 	if (missing.length > 0) {
 		hostRefuse(
@@ -503,8 +512,10 @@ async function withoutDoneGroup(ctx: HostCtx, commands: HostCommand[]): Promise<
 
 /**
  * The nginx media map (F1/B6): ONE include host-wide. The first gated
- * instance owns it; a later one is refused when its map's config-hash differs
- * (a different release's map would silently serve the other's rules).
+ * instance owns it; a later one is refused when its map's RULES differ from the
+ * included copy (a different release's map would silently serve the other's
+ * rules) — compared as text, never by the config-hash comment alone (RCX-248;
+ * the copy itself is the release's own map, deploy/dedalo-media-rules.sh).
  */
 async function mapOwnership(ctx: HostCtx): Promise<boolean> {
 	if (ctx.facts.web.kind !== 'nginx' || !mediaGated(ctx.answers)) return false;
@@ -514,16 +525,18 @@ async function mapOwnership(ctx: HostCtx): Promise<boolean> {
 	return false;
 }
 
-/** The GENERATED map file in an instance's media (read for its config-hash only). */
+/** The GENERATED map file in an instance's media (compared with the included copy). */
 function mapFile(media: string): string {
 	return `${media}/dedalo_media_protection_map.nginx.conf`;
 }
 
 /** Refuse when another instance's map (the one included) differs from this one's. */
 function assertSameMap(ctx: HostCtx, owner: { instance: string; media: string }): void {
-	const theirs = mapConfigHash(ctx.fs.readText(nginxRuleCopies(owner.instance).map)) ?? 'unknown';
-	const ours = mapConfigHash(ctx.fs.readText(mapFile(ctx.paths.media))) ?? 'not generated yet';
-	if (theirs === ours) return;
+	const theirText = ctx.fs.readText(nginxRuleCopies(owner.instance).map);
+	const ourText = ctx.fs.readText(mapFile(ctx.paths.media));
+	if (sameMapRules(theirText, ourText)) return;
+	const theirs = mapConfigHash(theirText) ?? 'unknown';
+	const ours = mapConfigHash(ourText) ?? 'not generated yet';
 	hostRefuse(
 		'install.state_conflict',
 		`the nginx media map of instance ${owner.instance} (config-hash ${theirs}) differs from this one's (${ours}) — same-host instances must run the same release (the map's variables are global to nginx)`,

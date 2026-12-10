@@ -379,4 +379,145 @@ export const run_progress = function(run) {
 
 
 
+/**
+* RUNNING_RUN_STEP
+* What the /health poller does while the update run is still applying phases
+* (RCX-040). Pure: the poller keeps the returned `last_state` / `deadline` and
+* calls again on the next answered tick.
+*
+*  - The server says the run is NOT terminal (`run.terminal === false`, WC-2026-11-30-
+*    health-update-run-terminal): keep polling with NO deadline — a data rung may
+*    run for hours, and "it is taking long" is not a verdict. The server answered,
+*    so the server-gone deadline moves forward too. `phase` (`{kind, started}`, absent
+*    between phases) is what the panel shows: "still applying <kind> since <started>".
+*  - An older server (no `terminal` key): the state-list fallback — every new state
+*    moves the deadline 600 s; once it passes with no new state the run is 'stalled':
+*    the panel says it is still running and to reopen later. NEVER a success: the
+*    version answering says nothing about a run that has not confirmed.
+*  - `run.terminal === true` with a state this client does not know: 'settle' — the
+*    run ended, the version verdict may read it.
+*
+* @param {Object} options
+* @param {Object} options.run - /health's update_run ({state, terminal?, phase?})
+* @param {string|null} options.last_state - the state seen on the previous tick
+* @param {number} options.deadline - the current deadline (ms epoch)
+* @param {number} options.now
+* @returns {{action: 'poll'|'stalled'|'settle', last_state: string|null, deadline: number, phase: Object|null}}
+*/
+export const RUN_STATE_DEADLINE_MS	= 600000
+export const SERVER_GONE_MS			= 120000
+export const running_run_step = function({ run, last_state, deadline, now }) {
+
+	const state	= run?.state ?? null
+	const phase	= (run?.phase && typeof run.phase.kind==='string') ? run.phase : null
+
+	if (run?.terminal===true) {
+		return { action: 'settle', last_state: state, deadline, phase }
+	}
+
+	if (run?.terminal===false) {
+		return { action: 'poll', last_state: state, deadline: now + SERVER_GONE_MS, phase }
+	}
+
+	// an older server: no terminal key
+	const moved		= state!==last_state
+	const next		= moved ? now + RUN_STATE_DEADLINE_MS : deadline
+	return {
+		action		: now < next ? 'poll' : 'stalled',
+		last_state	: state,
+		deadline	: next,
+		phase
+	}
+}//end running_run_step
+
+
+
+/**
+* RUN_PHASE_SINCE
+* The "still applying <phase> since <time>" sentence of a running update run
+* (RCX-040). Null when the run is between phases (the server sends no `phase`).
+* @param {Object|null} phase - {kind, started}
+* @param {string} template - label with two %s: phase kind, start time
+* @returns {string|null}
+*/
+export const run_phase_since = function(phase, template) {
+	if (!phase || typeof phase.kind!=='string') {
+		return null
+	}
+	const started = (typeof phase.started==='string' || typeof phase.started==='number')
+		? new Date(phase.started)
+		: null
+	const when = (started && !Number.isNaN(started.getTime()))
+		? started.toLocaleString()
+		: '?'
+	return template.replace('%s', phase.kind).replace('%s', when)
+}//end run_phase_since
+
+
+
+/**
+* HEALTH_TICK_VERDICT
+* The WHOLE decision of one post-restart /health poll (render_update_code.js
+* poll_health tick), in the order it is taken — so the order is gated by
+* outcome, not by spelling (RCX-040 review #11). A non-terminal update run
+* (`run_progress` 'running') is decided FIRST and alone: it polls, or — an older
+* server whose run stopped moving — reports `stalled`; it never reaches a
+* success / failure / deadline verdict while the server says the run goes on.
+* @param {object} options
+* @param {string|null} options.version - the answering version (null: no answer)
+* @param {string|null} options.progress - run_progress(run)
+* @param {object|null} options.run - the /health update_run
+* @param {string|null} options.run_state - the last run state seen
+* @param {number} options.deadline - the current server-gone / run deadline (ms)
+* @param {number} options.now
+* @param {object} options.state - the phase state (expected_version / expected_digest)
+* @param {string|null} [options.digest]
+* @param {string|null} [options.boot_schema]
+* @param {boolean|null} [options.boot_schema_moved]
+* @returns {{action:string, step:object|null, ending:object|null, deadline:number}}
+*   action: 'poll' | 'stalled' | 'needs_restore' | 'run_failed' | 'updated' |
+*   'schema_failed' | 'unconfirmed' | 'rolled_back' | 'deadline';
+*   step: running_run_step's answer when the run is running (its last_state /
+*   phase feed the poller), deadline: the deadline to keep
+*/
+export const health_tick_verdict = function({ version, progress, run, run_state, deadline, now, state, digest=null, boot_schema=null, boot_schema_moved=null }) {
+
+	let step = null
+	let current_deadline = deadline
+	if (version!==null && progress==='running') {
+		step = running_run_step({ run, last_state: run_state, deadline, now })
+		current_deadline = step.deadline
+		if (step.action==='poll' || step.action==='stalled') {
+			return { action: step.action, step, ending: null, deadline: current_deadline }
+		}
+		// 'settle': a terminal state this client does not know — the version
+		// verdict below reads it
+	}
+	const verdict = (action, ending=null) => ({ action, step, ending, deadline: current_deadline })
+	if (version!==null && progress==='needs_restore') {
+		return verdict('needs_restore')
+	}
+	if (version!==null && progress==='failed') {
+		return verdict('run_failed')
+	}
+	if (version!==null && progress!=='rolling_back') {
+		const ending = resolve_health_outcome(state, version, digest, boot_schema, boot_schema_moved)
+		if (ending.outcome==='updated' || ending.outcome==='needs_restore' || ending.outcome==='schema_failed') {
+			return verdict(ending.outcome, ending)
+		}
+		// nothing to compare against (panel resumed with no tokens): a rollback
+		// the panel cannot see is as false as a success
+		if (!state.expected_version && !state.expected_digest) {
+			return verdict('unconfirmed', ending)
+		}
+		return verdict('rolled_back', ending)
+	}
+	if (now >= current_deadline) {
+		return verdict('deadline')
+	}
+	return verdict('poll')
+}//end health_tick_verdict
+
+
+
 // @license-end

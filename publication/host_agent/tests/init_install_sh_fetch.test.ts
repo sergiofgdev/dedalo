@@ -24,6 +24,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { rerunLineOf } from './support/install_sh_main';
 
 const INSTALL_SH = join(import.meta.dir, '..', 'deploy', 'install.sh');
 const TEXT = readFileSync(INSTALL_SH, 'utf8');
@@ -170,20 +171,37 @@ describe('install.sh: every download has a connect and a total deadline', () => 
 		expect(MAIN_FETCHES[1]).toMatch(/SHASUMS256\.txt" "\$SUMS" \d+ "\$BUN_SUMS_MAX_S"$/);
 	});
 
-	test("2a. a body that stalls: each of main's fetches dies at its total deadline", async () => {
+	test("2a. a body that stalls: each of main's fetches dies at its total deadline, then main's own re-run line", async () => {
 		expect(MAIN_FETCHES).toHaveLength(2); // anti-vacuity: the loop below runs main's two fetches
+		// the re-run command as MAIN builds it (its own capture line, on an operator's words)
+		const capture = MAIN.split('\n')
+			.map((line) => line.trim())
+			.find((line) => line.startsWith('RERUN_TEXT=$(rerun_text '));
+		expect(capture, 'main captures no RERUN_TEXT').toBeDefined();
+		const words = 'set -- museo --offline /root/bun.zip -- --dry-run';
+		const expected = rerunLineOf(realpathSync(process.cwd()), INSTALL_SH, [
+			'museo',
+			'--offline',
+			'/root/bun.zip',
+			'--',
+			'--dry-run',
+		]);
 		for (const statement of MAIN_FETCHES) {
-			const result = await run(mainStatement(statement, `https://127.0.0.1:${tls.port}/stall`), {
-				connect: 5,
-				zip: 2,
-				sums: 2,
-			});
+			const result = await run(
+				`${words}\n${capture}\n${mainStatement(statement, `https://127.0.0.1:${tls.port}/stall`)}`,
+				{
+					connect: 5,
+					zip: 2,
+					sums: 2,
+				},
+			);
 			expect(
 				result.hung,
 				`still downloading after ${HANG_MS} ms from a stalled body — no total deadline:\n${statement}`,
 			).toBe(false);
 			expect(result.code, result.err).toBe(3);
 			expect(result.err).toContain('timed out');
+			expect(result.err.trimEnd().split('\n').at(-1)).toBe(expected);
 		}
 	}, 60_000);
 
@@ -232,6 +250,23 @@ describe('install.sh: every download has a connect and a total deadline', () => 
 		);
 		expect(missing.code).toBe(3);
 		expect(missing.err).toContain('failed (curl exit 22)');
+	}, 30_000);
+
+	test('3c. either failure ends with the command that runs install.sh again (C11 S4b F6)', async () => {
+		const rerun = "cd /root && sh install.sh museo --source '/src dir' -- --dry-run";
+		const failures = [
+			[`https://127.0.0.1:${tls.port}/stall/x.zip`, 1, 'timed out'],
+			[`https://127.0.0.1:${tls.port}/missing/x.zip`, 5, 'failed (curl exit 22)'],
+		] as const;
+		for (const [url, seconds, said] of failures) {
+			const result = await run(
+				`RERUN_TEXT="${rerun.replace(/"/g, '\\"')}"; fetch_https '${url}' '${join(scratch, 'c')}' 1000000 ${seconds}`,
+				{ connect: 5, zip: 5, sums: 5 },
+			);
+			expect(result.code).toBe(3);
+			expect(result.err).toContain(said);
+			expect(result.err.trimEnd().split('\n').at(-1)).toBe(`then re-run: ${rerun}`);
+		}
 	}, 30_000);
 
 	test('4. the production deadlines are positive and ordered', () => {

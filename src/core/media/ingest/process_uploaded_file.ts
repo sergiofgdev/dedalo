@@ -23,7 +23,6 @@
 
 import { existsSync } from 'node:fs';
 import {
-	assertAllowedExtension,
 	assertIngestableQuality,
 	assertNormalizedExtensionForTier,
 	hasPosterframe,
@@ -34,7 +33,7 @@ import { DedaloError } from '../../errors/dedalo_error.ts';
 import { currentDataLang } from '../../resolve/request_lang.ts';
 // The av encoder lives in ../av_versions.ts — ONE encoder for ingest and for the
 // media-versions tool's per-quality build (see that module's header).
-import { avIngestTarget, submitAvTranscode } from '../av_versions.ts';
+import { avIngestTarget, probeAvSource, submitAvTranscode } from '../av_versions.ts';
 import { fileFingerprint, stillSameFile } from '../file_fingerprint.ts';
 import { moveToDeleted } from '../file_ops.ts';
 import { type FileInfoEntry, scanContextFromItem, scanFilesInfo } from '../files_info.ts';
@@ -61,7 +60,7 @@ import {
 } from '../processing.ts';
 import { regenerateMissingDerivatives } from '../repair.ts';
 import { readStoredMediaItems } from '../tool_support.ts';
-import { type AddFileInput, addFile, stagingDir } from './add_file.ts';
+import { type AddFileInput, addFile, stagedFileExtension, stagingDir } from './add_file.ts';
 import { writeMediaCompanions } from './companion_writes.ts';
 import { fireMediaIngestEvent } from './ingest_event.ts';
 import { type PdfTranscriptionOutcome, transcribePdf } from './pdf_transcription.ts';
@@ -237,6 +236,30 @@ export interface IngestResult {
  * best master; any other tier parks the upload and builds only what is missing
  * around it — see isMasterTier.
  */
+/**
+ * MINT the posterframe + thumb off the master already on disk. Returns non-fatal
+ * messages only — the upload stands, the record is honestly pictureless.
+ */
+async function mintPosterframe(
+	spec: MediaTypeSpec,
+	identity: MediaIdentity,
+	pathOpts: MediaPathOptions,
+	sourcePath: string,
+): Promise<string[]> {
+	try {
+		// AUDIO-ONLY is a complete upload, not a failure: there is no picture to
+		// mint, so nothing is reported (an MP3 interview is a normal av master).
+		if ((await probeAvSource(sourcePath)).hasVideo) {
+			const { rebuildThumb } = await import('../thumb.ts');
+			await rebuildThumb({ spec, identity, pathOpts });
+		}
+		return [];
+	} catch (error) {
+		// An unreadable source, or one ffmpeg cannot read a frame from: the reason travels.
+		return [`posterframe of ${buildMediaIdentifier(identity)}: ${(error as Error).message}`];
+	}
+}
+
 /**
  * RETIRE the posterframe and the thumb that depict a master this record no longer
  * holds — the invalidation half of the thumb rule (thumb.ts), for the two models
@@ -516,7 +539,11 @@ export async function processUploadedFile(input: IngestInput): Promise<IngestRes
 	// canonical file.
 	if (quality !== undefined) {
 		assertIngestableQuality(spec, quality);
-		assertNormalizedExtensionForTier(spec, quality, assertAllowedExtension(spec, input.extension));
+		assertNormalizedExtensionForTier(
+			spec,
+			quality,
+			stagedFileExtension(spec, input.tmpName, input.extension),
+		);
 	}
 	// THE LAST PRE-MOVE REFUSAL (A1-01): an av build of this component is live.
 	// From here the claim occupies the whole component (one build per
@@ -847,16 +874,9 @@ async function ingestStaged(
 		// upload milliseconds and does not depend on the transcode at all.
 		if (isMaster) {
 			derivativeErrors.push(...retireStalePosterframeAndThumb(spec, identity, pathOpts));
-			try {
-				const { rebuildThumb } = await import('../thumb.ts');
-				await rebuildThumb({ spec, identity, pathOpts });
-			} catch (error) {
-				// Audio-only, or a source ffmpeg cannot read a frame from: the upload
-				// stands, the record is honestly pictureless, and the reason travels.
-				derivativeErrors.push(
-					`posterframe of ${buildMediaIdentifier(identity)}: ${(error as Error).message}`,
-				);
-			}
+			derivativeErrors.push(
+				...(await mintPosterframe(spec, identity, pathOpts, added.originalFilePath)),
+			);
 		}
 	}
 

@@ -49,6 +49,7 @@ import '../src/core/components/registry.ts';
 import { runRestoreDoor } from '../src/core/area_maintenance/restore_door.ts';
 import { DedaloError } from '../src/core/errors/dedalo_error.ts';
 import { connFromConfig } from '../src/core/install/pg_exec.ts';
+import { restoreSuccessLines } from './lib/restore_report.ts';
 
 function usage(message?: string): never {
 	if (message !== undefined) console.error(`error: ${message}\n`);
@@ -111,46 +112,7 @@ async function main(): Promise<number> {
 	if (json) {
 		console.log(JSON.stringify(report, null, 2));
 	} else {
-		console.log(
-			`restored '${report.target}' from ${report.artifact.filePath} (${report.artifact.size} bytes, ${report.artifact.reason})${
-				report.mode === 'rehearsal'
-					? ` — REHEARSAL (the configured database is '${report.configured_database}')`
-					: ''
-			}`,
-		);
-		console.log(`pg_restore: ${report.pg_restore.duration_ms} ms, one transaction, exit 0`);
-		console.log(
-			report.previous === null
-				? report.previous_dropped
-					? 'previous database: dropped (--drop-previous)'
-					: 'previous database: none (the target did not exist)'
-				: `previous database kept as '${report.previous}' — a full second copy; drop it when the restore is accepted`,
-		);
-		if (report.reconcile === null) {
-			console.log(
-				'reconcile plan: NOT RUN and maintenance mode NOT stamped — a rehearsal of another database; both belong to the configured one (read the row counts in the target)',
-			);
-		}
-		for (const step of report.reconcile?.steps ?? []) {
-			const verdict =
-				step.error !== null
-					? `FAILED ${step.error}`
-					: `drift ${step.report?.drift ?? 0}, applied ${step.report?.applied ?? 0}`;
-			console.log(
-				`reconcile ${step.name.padEnd(18)} ${step.apply ? 'APPLY  ' : 'DRY-RUN'} ${verdict}`,
-			);
-		}
-		if (report.reconcile !== null && report.reconcile.held.length > 0)
-			console.log(
-				`HELD for your decision: ${report.reconcile.held.join(', ')} (bun scripts/reconcile.ts run <name> --apply)`,
-			);
-		if (report.reconcile !== null && report.reconcile.failed.length > 0)
-			console.log(`reconcile steps that threw: ${report.reconcile.failed.join(', ')}`);
-		console.log(`journal: ${report.journal_path}`);
-		if (report.maintenance_mode_stamped)
-			console.log(
-				'maintenance mode is ON (ts_state.json) — lift it from the maintenance area once the report is read',
-			);
+		for (const line of restoreSuccessLines(report)) console.log(line);
 	}
 	if (report.reconcile === null) return 0;
 	return report.reconcile.held.length === 0 && report.reconcile.failed.length === 0 ? 0 : 2;

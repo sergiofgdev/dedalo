@@ -347,3 +347,62 @@
 follows exactly one http → https upgrade of the same URL, so a verdict's `detail` may be
 non-null on `ok` and a refused redirect's `detail` names its target. Entry:
 `WC-2026-11-25-publication-host-public-url-http-upgrade`.
+
+## Addendum 2026-11-29 — `pair_command`: the pair command, filled in (C5 S2 F10)
+
+The widget value gains `pair_command` (string, or `null` for a user who is not root: it names
+paths of the server): `cd <checkout> && sudo -u <the account that runs Dédalo> <the running
+Bun, full path> run dedalo:pair-publication-host`, built by
+`src/core/publication_host/pair_command.ts` from what the process knows of itself (a uid with
+no name is sudo's `'#<uid>'`). The `publication_hosts_none` label now carries the placeholder
+`${command}` (master and every catalog), which the client fills with it; with no
+`pair_command` the note names the command without a line to paste. The unknown-host refusal
+and the agent client's re-pair log lines print the same filled command. Supersedes the
+2026-10-05 bullet's `sudo -u <engine user> bun run …` spelling: pasted as it was, the shell read
+`<engine user>` as a redirection and a bare `bun` is "command not found" under sudo. Gates:
+`test/unit/publication_host_door_tripwire.test.ts`, the client suite
+`test_publication_hosts.js`.
+
+## Addendum 2026-11-29 — `public_api` on every host row
+
+Each host row gains `public_api` (`{urls, paths_from}` or `null`): every public API address
+`provision init`'s last screen fetches for the host. Shape and gates:
+`WC-2026-11-28-publication-api-docs-from-pairing` (addendum 2026-11-29).
+
+## Addendum 2026-11-30 — the panel explains what it cannot prove (C8 campaign)
+
+- **`public_gate`** gains the detail `not_set_up` (state `unknown`): the last probe ran against
+  a host with no probe files. The recorded `runtime.probe.detail` for it is
+  `host_status.ts PROBE_NOT_SET_UP` (was `probe paths are not set`): the check is optional,
+  what it fetches and proves, how to set it up. `probe_public` then answers `msg` `Not set up.
+  '<host>': …` (never `Warning.`) and gains the extension key `set_up` (boolean, on every
+  answer; `false` only in that case) — First use reads it as its own step state.
+- **`media_web_traversable`** gains the detail `proven_by_public_gate` (state `ok`): a
+  shared-mode row that would read `unknown` `unverified_owner_group` while the row's
+  `public_gate` check is `ok` (a fresh proof). The agent's advisory `problems[]` line for the
+  dark level is reworded (it names the access list and who can tell).
+- **New action `propose_probe({name})`** — ROOT ONLY, door class `read`. `data`: `{host,
+  published, unpublished, examined, capped}` (`published` / `unpublished`: a media path the
+  probe's own validation accepts today, or `null`); `msg`: the sentence for the case. Stores
+  nothing, dials nothing; reads at most `PROBE_PROPOSAL_MAX_ENTRIES` directory entries.
+- **`propose_draft`** proposes `layout: "system"` on one machine whose work system Dédalo's
+  installer set up (`work_web_server.ts workInstallInstance`); `home` otherwise, as before.
+- **`api_lockstep.running`** (boolean, always present): an apply round (a push) is running in
+  this process now. `push_apis`' bounded `running: true` answer no longer tells the operator to
+  reload: the client (`push_wait.js`) re-reads the value every 5 s until `running` is `false`
+  (bounded at 30 min) and shows, in place, what the round recorded for the host(s) — First
+  use's probe step runs only after it. A first push of a release takes minutes by nature
+  (measured 2026-11-30 on Ubuntu 24.04: 82 s building and packing the v2 dependencies on the
+  work system, 67.6 s for the agent to unpack some 40 000 files; the scratch boot itself under
+  a second).
+- New labels (master + every catalog): `publication_hosts_draft_layout_help`,
+  `publication_hosts_qualities_help`, `publication_hosts_probe_published_help`,
+  `publication_hosts_probe_unpublished_help`, `publication_hosts_propose_probe`, and the
+  state-keyed notes `publication_hosts_note_public_gate_unknown`,
+  `publication_hosts_note_media_web_traversable_unknown`.
+
+Gates: `test/unit/publication_host_probe_native.test.ts`,
+`publication_host_widget_native.test.ts`, `publication_host_work_web_server_native.test.ts`,
+`publication_hosts_client_labels.test.ts`, `publication_host_push_wait_client.test.ts`,
+`publication_host_api_reconcile.test.ts`, the agent's `tests/media_probe.test.ts`, the client
+suites `test_publication_hosts.js` / `test_publication_host_setup.js`.

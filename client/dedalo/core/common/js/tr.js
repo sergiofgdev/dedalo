@@ -4,6 +4,48 @@
 
 
 
+import {mark_regexp, mark_shape} from './tr_mark_scan.js'
+
+
+
+/**
+* MARK_SHAPES
+* The linear-scanner shape of every mark whose regex ends in the lazy
+* `-data:(.*?):data` payload (O(n²) on unterminated openers — a stored hostile
+* text_area froze the tab). Each shape reproduces its regex below exactly;
+* gate: test/client/js/test_tr_mark_scan.js (the verbatim regexes are its oracle).
+*/
+const MARK_SHAPES = Object.freeze({
+	'index'        : mark_shape({type:'index', slash:'optional', tail:'group', layout:'bare_group'}),
+	'indexIn'      : mark_shape({type:'index', slash:'none', tail:'group', layout:'wrapped_group'}),
+	'indexOut'     : mark_shape({type:'index', slash:'required', tail:'group', layout:'wrapped_group'}),
+	'reference'    : mark_shape({type:'reference', slash:'optional', tail:'group', layout:'bare_group'}),
+	'referenceIn'  : mark_shape({type:'reference', slash:'none', tail:'group', layout:'wrapped_group'}),
+	'referenceOut' : mark_shape({type:'reference', slash:'required', tail:'group', layout:'wrapped_group'}),
+	'svg'          : mark_shape({type:'svg', slash:'none', tail:'label_optional', layout:'wrapped_label'}),
+	'draw'         : mark_shape({type:'draw', slash:'none', tail:'label_optional', layout:'wrapped_label'}),
+	'geo'          : mark_shape({type:'geo', slash:'none', tail:'label_optional', layout:'wrapped_label'}),
+	'geo_full'     : mark_shape({type:'geo', slash:'none', tail:'label_optional', layout:'full_label'}),
+	'page'         : mark_shape({type:'page', slash:'none', tail:'group', layout:'wrapped_group'}),
+	'person'       : mark_shape({type:'person', slash:'none', id_min:0, tail:'label_required', layout:'wrapped_person'}),
+	'person_tag'   : mark_shape({type:'person', slash:'none', tail:'label_required', layout:'bare_person'}),
+	'note'         : mark_shape({type:'note', slash:'none', tail:'label_optional', layout:'wrapped_label'}),
+	'lang'         : mark_shape({type:'lang', slash:'none', tail:'label_optional', layout:'wrapped_label'}),
+})
+
+
+
+/**
+* LINEAR
+* The verbatim regex (same source/flags) whose matcher is the linear scanner.
+* @param {string} mark - MARK_SHAPES key
+* @param {RegExp} regex - the verbatim grammar
+* @returns {RegExp} mark_regexp
+*/
+const linear = (mark, regex) => new mark_regexp(regex, undefined, MARK_SHAPES[mark])
+
+
+
 /**
 * TR
 * Client-side counterpart of the PHP `TR` class: manages inline markup tags
@@ -90,6 +132,8 @@ export const tr = {
 	*   'page'            — PDF page reference tag
 	*   'person'          — transcription speaker tag (note: group 5 = label,
 	*                       not group 6, because the optional outer group is absent)
+	*   'person_tag'      — strict speaker tag (id 1-6 digits): g1 state, g2 id,
+	*                       g3 label, g4 data (tool_transcription assign_speakers)
 	*   'note'            — transcription annotation tag
 	*   'lang'            — transcription language-change tag
 	*   'p'               — bare `<p>` / `</p>` HTML elements
@@ -134,68 +178,73 @@ export const tr = {
 
 			// INDEX
 			case 'index' :
-				reg_ex = /\[\/{0,1}(index)-([a-z])-([0-9]{1,6})(-([^-]{0,22})-data:(.*?):data)?\]/g;
+				reg_ex = linear('index', /\[\/{0,1}(index)-([a-z])-([0-9]{1,6})(-([^-]{0,22})-data:(.*?):data)?\]/g);
 				break;
 
 			case 'indexIn' :
-				reg_ex = /(\[(index)-([a-z])-([0-9]{1,6})(-([^-]{0,22})-data:(.*?):data)?\])/g;
+				reg_ex = linear('indexIn', /(\[(index)-([a-z])-([0-9]{1,6})(-([^-]{0,22})-data:(.*?):data)?\])/g);
 				break;
 
 			case 'indexOut':
-				reg_ex = /(\[\/(index)-([a-z])-([0-9]{1,6})(-([^-]{0,22})-data:(.*?):data)?\])/g;
+				reg_ex = linear('indexOut', /(\[\/(index)-([a-z])-([0-9]{1,6})(-([^-]{0,22})-data:(.*?):data)?\])/g);
 				break;
 
 			// REFERENCE
 			case 'reference' :
-				reg_ex = /\[\/{0,1}(reference)-([a-z])-([0-9]{1,6})(-([^-]{0,22})-data:(.*?):data)?\]/g;
+				reg_ex = linear('reference', /\[\/{0,1}(reference)-([a-z])-([0-9]{1,6})(-([^-]{0,22})-data:(.*?):data)?\]/g);
 				break;
 
 			case 'referenceIn' :
-				reg_ex = /(\[(reference)-([a-z])-([0-9]{1,6})(-([^-]{0,22})-data:(.*?):data)?\])/g;
+				reg_ex = linear('referenceIn', /(\[(reference)-([a-z])-([0-9]{1,6})(-([^-]{0,22})-data:(.*?):data)?\])/g);
 				break;
 
 			case 'referenceOut' :
-				reg_ex = /(\[\/(reference)-([a-z])-([0-9]{1,6})(-([^-]{0,22})-data:(.*?):data)?\])/g;
+				reg_ex = linear('referenceOut', /(\[\/(reference)-([a-z])-([0-9]{1,6})(-([^-]{0,22})-data:(.*?):data)?\])/g);
 				break;
 
 			// SVG (From now 18-05-2018 v4.9.0, will be used to manage tags from the component component_svg)
 			case 'svg' :
-				reg_ex = /(\[(svg)-([a-z])-([0-9]{1,6})(-([^-]{0,22}))?-data:(.*?):data\])/g;
+				reg_ex = linear('svg', /(\[(svg)-([a-z])-([0-9]{1,6})(-([^-]{0,22}))?-data:(.*?):data\])/g);
 				break;
 
 			// DRAW (Old svg renamed 18-05-2018. Pre 4.9.0 . Until 01-02-2024 manage images over draws js paper data. now only layer id is referred)
 			case 'draw' :
-				reg_ex = /(\[(draw)-([a-z])-([0-9]{1,6})(-([^-]{0,22}))?-data:(.*?):data\])/g;
+				reg_ex = linear('draw', /(\[(draw)-([a-z])-([0-9]{1,6})(-([^-]{0,22}))?-data:(.*?):data\])/g);
 				break;
 
 			// GEO
 			case 'geo' :
-				reg_ex = /(\[(geo)-([a-z])-([0-9]{1,6})(-([^-]{0,22}))?-data:(.*?):data\])/g;
+				reg_ex = linear('geo', /(\[(geo)-([a-z])-([0-9]{1,6})(-([^-]{0,22}))?-data:(.*?):data\])/g);
 				break;
 
 			// GEO_FULL . Select complete tag
 			case 'geo_full' :
-				reg_ex = /(\[geo-[a-z]-[0-9]{1,6}(-[^-]{0,22})?-data:(.*?):data\])/g;
+				reg_ex = linear('geo_full', /(\[geo-[a-z]-[0-9]{1,6}(-[^-]{0,22})?-data:(.*?):data\])/g);
 				break;
 
 			// PAGE (pdf) [page-n-1--1-data:[1]:data]
 			case 'page' :
-				reg_ex = /(\[(page)-([a-z])-([0-9]{1,6})(-([^-]{0,22})-data:(.*?):data)?\])/g;
+				reg_ex = linear('page', /(\[(page)-([a-z])-([0-9]{1,6})(-([^-]{0,22})-data:(.*?):data)?\])/g);
 				break;
 
 			// PERSON (transcription spoken person) like [person-a-number-data:{"section_tipo":"dd15","section_id":"5"}:data]
 			case 'person' :
-				reg_ex = /(\[(person)-([a-z])-([0-9]{0,6})-([^-]{0,22})-data:(.*?):data\])/g;
+				reg_ex = linear('person', /(\[(person)-([a-z])-([0-9]{0,6})-([^-]{0,22})-data:(.*?):data\])/g);
+				break;
+
+			// PERSON_TAG (strict: id 1-6 digits; groups state/id/label/data) — tool_transcription assign_speakers
+			case 'person_tag' :
+				reg_ex = linear('person_tag', /\[person-([a-z])-([0-9]{1,6})-([^-]{0,22}?)-data:(.*?):data\]/g);
 				break;
 
 			// NOTE (transcription annotations) like [note-n-number-data:{"section_tipo":"dd15","section_id":"5"}:data]
 			case 'note' :
-				reg_ex = /(\[(note)-([a-z])-([0-9]{1,6})(-([^-]{0,22}))?-data:(.*?):data\])/g;
+				reg_ex = linear('note', /(\[(note)-([a-z])-([0-9]{1,6})(-([^-]{0,22}))?-data:(.*?):data\])/g);
 				break;
 
 			// LANG (transcription languages) like [lang-n-number-data:"lg-spa":data]
 			case 'lang' :
-				reg_ex = /(\[(lang)-([a-z])-([0-9]{1,6})(-([^-]{0,22}))?-data:(.*?):data\])/g;
+				reg_ex = linear('lang', /(\[(lang)-([a-z])-([0-9]{1,6})(-([^-]{0,22}))?-data:(.*?):data\])/g);
 				break;
 
 			// OTHERS
@@ -317,87 +366,111 @@ export const tr = {
 		// a11y (WCAG 1.1.1): every badge <img> carries alt = its tag token (the
 		// already-escaped id) — the text the badge draws, read out instead of a URL.
 
+		// ONE PASS OVER THE ORIGINAL TEXT (RCX-177, the client twin of RCX-041):
+		// every family's pattern is tried, in this precedence order, ANCHORED at
+		// each `[` of the source; the first match is replaced and the scan resumes
+		// after it. One replace pass per family over the previous pass's OUTPUT let
+		// a later family's head hidden in an earlier family's data capture match
+		// INSIDE the data-data attribute already built and close its quotes — an
+		// injected attribute (onload=…) the save sanitizer never sees.
+		const families = [
 		// INDEX IN. captures: 2=type, 3=state, 4=tag_id, 6=label, 7=data
-			const pattern_indexIn = tr.get_mark_pattern('indexIn');
-			text = text.replace(pattern_indexIn, (_m, _g1, g2, g3, g4, _g5, g6, g7) => {
+			[tr.get_mark_pattern('indexIn'), (_m, _g1, g2, g3, g4, _g5, g6, g7) => {
 				const id = `[${esc(g2)}-${esc(g3)}-${esc(g4)}-${esc(g6)}]`
 				return `<img id="${id}" alt="${id}" src="${badge_src(id)}" width="34" height="15" loading="lazy" class="index" data-type="indexIn" data-tag_id="${esc(g4)}" data-state="${esc(g3)}" data-label="${esc(g6)}" data-data="${esc(g7)}">`
-			});
+			}],
 
 		// INDEX OUT
-			const pattern_indexOut = tr.get_mark_pattern('indexOut');
-			text = text.replace(pattern_indexOut, (_m, _g1, g2, g3, g4, _g5, g6, g7) => {
+			[tr.get_mark_pattern('indexOut'), (_m, _g1, g2, g3, g4, _g5, g6, g7) => {
 				const id = `[/${esc(g2)}-${esc(g3)}-${esc(g4)}-${esc(g6)}]`
 				return `<img id="${id}" alt="${id}" src="${badge_src(id)}" width="34" height="15" loading="lazy" class="index" data-type="indexOut" data-tag_id="${esc(g4)}" data-state="${esc(g3)}" data-label="${esc(g6)}" data-data="${esc(g7)}">`
-			});
+			}],
 
 		// REFERENCE IN
-			const pattern_referenceIn = tr.get_mark_pattern('referenceIn');
-			text = text.replace(pattern_referenceIn, (_m, _g1, _g2, g3, g4, _g5, g6, g7) => {
+			[tr.get_mark_pattern('referenceIn'), (_m, _g1, _g2, g3, g4, _g5, g6, g7) => {
 				return `<reference id="reference_${esc(g4)}" class="reference" data-type="reference" data-tag_id="${esc(g4)}" data-state="${esc(g3)}" data-label="${esc(g6)}" data-data="${esc(g7)}">`
-			});
+			}],
 
 		// REFERENCE OUT
-			const pattern_referenceOut = tr.get_mark_pattern('referenceOut');
-			text = text.replace(pattern_referenceOut, "</reference>");
+			[tr.get_mark_pattern('referenceOut'), () => "</reference>"],
 
 		// TC. [TC_00:00:25.091_TC] — captures: 1=full_tag, 2=tc_value (digits/colons only)
-			const pattern_tc = tr.get_mark_pattern('tc');
-			text = text.replace(pattern_tc, (_m, g1, g2) => {
+			[tr.get_mark_pattern('tc'), (_m, g1, g2) => {
 				return `<img id="${esc(g1)}" alt="${esc(g1)}" src="${badge_src(esc(g1))}" width="82" height="15" loading="lazy" class="tc" data-type="tc" data-tag_id="${esc(g1)}" data-state="n" data-label="${esc(g2)}" data-data="${esc(g2)}">`
-			});
+			}],
 
 		// SVG. captures: 2=type, 3=state, 4=tag_id, 6=label, 7=data
-			const pattern_svg = tr.get_mark_pattern('svg');
-			text = text.replace(pattern_svg, (_m, _g1, g2, g3, g4, _g5, g6, g7) => {
+			[tr.get_mark_pattern('svg'), (_m, _g1, g2, g3, g4, _g5, g6, g7) => {
 				const id = `[${esc(g2)}-${esc(g3)}-${esc(g4)}-${esc(g6)}]`
 				return `<img id="${id}" alt="${id}" src="${tag_url}${esc(g7)}" height="15" loading="lazy" class="svg" data-type="svg" data-tag_id="${esc(g4)}" data-state="${esc(g3)}" data-label="${esc(g6)}" data-data="${esc(g7)}">`
-			});
+			}],
 
 		// DRAW
-			const pattern_draw = tr.get_mark_pattern('draw');
-			text = text.replace(pattern_draw, (_m, _g1, g2, g3, g4, _g5, g6, g7) => {
+			[tr.get_mark_pattern('draw'), (_m, _g1, g2, g3, g4, _g5, g6, g7) => {
 				const id = `[${esc(g2)}-${esc(g3)}-${esc(g4)}-${esc(g6)}]`
 				return `<img id="${id}" alt="${id}" src="${badge_src(id)}" height="15" loading="lazy" class="draw" data-type="draw" data-tag_id="${esc(g4)}" data-state="${esc(g3)}" data-label="${esc(g6)}" data-data="${esc(g7)}">`
-			});
+			}],
 
 		// GEO
-			const pattern_geo = tr.get_mark_pattern('geo');
-			text = text.replace(pattern_geo, (_m, _g1, g2, g3, g4, _g5, g6, g7) => {
+			[tr.get_mark_pattern('geo'), (_m, _g1, g2, g3, g4, _g5, g6, g7) => {
 				const id = `[${esc(g2)}-${esc(g3)}-${esc(g4)}-${esc(g6)}]`
 				return `<img id="${id}" alt="${id}" src="${badge_src(id)}" width="38" height="15" loading="lazy" class="geo" data-type="geo" data-tag_id="${esc(g4)}" data-state="${esc(g3)}" data-label="${esc(g6)}" data-data="${esc(g7)}">`
-			});
+			}],
 
 		// PAGE. captures: 2=type, 3=state, 4=tag_id, 5=outer optional, 6=label, 7=data
-			const pattern_page = tr.get_mark_pattern('page');
-			text = text.replace(pattern_page, (_m, _g1, g2, g3, g4, _g5, g6, g7) => {
+			[tr.get_mark_pattern('page'), (_m, _g1, g2, g3, g4, _g5, g6, g7) => {
 				const id = `[${esc(g2)}-${esc(g3)}-${esc(g4)}-${esc(g6)}]`
 				return `<img id="${id}" alt="${id}" src="${badge_src(id)}" width="38" height="15" loading="lazy" class="page" data-type="page" data-tag_id="${esc(g4)}" data-state="${esc(g3)}" data-label="${esc(g6)}" data-data="${esc(g7)}">`
-			});
+			}],
 
 		// PERSON. pattern: /(\[(person)-([a-z])-([0-9]{0,6})-([^-]{0,22})-data:(.*?):data\])/
 		// captures: 1=full, 2=type, 3=state, 4=tag_id, 5=label, 6=data
-			const pattern_person = tr.get_mark_pattern('person');
-			text = text.replace(pattern_person, (_m, _g1, g2, g3, g4, g5, g6) => {
+			[tr.get_mark_pattern('person'), (_m, _g1, g2, g3, g4, g5, g6) => {
 				const id = `[${esc(g2)}-${esc(g3)}-${esc(g4)}-${esc(g5)}]`
 				return `<img id="${id}" alt="${id}" src="${badge_src(id)}" width="72" height="15" loading="lazy" class="person" data-type="person" data-tag_id="${esc(g4)}" data-state="${esc(g3)}" data-label="${esc(g5)}" data-data="${esc(g6)}">`
-			});
+			}],
 
 		// NOTE
-			const pattern_note = tr.get_mark_pattern('note');
-			text = text.replace(pattern_note, (_m, _g1, g2, g3, g4, _g5, g6, g7) => {
+			[tr.get_mark_pattern('note'), (_m, _g1, g2, g3, g4, _g5, g6, g7) => {
 				const id = `[${esc(g2)}-${esc(g3)}-${esc(g4)}-${esc(g6)}]`
 				return `<img id="${id}" alt="${id}" src="${badge_src(id)}" width="22" height="15" loading="lazy" class="note" data-type="note" data-tag_id="${esc(g4)}" data-state="${esc(g3)}" data-label="${esc(g6)}" data-data="${esc(g7)}">`
-			});
+			}],
 
 		// LANG
-			const pattern_lang = tr.get_mark_pattern('lang');
-			text = text.replace(pattern_lang, (_m, _g1, g2, g3, g4, _g5, g6, g7) => {
+			[tr.get_mark_pattern('lang'), (_m, _g1, g2, g3, g4, _g5, g6, g7) => {
 				const id = `[${esc(g2)}-${esc(g3)}-${esc(g4)}-${esc(g6)}]`
 				return `<img id="${id}" alt="${id}" src="${badge_src(id)}" width="50" height="15" loading="lazy" class="lang" data-type="lang" data-tag_id="${esc(g4)}" data-state="${esc(g3)}" data-label="${esc(g6)}" data-data="${esc(g7)}">`
-			});
+			}],
 
-		return text
+		].map(([pattern, render]) => [
+			pattern instanceof mark_regexp
+				? new mark_regexp(pattern.source, 'y', pattern.mark_shape)
+				: new RegExp(pattern.source, 'y'),
+			render
+		])
+
+		let out = ''
+		let kept = 0
+		let at = text.indexOf('[')
+		while (at !== -1) {
+			let end = -1
+			for (const [pattern, render] of families) {
+				pattern.lastIndex = at
+				const match = pattern.exec(text)
+				if (match === null) continue
+				out += text.slice(kept, at) + render(...match)
+				end = at + match[0].length
+				break
+			}
+			if (end === -1) {
+				at = text.indexOf('[', at + 1)
+				continue
+			}
+			kept = end
+			at = text.indexOf('[', end)
+		}
+
+		return out + text.slice(kept)
 	}//end add_tag_img_on_the_fly
 
 

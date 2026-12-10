@@ -32,10 +32,17 @@
  *    existing account may run processes that could swap a path under it).
  *  - THE ROOT-RUN SCRIPTS (backup, watchdog, rollback, alert) copied to
  *    /opt/dedalo/instances/<i>/bin, root:root 0755 (F2). An update of the
- *    instance's code does not refresh them (it runs as the instance): a later
- *    installer run does — told on Done (critique A8).
+ *    instance's code does not refresh them (it runs as the instance): the
+ *    installer's `--refresh-units` verb does, from a verified release (RCD-04,
+ *    refresh_units_verb.ts) — told on Done (critique A8).
+ *  - FAPOLICYD (RHEL, C6 campaign): when the package is installed, ONE named rule file lets the
+ *    runtimes under /opt/dedalo/bun run and open the install folder and /srv/dedalo/<i>, written
+ *    before the first Bun the instance runs (fapolicyd.ts).
  */
 
+import { unitsRefreshClause } from '../../../../config/units_refresh_command.ts';
+import { readBuildInfoOf } from '../../../update/build_stamp.ts';
+import { installerIdentity } from '../../installer_identity.ts';
 import type {
 	ExecCommand,
 	HostCommand,
@@ -49,6 +56,21 @@ import { dropEntry, otherEntries, updateEntry } from '../registry.ts';
 import { bunAssetHashes, sourceText } from '../source.ts';
 import { ROOT_RUN_SCRIPTS } from '../systemd/render.ts';
 import { exec, probe, probeText, ran, remember, verdictOf } from './common.ts';
+import {
+	assertFapolicydFileOurs,
+	assertRuntimeRootOnly,
+	fapolicydCheck,
+	fapolicydCommands,
+	fapolicydRulesFile,
+	hasFapolicyd,
+	undoFapolicyd,
+} from './fapolicyd.ts';
+import {
+	assertNotDowngrade,
+	provenancePath,
+	type ReleaseProvenance,
+	renderProvenance,
+} from './release_provenance.ts';
 
 /** The Bun asset of this host (AVX2 → the regular x64 build, else baseline; arm64). */
 export function bunAsset(ctx: HostPlanCtx): string {
@@ -235,9 +257,24 @@ function releaseCommands(ctx: HostPlanCtx): HostCommand[] {
 	];
 }
 
-/** The root-run scripts, root:root 0755 in the instance's bin dir. */
+/** The release identity of the tree being staged (this process's: the installer installs the tree it runs from). */
+export function stagedReleaseIdentity(): string {
+	return installerIdentity().version;
+}
+
+/** What a stage from `source` IS: the identity plus the build it carries (W8b #10 — the record and the floor read one derivation). */
+export function stagedProvenance(source: string): ReleaseProvenance {
+	const build = readBuildInfoOf(source);
+	return { release: stagedReleaseIdentity(), build_sha: build.sha, build_date: build.build };
+}
+
+/**
+ * The root-run scripts, root:root 0755 in the instance's bin dir — and, LAST,
+ * root's record of the release they came from (RCX-246, release_provenance.ts),
+ * written only once every script is.
+ */
 export function scriptWrites(ctx: HostPlanCtx): HostCommand[] {
-	return ROOT_RUN_SCRIPTS.map((name) => ({
+	const scripts: HostCommand[] = ROOT_RUN_SCRIPTS.map((name) => ({
 		kind: 'write',
 		path: `${ctx.paths.binDir}/${name}`,
 		mode: 0o755,
@@ -246,10 +283,32 @@ export function scriptWrites(ctx: HostPlanCtx): HostCommand[] {
 		content: sourceText(`deploy/${name}`, ctx.source),
 		label: `root-run script ${name}`,
 	}));
+	return [
+		...scripts,
+		{
+			kind: 'write',
+			path: provenancePath(ctx.paths.binDir),
+			mode: 0o644,
+			owner: 'root',
+			group: 'root',
+			content: renderProvenance(stagedProvenance(ctx.source)),
+			label: 'the release the root-run scripts came from (RCX-246)',
+		},
+	];
 }
 
 export function runtimeCommands(ctx: HostPlanCtx): HostCommand[] {
-	return [...bunFetch(ctx), ...bunInstall(ctx), ...releaseCommands(ctx), ...scriptWrites(ctx)];
+	return [...bunFetch(ctx), ...afterFetch(ctx)];
+}
+
+/** Everything after the download: the runtime, fapolicyd's rules (before the first Bun the instance runs), the release, the scripts. */
+function afterFetch(ctx: HostPlanCtx): HostCommand[] {
+	return [
+		...bunInstall(ctx),
+		...fapolicydCommands(ctx),
+		...releaseCommands(ctx),
+		...scriptWrites(ctx),
+	];
 }
 
 /** The zip must hash to its committed .bun-sha256 row — checked BEFORE it is extracted. */
@@ -270,11 +329,15 @@ function assertVerifiedZip(ctx: HostCtx): void {
 async function runRuntime(ctx: HostCtx) {
 	await executeCommands(bunFetch(ctx), ctx);
 	assertVerifiedZip(ctx);
-	await executeCommands([...bunInstall(ctx), ...releaseCommands(ctx), ...scriptWrites(ctx)], ctx);
+	assertFapolicydFileOurs(ctx);
+	assertRuntimeRootOnly(ctx);
+	// RCX-246: never stage the root-run scripts of an OLDER release over a later one
+	assertNotDowngrade(ctx.fs, ctx.paths.binDir, stagedProvenance(ctx.source), false);
+	await executeCommands(afterFetch(ctx), ctx);
 	updateEntry(ctx.fs, ctx.paths, { bun_pin: pinOf(ctx) });
 	return ran(`Bun ${pinOf(ctx)} at ${ctx.paths.bun}; release at ${ctx.paths.tree}`, {
 		told: [
-			`the root-run scripts in ${ctx.paths.binDir} are copies, root-owned: an in-app code update does not refresh them — a release that changes deploy/*.sh says what to do in its release notes`,
+			`the root-run scripts in ${ctx.paths.binDir} are copies, root-owned: an in-app code update does not refresh them — after a release that changes deploy/*.sh, re-stage them as root: ${unitsRefreshClause(ctx.paths.instance)}`,
 		],
 	});
 }
@@ -326,8 +389,9 @@ async function undoRuntime(ctx: HostCtx): Promise<string> {
 		await removeTree(ctx, ctx.paths.releaseDir, 'remove the release hand-over dir');
 	}
 	const bun = await undoBun(ctx);
+	const fapolicyd = await undoFapolicyd(ctx);
 	dropEntry(ctx.fs, ctx.paths);
-	return `scripts and release removed${bun}`;
+	return `scripts and release removed${bun}${fapolicyd}`;
 }
 
 export const host_runtime: HostStepDefinition = {
@@ -356,6 +420,7 @@ export const host_runtime: HostStepDefinition = {
 				[ctx.fs.exists(`${ctx.paths.tree}/package.json`), `${ctx.paths.tree} holds no release`],
 				[ctx.fs.exists(`${ctx.paths.tree}/node_modules`), 'the dependencies are not installed'],
 				...scriptChecks(ctx),
+				...fapolicydCheck(ctx),
 			],
 			`Bun ${pinOf(ctx)}, release and scripts in place`,
 		);
@@ -364,6 +429,7 @@ export const host_runtime: HostStepDefinition = {
 	intent: (ctx) => {
 		ctx.created.bun_dir ||= !ctx.fs.exists(ctx.paths.bunDir);
 		ctx.created.release_dir = true;
+		if (hasFapolicyd(ctx)) ctx.created.fapolicyd_rules ??= fapolicydRulesFile(ctx);
 		for (const write of scriptWrites(ctx))
 			if (write.kind === 'write') remember(ctx.created.scripts, write.path);
 	},

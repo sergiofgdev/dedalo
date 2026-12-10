@@ -128,7 +128,7 @@ import { saveTranscriptionResult } from '../../src/core/tools/transcription_asr.
 import { setComponentsData } from '../../tools/tool_import_files/server/index.ts';
 import { executeRdfImport } from '../../tools/tool_import_rdf/server/rdf_import_execute.ts';
 import { tool as propagateTool } from '../../tools/tool_propagate_component_data/server/index.ts';
-import { toolTimeMachineBulkRevert } from '../../tools/tool_time_machine/server/bulk_revert.ts';
+import { revertBatch } from '../../tools/tool_time_machine/server/bulk_revert.ts';
 import {
 	AUTHZ_3D,
 	AUTHZ_AV,
@@ -160,6 +160,20 @@ import {
 	resolveAuthzIdentities,
 } from '../helpers/authz_door_fixture.ts';
 import { DD128_PROBED } from '../helpers/authz_door_probes.ts';
+import {
+	assertAuthzTreeContrast,
+	currentMoveParent,
+	installAuthzTreeDoorFixture,
+	isTreeColumn,
+	removeAuthzTreeDoorFixture,
+	TREE_ADD_PARENT,
+	TREE_MOVE_PARENTS,
+	TREE_MOVED,
+	TREE_ORDER_PARENT,
+	TREE_SECTION,
+	treeChildrenOf,
+	treePrincipal,
+} from '../helpers/authz_tree_door_fixture.ts';
 import { DB_READY } from '../helpers/db_ready.ts';
 import { READ_DOOR_PROBED } from '../helpers/read_door_probes.ts';
 import { registerSessionCleanup } from '../helpers/session_cleanup.ts';
@@ -553,6 +567,26 @@ function developerKindProbe(spec: GatedToolActionSpec): Probe {
 					spec as ToolActionSpec,
 					{},
 					identity === 'CONTROL' ? superuser : principalOf(identity),
+				),
+			),
+	};
+}
+
+/**
+ * The 'global_admin' kind (owner ruling D5): the global-administrator flag, no
+ * section target. Every non-admin is refused whatever its grants (NO_TOOL holds
+ * every grant, in scope); CONTROL runs as the matrix's global admin (ADMIN_ID0's
+ * principal — a global admin who is NOT the superuser).
+ */
+function globalAdminKindProbe(spec: GatedToolActionSpec): Probe {
+	return {
+		expect: { NO_SECTION: 'refused', NO_TOOL: 'refused', CONTROL: 'served' },
+		run: (identity) =>
+			outcomeOf(() =>
+				assertActionPermission(
+					spec as ToolActionSpec,
+					{},
+					principalOf(identity === 'CONTROL' ? 'ADMIN_ID0' : identity),
 				),
 			),
 	};
@@ -1250,7 +1284,9 @@ function importFilesRoleProbe(): Probe {
  * is built per cell: the superuser re-saves the identity's target under a fresh
  * dd800 id (the manager's OWN dd132 username for DD1725 — level 2 in the
  * profile, 1 by the own-record downgrade; test162 on the scratch record for
- * CONTROL), then the identity reverts it through the REAL handler. A refused
+ * CONTROL), then the identity reverts it through `revertBatch` — the engine
+ * BELOW the administrator rule (owner ruling D5; the door's own cell is
+ * bulkRevertDoorProbe), which a non-admin reaches only there. A refused
  * unit is SKIPPED `out_of_scope` and never written; the run and revert dd800
  * records are swept.
  */
@@ -1282,7 +1318,7 @@ function bulkRevertProbe(): Probe {
 			});
 			if (!saved.ok) throw new Error(`bulk revert probe: the run save failed (${saved.message})`);
 			try {
-				const response = (await toolTimeMachineBulkRevert({
+				const response = (await revertBatch({
 					principal,
 					userId: principal.userId,
 					options: { bulk_process_id: runId, section_tipo: target.section_tipo },
@@ -1310,6 +1346,87 @@ function bulkRevertProbe(): Probe {
 			}
 		},
 	};
+}
+
+/**
+ * THE BULK REVERT DOOR ITSELF (owner ruling D5, RCX-300/RCX-298): reverting a
+ * batch is administrator-only, decided as the handler's FIRST statement —
+ * before the revert claim, the run load and the dd800 mint. Every non-admin is
+ * refused `perm.denied` whatever its grants (NO_TOOL holds every grant, in
+ * scope); CONTROL runs as the matrix's GLOBAL ADMIN (ADMIN_ID0's principal, not
+ * the superuser) and is admitted. A run of one root save on the scratch record
+ * is built per cell, so an admitted call has real work; both dd800 records are
+ * swept. The refusal must leave no revert dd800 behind. BOTH LAYERS are asked
+ * on their own — the declarative kind dispatch runs, and the handler's own
+ * assertion (defense in depth) — and must agree: a layer that admits where the
+ * other refuses throws, so removing either one is red.
+ */
+function bulkRevertDoorProbe(spec: ToolActionSpec): Probe {
+	const handler = spec.handler;
+	return {
+		expect: { NO_SECTION: 'refused', NO_TOOL: 'refused', CONTROL: 'served' },
+		run: async (identity) => {
+			const principal = principalOf(identity === 'CONTROL' ? 'ADMIN_ID0' : identity);
+			const runId = await createSectionRecord('dd800', -1);
+			disposable.push({ sectionTipo: 'dd800', sectionId: runId });
+			const saved = await saveComponentData({
+				componentTipo: AUTHZ_TEXT_2,
+				sectionTipo: AUTHZ_SECTION,
+				sectionId: recordId,
+				lang: 'lg-nolan',
+				changedData: [
+					{
+						action: 'set_data',
+						key: null,
+						value: [{ id: 1, lang: 'lg-nolan', value: `zzauthz_door_${crypto.randomUUID()}` }],
+					} as never,
+				],
+				userId: -1,
+				bulkProcessId: runId,
+			});
+			if (!saved.ok)
+				throw new Error(`bulk revert door probe: the run save failed (${saved.message})`);
+			const declared = await outcomeOf(() => assertActionPermission(spec, {}, principal));
+			const before = await countDd800();
+			const handled = await outcomeOf(async () => {
+				try {
+					const response = (await handler({
+						principal,
+						userId: principal.userId,
+						options: { bulk_process_id: runId },
+						background: false,
+					} as unknown as ToolActionContext)) as { data?: { bulk_process_id?: number } };
+					const revertId = response.data?.bulk_process_id;
+					if (typeof revertId === 'number') {
+						disposable.push({ sectionTipo: 'dd800', sectionId: revertId });
+					}
+				} catch (error) {
+					if ((await countDd800()) !== before) {
+						throw new Error('bulk revert door: a refused call minted a dd800 revert run');
+					}
+					throw error;
+				}
+			});
+			if (declared.verdict !== handled.verdict) {
+				throw new Error(
+					`bulk revert door × ${identity}: the declared kind ${declared.verdict}, the handler ${handled.verdict} — both layers must hold`,
+				);
+			}
+			return handled;
+		},
+	};
+}
+
+/** dd800 rows right now (a refused bulk revert must mint none). */
+async function countDd800(): Promise<number> {
+	const { sql } = await import('../../src/core/db/postgres.ts');
+	const { getMatrixTableFromTipo } = await import('../../src/core/ontology/resolver.ts');
+	const table = await getMatrixTableFromTipo('dd800');
+	if (table === null) throw new Error('countDd800: dd800 resolves no matrix table');
+	const rows = (await sql.unsafe(
+		`SELECT count(*)::int AS n FROM ${table} WHERE section_tipo = 'dd800'`,
+	)) as { n: number }[];
+	return rows[0]?.n ?? 0;
 }
 
 /**
@@ -2064,6 +2181,130 @@ function agentProbe(action: string, options: Record<string, unknown>): Probe {
 	};
 }
 
+// --- the dd_ts_api tree doors (RCD-20/21 residual) --------------------------------
+
+/**
+ * THE THREE TREE WRITES, driven through the REAL dispatch (CSRF, the handler,
+ * ts_api's own gates) on the zzatd tree (test/helpers/authz_tree_door_fixture.ts),
+ * each column played by its tree identity (ADMIN_ID0: the superuser).
+ * A REFUSAL MUST BE THE RIGHT ONE: each refused cell pins the registry code it
+ * must answer — any other answer (a different refusal, a past-the-door error, a
+ * success) is reported as `served` with what came back. A CONTROL must COMPLETE
+ * (200 + ok), never merely pass the door.
+ */
+type TreeCodes = Partial<Record<IdentityKey, string>>;
+
+function treeCellOutcome(
+	result: { status: number; body?: { ok?: boolean; error?: { code?: string } } },
+	want: string | undefined,
+): Outcome {
+	const code = result.body?.error?.code;
+	const completed = result.status === 200 && result.body?.ok !== false && code === undefined;
+	if (want === undefined) {
+		return completed
+			? { verdict: 'served', detail: 'completed' }
+			: { verdict: 'refused', detail: `the CONTROL did not complete: ${code ?? result.status}` };
+	}
+	if (code === want) return { verdict: 'refused', detail: code, code, opaque: true };
+	return { verdict: 'served', detail: `wanted ${want}, got ${completed ? 'success' : code}` };
+}
+
+function treePrincipalFor(identity: IdentityKey): Principal {
+	// The matrix's dd128 admin holds no zzatd grant (a global admin is not a grant
+	// bypass): the superuser plays the global admin, whose every grant is 2 — so
+	// only the non-positive-id rule can refuse it (a regressed door writes -1 on
+	// the scratch section, swept with it).
+	if (identity === 'ADMIN_ID0') return superuser;
+	if (!isTreeColumn(identity)) throw new Error(`no tree identity plays ${identity}`);
+	return treePrincipal(identity);
+}
+
+function treeProbe(
+	action: string,
+	codes: TreeCodes,
+	source: (identity: IdentityKey) => Promise<Record<string, unknown>>,
+): Probe {
+	const refused = Object.fromEntries(
+		Object.keys(codes).map((identity) => [identity, 'refused' as Verdict]),
+	) as Partial<Record<IdentityKey, Verdict>>;
+	return {
+		expect: { ...refused, CONTROL: 'served' },
+		run: async (identity) => {
+			const rqo = { action, dd_api: 'dd_ts_api', source: await source(identity) } as unknown as Rqo;
+			const result = await dispatchRqo(rqo, dispatchContext(treePrincipalFor(identity)) as never);
+			return treeCellOutcome(result as never, codes[identity]);
+		},
+	};
+}
+
+/** The tree-section level (2), the scope, and the non-positive id each door asks. */
+const TREE_WRITE_CODES: TreeCodes = {
+	NO_SECTION: 'perm.denied',
+	READ_ONLY: 'perm.denied',
+	OUT_OF_SCOPE: 'perm.out_of_scope',
+	ADMIN_ID0: 'perm.out_of_scope',
+};
+
+function treeDoorProbes(): Map<string, Probe> {
+	return new Map([
+		// add_child BIRTHS a record: the create predicate (section 2 AND button_new 2 —
+		// NO_COMPONENT holds the button at 0), then the parent must be a live node
+		// (ADMIN_ID0's -1 is none: nothing minted). The parent is not written, so
+		// its record scope is not this door's question (no OUT_OF_SCOPE column) —
+		// the parent-link ruling: the section grant binds where a term may be
+		// attached, never the parent RECORD's scope (WC-2026-11-28-update-parent-authz
+		// "Not gated, deliberately"; relations/parent_link_rule.ts THE GRANT).
+		[
+			'dd_ts_api:add_child',
+			treeProbe(
+				'add_child',
+				{
+					NO_SECTION: 'perm.denied',
+					NO_COMPONENT: 'perm.denied',
+					READ_ONLY: 'perm.denied',
+					ADMIN_ID0: 'resource.not_found',
+				},
+				async (identity) => ({
+					section_tipo: TREE_SECTION,
+					section_id: identity === 'ADMIN_ID0' ? -1 : TREE_ADD_PARENT,
+				}),
+			),
+		],
+		// save_order rewrites the order ON EACH CHILD: level 2 on every child section
+		// and every child record in scope (RCD-20). The list is the parent's CURRENT
+		// children (complete-list rule); ADMIN_ID0 appends a non-positive id.
+		[
+			'dd_ts_api:save_order',
+			treeProbe('save_order', TREE_WRITE_CODES, async (identity) => ({
+				section_tipo: TREE_SECTION,
+				parent_section_tipo: TREE_SECTION,
+				parent_section_id: TREE_ORDER_PARENT,
+				ar_locators: [
+					...(await treeChildrenOf(TREE_ORDER_PARENT)),
+					...(identity === 'ADMIN_ID0' ? [{ section_tipo: TREE_SECTION, section_id: -1 }] : []),
+				],
+			})),
+		],
+		// update_parent_data moves the term: level 2 on its section and on the new
+		// parent's, the moved RECORD in scope (RCD-21). The CONTROL moves it to the
+		// OTHER parent each time (idempotent across runs); ADMIN_ID0 moves id -1.
+		[
+			'dd_ts_api:update_parent_data',
+			treeProbe('update_parent_data', TREE_WRITE_CODES, async (identity) => {
+				const from = await currentMoveParent();
+				return {
+					section_tipo: TREE_SECTION,
+					section_id: identity === 'ADMIN_ID0' ? -1 : TREE_MOVED,
+					old_parent_section_tipo: TREE_SECTION,
+					old_parent_section_id: from,
+					new_parent_section_tipo: TREE_SECTION,
+					new_parent_section_id: TREE_MOVE_PARENTS.find((parent) => parent !== from),
+				};
+			}),
+		],
+	]);
+}
+
 // --- the census ------------------------------------------------------------------
 
 const MEDIA_CLASSES = {
@@ -2157,9 +2398,6 @@ const NOT_YET_PROBED: Readonly<Record<string, string>> = {
 	'dd_diffusion_api:retry_pending_deletions': 'diffusion subsystem door (Step 6)',
 	'dd_area_maintenance_api:lock_components_actions':
 		'maintenance-area lock state — the dd88 admin gate, no record addressed',
-	'dd_ts_api:add_child': 'thesaurus tree write (Step 5 tree integrity owns the tree doors)',
-	'dd_ts_api:update_parent_data': 'thesaurus tree write (Step 5)',
-	'dd_ts_api:save_order': 'thesaurus tree write (Step 5)',
 	'dd_utils_api:update_lock_components_state': 'session UI lock state — no record write',
 	'dd_utils_api:stop_process': 'process control — the job owner check, not a record door',
 	'dd_utils_api:change_lang': 'session language — no record',
@@ -2241,9 +2479,11 @@ const NOT_YET_PROBED: Readonly<Record<string, string>> = {
  * listed `dd_component_text_area_api:create_tm_note` here, 60 → 61; part C
  * PROBES it — createTmNoteProbe — and restores 60.) 60 → 59: T2-S06 —
  * tool_propagate_component_data's in-handler door is the write door, probed
- * through the real handler (propagateProbe).
+ * through the real handler (propagateProbe). 59 → 58: an intake door retired (37ce05c2a8). 58 → 55:
+ * RCD-20/21 residual — the three dd_ts_api tree writes probed on their own tree
+ * situation (treeDoorProbes, test/helpers/authz_tree_door_fixture.ts).
  */
-const NOT_YET_PROBED_CEILING = 58;
+const NOT_YET_PROBED_CEILING = 55;
 
 interface Census {
 	probes: Map<string, Probe>;
@@ -2313,6 +2553,11 @@ async function deriveCensus(): Promise<Census> {
 				probes.set(key, sectionKindProbe(spec));
 			} else if (spec.permission === 'developer') {
 				probes.set(key, developerKindProbe(spec));
+			} else if (toolName === 'tool_time_machine' && action === 'bulk_revert_process') {
+				// The kind is 'global_admin'; this door's probe drives the REAL handler.
+				probes.set(key, bulkRevertDoorProbe(spec as ToolActionSpec));
+			} else if (spec.permission === 'global_admin') {
+				probes.set(key, globalAdminKindProbe(spec));
 			} else if (
 				(toolName === 'tool_lang' || toolName === 'tool_lang_multi') &&
 				action === 'automatic_translation'
@@ -2860,6 +3105,9 @@ async function deriveCensus(): Promise<Census> {
 		},
 	});
 
+	// 6. the dd_ts_api tree writes (posture `mutating` rows, derived in step 1).
+	for (const [key, probe] of treeDoorProbes()) probes.set(key, probe);
+
 	if (derived.size === 0 || probes.size === 0) {
 		throw new Error('authz door matrix derived ZERO doors — the registry walk is broken');
 	}
@@ -2976,6 +3224,7 @@ describe.if(DB_READY)('Step 3 — the authorization-door matrix', () => {
 		superuser = await resolvePrincipal(-1);
 		await installAcquisitionIdentities();
 		acquisitionInstalled = true;
+		await installAuthzTreeDoorFixture();
 		census = await deriveCensus();
 	});
 
@@ -2992,6 +3241,8 @@ describe.if(DB_READY)('Step 3 — the authorization-door matrix', () => {
 			await sweepAcquisitionIdentities(acquisitionInstalled);
 		} finally {
 			try {
+				// before the authz fixture: the tree identities name its projects P / Q.
+				expect(await removeAuthzTreeDoorFixture()).toBe(0);
 				await removeAuthzDoorFixture();
 			} finally {
 				expect(await dropSituation(COMPANION_SITUATION)).toBe(0);
@@ -3006,6 +3257,11 @@ describe.if(DB_READY)('Step 3 — the authorization-door matrix', () => {
 	test('the acquisition contrast is live: every derived grant resolves as claimed (guards the acquisition cells)', async () => {
 		// FLOOR: 4 identities over both tools' derived target lists.
 		expect(await assertAcquisitionContrast()).toBeGreaterThan(4 * 20);
+	});
+
+	test('the tree contrast is live: every tree identity resolves the claimed section + button_new level (guards the dd_ts_api cells)', async () => {
+		// FLOOR: 5 identities × (section, button_new).
+		expect(await assertAuthzTreeContrast()).toBe(10);
 	});
 
 	test('the census is TOTAL: every derived door is probed, delegated, or NOT_YET_PROBED', () => {

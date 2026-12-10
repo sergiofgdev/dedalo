@@ -250,27 +250,30 @@ it from the shared `widget_common.js` `build(autoload=true)` path.
 }
 ```
 
-**Response** — success is the widget's raw item array in `result`; failures ride
-as HTTP 200 with the exact error-envelope bytes preserved verbatim:
+**Response** — success is the widget's raw item array in `data`; a refusal is
+a thrown registry code, delivered as a non-2xx failure envelope:
 
 ```jsonc
-// success
-{ "result": [ { "widget": "user_activity", "key": 0, "widget_id": "totals", "value": { … } } ],
-  "msg": "OK. Request done successfully", "errors": [] }
+// success (HTTP 200)
+{ "ok": true, "request_id": "…",
+  "data": [ { "widget": "user_activity", "key": 0, "widget_id": "totals", "value": { … } } ] }
 
-// unknown widget_name
-{ "result": false, "msg": [" Empty widget_obj for widget user_activity"], "errors": [] }
+// unknown widget_name (HTTP 400)
+{ "ok": false, "request_id": "…",
+  "error": { "code": "widget.not_defined", "category": "caller", "message": "Widget name is not defined", "label_key": "error_widget_not_defined", "retryable": false } }
 
-// a widgets-less tipo
-{ "result": false, "msg": [" Empty defined widgets for dd_component_info : <label> [<tipo>] "], "errors": [] }
+// a widgets-less tipo (HTTP 400)
+{ "ok": false, "request_id": "…",
+  "error": { "code": "widget.empty", "category": "caller", "message": "Widget name is empty", "label_key": "error_widget_empty", "retryable": false } }
 ```
 
 !!! note "AUTHZ-01"
     A widget computes **over a record**, so the handler gates the record with
-    `principalCanAccessRecord(section_tipo, section_id, principal)` **before any
+    the read door (`authorizeRecordAccess` in read mode) **before any
     compute** — a logged-in user cannot trigger a compute over coordinates they
-    cannot access. A forbidden record returns `{result:false, msg:[' Forbidden
-    record'], errors:['forbidden']}`.
+    cannot access. A forbidden record throws `perm.denied` (HTTP 403), a record
+    outside the user's scope `perm.out_of_scope`, and a `section_id` that is not
+    a record address `request.invalid_source` (HTTP 400).
     This channel is the **only** delivery path for async widgets — it computes
     them (the read-time aggregate skips them).
 
@@ -389,7 +392,7 @@ own section and the filter path disagree is in
     value is derived at read time, so the TM row is history only and restoring
     it is inert for what is served (see
     [The derived-value rule](#the-derived-value-rule)). Gated in
-    `test/parity/info_observer_differential.test.ts` and
+    `test/unit/info_observer_native.test.ts` and
     `test/unit/write_obligations_native.test.ts`.
 
 ## Render views & modes (client)
@@ -450,10 +453,12 @@ Ledgered in `WC-2026-11-12-info-live-publication-export`.
 These notes document known limitations and historical context behind some of
 the engine's deliberate divergences:
 
-- **Two `calculation` grant-amount cases refuse until an owner decision** —
-  `calculate_import_major` / `_minor` over zero days, and `final_total`'s
-  major-grant branch for the one section the earlier engine hard-coded, answer
-  `engine.uncovered_scope` instead of a guessed amount.
+- **Two `calculation` grant-amount cases follow an explicit ruling, not a
+  guess.** `calculate_import_major` / `_minor` over zero days (no day value, or
+  days summing to 0) emit NO output — the item is absent, never a computed 0 —
+  and `final_total`'s major-grant branch is taken only by the one section the
+  TLD's own calculation package names; every other caller takes the minor
+  branch.
 - **`user_activity` reports the WHOLE history, not a fixed window.** Earlier
   tooling never fully exercised the saved-stats read, its `who` dimension never
   worked, and the window was hardcoded to the last 365 days — on a decade-old

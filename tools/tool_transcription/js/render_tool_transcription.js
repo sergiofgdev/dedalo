@@ -931,6 +931,8 @@ const render_transcription_options = async function(self) {
 			}
 		})
 		lang_container.appendChild(lang_selector)
+		// pointer: a browser run locks the language for its whole length (RCX-037)
+		self.lang_selector_node = lang_selector
 
 	// Button assign speakers — ALWAYS visible in the tool header: it binds
 	// identities to the speaker tags of the STORED text (placeholders from a
@@ -1299,7 +1301,7 @@ const get_server_status = function (options) {
 * @param {Object} options.self - The tool_transcription instance.
 * @returns {HTMLElement} The automatic_transcription_container div, ready to append.
 */
-const render_automatic_transcription = function (options) {
+export const render_automatic_transcription = function (options) {
 
 	// options
 		const self = options.self
@@ -1361,10 +1363,13 @@ const render_automatic_transcription = function (options) {
 			// until dismissed. The readiness line states the same fact permanently,
 			// before anything is pressed. See refresh_readiness below.
 
-			if(button_automatic_transcription.active === false){
-				return
-			}
-			const engine = transcriber_engine.find(el => el.name === nodes.transcriber_engine_select.value)
+			// RCX-037: the click decision (active, engine, the replace question)
+			// is ONE tested function; the engine this run uses comes from it
+			const engine = await begin_transcription_run(self, {
+				active			: button_automatic_transcription.active,
+				engines			: transcriber_engine,
+				engine_name		: nodes.transcriber_engine_select.value
+			})
 			if(!engine){
 				return
 			}
@@ -1489,26 +1494,20 @@ const render_automatic_transcription = function (options) {
 					break;
 
 				case 'browser':
-				default:
+				default: {
 					// the job is cancellable from here on
 					button_cancel_transcription.classList.remove('hide')
 					button_cancel_transcription.classList.remove('disable')
 
-					// return a Promise with the data to be saved into transcription component.
-					self.automatic_transcription(automatic_transcription_options)
-					.then((response)=>{
+					// RCX-037: run_browser_transcription locks the selector for the
+					// whole run (released when it settles, rejection included) and
+					// saves into the language transcribed — `lang`, fixed above.
+					// The persons feed is captured BEFORE the save (its refresh
+					// rebuilds the component and its data is briefly empty).
+					let persons_snapshot = []
+					run_browser_transcription(self, automatic_transcription_options, lang, function(response){
 						if(SHOW_DEBUG){
 							console.log('----> automatic_transcription response', response);
-						}
-
-						button_cancel_transcription.classList.add('hide')
-						button_automatic_transcription.classList.remove('disable')
-						ui.set_button_busy( button_automatic_transcription, false )
-
-						// A failed or cancelled-to-nothing run already reported itself
-						// in the status area; there is no value to write.
-						if (response===false) {
-							return
 						}
 						// SEC-031: every panel field is a text node.
 						// Retire the percentage line, but NOT the run's warnings: a
@@ -1522,30 +1521,29 @@ const render_automatic_transcription = function (options) {
 							message		: self.get_tool_label('transcription_completed')
 								|| 'Transcription completed.'
 						})
-
-						// Persist as THE transcription: item id 1 of the current lang,
-						// replaced — never appended (see save_transcription).
-						const html = response[0] || ''
-						// capture the persons feed BEFORE saving: the save's refresh
-						// rebuilds the component and its data is briefly empty
-						const persons_snapshot = (self.transcription_component
+						persons_snapshot = (self.transcription_component
 							&& self.transcription_component.data
 							&& Array.isArray(self.transcription_component.data.tags_persons))
 								? self.transcription_component.data.tags_persons
 								: []
-						// The save carries `refresh: true` and that refresh now really
-						// happens (component_common.change_value restores the instance
-						// status around the refresh call — until then common.refresh
-						// refused it and the editor kept the old text until a reload;
-						// this chain used to re-do the refresh here to compensate).
-						// Nothing extra is refreshed here any more: a second rebuild is
-						// a wasted round trip and a visible flicker.
-						// The catch now means what it says: only a failed SAVE reaches
-						// it. A refresh that dies mid-rebuild no longer rejects — the
-						// text is committed by then, so change_value reports it to the
-						// console and keeps the api_response (the editor simply still
-						// shows the old text until anything rebuilds it).
-						const save_promise = Promise.resolve( self.save_transcription( html ) )
+					})
+					.then(({ html, saved })=>{
+
+						button_cancel_transcription.classList.add('hide')
+						button_automatic_transcription.classList.remove('disable')
+						ui.set_button_busy( button_automatic_transcription, false )
+
+						// A failed or cancelled-to-nothing run already reported itself
+						// in the status area; there is no value to write.
+						if (saved===null) {
+							return
+						}
+						// Persist as THE transcription: item id 1 of the run's lang,
+						// replaced — never appended (see save_transcription). The save
+						// carries `refresh: true`; nothing extra is refreshed here.
+						// The catch means what it says: only a failed SAVE (or a lang
+						// the editor no longer shows) reaches it.
+						const save_promise = saved
 							.catch(function(error){
 								// The run produced a transcript and it could NOT be
 								// written. Never leave that looking like a success.
@@ -1571,11 +1569,24 @@ const render_automatic_transcription = function (options) {
 								// pass the saved html AND the persons snapshot: the
 								// component refresh has now run, and reading either
 								// from the instance here would race it
-								self.assign_speakers({ value: html, persons: persons_snapshot })
+								self.assign_speakers({ value: html, persons: persons_snapshot, lang: lang })
 							})
 						}
 					})
+					.catch((error)=>{
+						// the run itself rejected (the selector is already released):
+						// give the trigger back and say what happened
+						console.error('[tool_transcription] the browser transcription failed:', error);
+						button_cancel_transcription.classList.add('hide')
+						button_automatic_transcription.classList.remove('disable')
+						ui.set_button_busy( button_automatic_transcription, false )
+						nodes.status_panel.fail(
+							(error && error.message) ? error.message : String(error),
+							{ phase: 'transcribe' }
+						)
+					})
 					break;
+				}
 			}
 		}
 		button_automatic_transcription.addEventListener('click', button_automatic_transcription_click_handler)
@@ -2843,6 +2854,118 @@ const render_automatic_transcription = function (options) {
 
 	return automatic_transcription_container
 }//end render_automatic_transcription
+
+
+
+/**
+* SET_LANG_LOCKED
+* Lock / unlock the header language selector (RCX-037): while a browser run
+* transcribes one language, the editor may not switch to another, or the
+* result would be saved into it.
+* @param {object} self - tool_transcription instance
+* @param {boolean} locked
+* @returns {void}
+*/
+export const set_lang_locked = function(self, locked) {
+
+	const node = self.lang_selector_node
+	if (!node) {
+		return
+	}
+	node.disabled = locked===true
+	node.classList.toggle('disable', locked===true)
+}//end set_lang_locked
+
+
+
+/**
+* CONFIRM_REPLACE_TRANSCRIPTION
+* RCX-037: a run REPLACES the shown language's transcription — ask first when
+* it holds text. Called by the run button before anything is locked or started.
+* @param {object} self - tool_transcription instance
+* @returns {Promise<boolean>} true: go ahead (no text, or the user accepted)
+*/
+export const confirm_replace_transcription = async function(self) {
+
+	if (!self.has_transcription_text()) {
+		return true
+	}
+	const confirmed = await ui.confirm({
+		header			: self.get_tool_label('automatic_transcription') || 'Automatic transcription',
+		note			: get_lang_label(self.transcription_component.lang),
+		body			: self.get_tool_label('replace_transcription_confirm')
+			|| 'This language already has a transcription. The run will replace it. Continue?',
+		accept_class	: 'warning'
+	})
+	return confirmed===true
+}//end confirm_replace_transcription
+
+
+
+/**
+* BEGIN_TRANSCRIPTION_RUN
+* Whether a click on "automatic transcription" starts a run, and with which
+* engine (RCX-037). Nothing starts when the button is inactive or the engine is
+* unknown, and — because a run REPLACES the shown language's transcription —
+* nothing starts when that language holds text and the user does not confirm.
+* Asked before anything is locked, disabled or sent, for EVERY engine type.
+* @param {object} self - tool_transcription instance
+* @param {object} options - {active, engines, engine_name}
+* @returns {Promise<object|null>} the engine entry, or null (no run)
+*/
+export const begin_transcription_run = async function(self, options) {
+
+	const {active, engines, engine_name} = options
+	if (active===false) {
+		return null
+	}
+	const engine = (Array.isArray(engines) ? engines : []).find(el => el.name===engine_name) || null
+	if (!engine) {
+		return null
+	}
+	if (await confirm_replace_transcription(self)!==true) {
+		return null
+	}
+
+	return engine
+}//end begin_transcription_run
+
+
+
+/**
+* RUN_BROWSER_TRANSCRIPTION
+* The browser run (RCX-037): the language selector is locked for the whole run
+* and released when it settles — rejection included — and the result is saved
+* into the language the run TRANSCRIBED (`lang`), never the one the selector
+* shows at the end (save_transcription refuses a mismatch).
+* @param {object} self - tool_transcription instance
+* @param {object} run_options - automatic_transcription options
+* @param {string} lang - the language being transcribed
+* @param {function} [before_save] - called with the response before the save
+*   (status report, a data snapshot the save's refresh would clear)
+* @returns {Promise<{response:*, html:string|null, saved:Promise|null}>}
+*   saved: the save promise (null when the run produced nothing)
+*/
+export const run_browser_transcription = async function(self, run_options, lang, before_save=null) {
+
+	set_lang_locked(self, true)
+	let response
+	try {
+		response = await self.automatic_transcription(run_options)
+	} finally {
+		set_lang_locked(self, false)
+	}
+	if (response===false || !response) {
+		return { response, html : null, saved : null }
+	}
+	if (typeof before_save==='function') {
+		before_save(response)
+	}
+	const html	= response[0] || ''
+	const saved	= Promise.resolve( self.save_transcription( html, lang ) )
+
+	return { response, html, saved }
+}//end run_browser_transcription
 
 
 

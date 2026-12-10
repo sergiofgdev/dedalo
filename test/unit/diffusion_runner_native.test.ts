@@ -40,7 +40,25 @@
  *   failed    — the broken element (unknown parser fn) → 'failed', ok:false,
  *               the typed compile code, the msg prefix;
  *   cancelled — cancel requested before the run → 'cancelled' + the pinned msg;
- *   no-op     — a queued (unclaimed) job and an unknown id are left untouched.
+ *   no-op     — a queued (unclaimed) job and an unknown id are left untouched;
+ *   W7 review 2 #1 — (sql) a runner-decided unpublish row whose record is then
+ *               PUBLISHED AGAIN by the element is superseded in the run's own
+ *               unit; the retry queue never removes the republished record.
+ *   RCX-065   — (sql) an unpublish whose media markers the store refuses to
+ *               withdraw: the rows leave the table, but the run names the debt in
+ *               its errors and ledgers ONE dd1758 unpublish_pending row — the
+ *               runner's call site of removeOrLedgerDebt, gated by its outcome;
+ *   RCX-057   — a stored stub_run driven with testProcess=false fails
+ *               internal.invariant (the runner's assertRunnableStub call site);
+ *   DIFF-Q6   — a job queued (and claimed) BEFORE its element was added to
+ *               tool_diffusion EXCLUDE_DIFFUSION_ELEMENTS is refused at
+ *               execution: 'failed' + diffusion.element_excluded (a malformed
+ *               list: tool.config_invalid), and NOTHING written — no
+ *               checkpoint, run ledger, dd1758 row or file, and the planted
+ *               stale file survives (removeRecords never ran). A list naming
+ *               another element still completes; the stub branch is guarded
+ *               too; a resumed attempt (sweeper requeue → reclaim) is checked
+ *               again.
  *
  * WRITES: job rows in the per-run scratch jobs table, dd1758 rows in the
  * scratch activity table (both preload seams), files under a MARKED scratch
@@ -48,11 +66,23 @@
  * the situation's residue is asserted 0.
  */
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test';
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { sql } from '../../src/core/db/postgres.ts';
-import { activityTable } from '../../src/core/diffusion_bridge/diffusion_delete.ts';
+import { runDetachedFromTransaction, sql } from '../../src/core/db/postgres.ts';
+import {
+	activityTable,
+	DECIDED_BY_RUNNER,
+	DIFFUSION_ACTION,
+	logDiffusionActivity,
+	REPUBLISHED_REASON,
+	registerNativeDiffusionSqlDelete,
+	resetNativeDiffusionSqlDeleteForTests,
+	type SettleProbes,
+	settlePendingRowForTests,
+} from '../../src/core/diffusion_bridge/diffusion_delete.ts';
+import { getSectionDiffusionTargets } from '../../src/core/diffusion_bridge/diffusion_map.ts';
+import { EXCLUSION_KEY, EXCLUSION_TOOL } from '../../src/diffusion/api/excluded_elements.ts';
 import {
 	checkpointJob,
 	claimNextQueuedJob,
@@ -62,14 +92,19 @@ import {
 	getJobById,
 	listActiveJobs,
 	requestCancel,
+	sweepStaleJobs,
 } from '../../src/diffusion/jobs/queue.ts';
+import { readRunLedger } from '../../src/diffusion/jobs/run_ledger.ts';
 import { pauseScheduler, resumeScheduler } from '../../src/diffusion/jobs/scheduler.ts';
 import { bumpOntologyRevision } from '../../src/diffusion/plan/cache.ts';
 import { runJob } from '../../src/diffusion/runner.ts';
 import { closeAllTargetPools, getTargetPool } from '../../src/diffusion/targets/mariadb/db.ts';
+import { executeSqlDeleteTargets } from '../../src/diffusion/targets/mariadb/delete_record.ts';
+import * as mediaIndex from '../../src/diffusion/targets/mediastore/media_index.ts';
 import { ensureDiffusionScratchTables } from '../helpers/diffusion_scratch_tables.ts';
 import { scratchMediaRoot } from '../helpers/media_scratch_root.ts';
 import { databasesOf, requireSuiteMariadb } from '../helpers/suite_mariadb.ts';
+import { withScratchToolConfig } from '../helpers/tool_config_fixture.ts';
 import {
 	dropZzdifDomain,
 	ensureZzdifDomain,
@@ -257,7 +292,7 @@ beforeAll(async () => {
 		   AND relation->'dd1763'->0->>'section_tipo' = $1`,
 		[ZZDIF_SECTION],
 	);
-});
+}, 120_000); // a cold suite MariaDB lane installs and starts a server
 
 // A beforeAll that throws midway still reaches this (see teardown's note).
 afterAll(teardown);
@@ -377,6 +412,220 @@ describe('runJob — the sql element publishes into its OWN table on the suite M
 		expect(await tableIds()).toEqual(PUBLISHABLE_IDS);
 		expect(await publishedActivityIds()).toEqual([...PUBLISHABLE_IDS, ...PUBLISHABLE_IDS].sort());
 	}, 120_000);
+
+	test('RCX-065: an unpublish whose media markers are NOT withdrawn → the RUN reports it AND ledgers durable pending debt', async () => {
+		const pool = getTargetPool(SQL_DATABASE);
+		sqlTablesCreated.add(SQL_PRIMARY_TABLE);
+		await sql.unsafe(
+			`DELETE FROM "${activityTable()}" WHERE section_tipo = 'dd1758'
+			   AND relation->'dd1763'->0->>'section_tipo' = $1`,
+			[ZZDIF_SECTION],
+		);
+		expect((await runSql()).state).toBe('completed');
+		await pool.unsafe(`INSERT INTO \`${SQL_PRIMARY_TABLE}\` (section_id, lang) VALUES (?, ?)`, [
+			ZZDIF_UNPUBLISHABLE_ID,
+			'lg-spa',
+		]);
+		// The fault: the marker store refuses the WITHDRAWAL only (publishing still marks).
+		const original = mediaIndex.applyTableState;
+		const refuse = spyOn(mediaIndex, 'applyTableState').mockImplementation(
+			async (database, table, sectionTipo, published, unpublished) => {
+				if (unpublished.length > 0) throw new Error('injected: marker store refused');
+				return original(database, table, sectionTipo, published, unpublished);
+			},
+		);
+		let run: DiffusionJobRow;
+		try {
+			run = await runSql();
+		} finally {
+			refuse.mockRestore();
+		}
+		// the rows left the table (the DELETE ran) …
+		expect(await tableIds()).toEqual(PUBLISHABLE_IDS);
+		// … but the run does not call it done: an error line names the debt …
+		const errors = (run.result?.errors ?? []) as string[];
+		expect(errors.some((line) => String(line).includes('ledgered pending'))).toBe(true);
+		// … and exactly one dd1758 unpublish_pending row is owed for the record.
+		const owed = (await sql.unsafe(
+			`SELECT count(*)::int AS n FROM "${activityTable()}"
+			 WHERE section_tipo = 'dd1758'
+			   AND relation->'dd1763'->0->>'section_tipo' = $1
+			   AND (relation->'dd1763'->0->>'section_id')::int = $2
+			   AND (relation->'dd1767'->0->>'diffusion_action')::int = $3`,
+			[ZZDIF_SECTION, ZZDIF_UNPUBLISHABLE_ID, DIFFUSION_ACTION.unpublishPending],
+		)) as { n: number }[];
+		expect(owed[0]?.n).toBe(1);
+	}, 120_000);
+
+	// W7 review 2 #1: a republish settles the runner debt it outran.
+	/** Every ZZDIF dd1758 row out (W7 review 3 #5): a leg starts from its own rows only. */
+	async function sweepZzdifLedger(): Promise<void> {
+		await sql.unsafe(
+			`DELETE FROM "${activityTable()}" WHERE section_tipo = 'dd1758'
+			   AND relation->'dd1763'->0->>'section_tipo' = $1`,
+			[ZZDIF_SECTION],
+		);
+	}
+
+	/** One ledger row as the settle door reads it (ZZDIF_ELEMENT's dd1766 halves). */
+	function pendingOf(rowId: number, decidedBy: string | null) {
+		return {
+			section_id: rowId,
+			target_section: ZZDIF_SECTION,
+			target_id: String(ZZDIF_PUBLISHABLE_ID),
+			element_section: ZZDIF_ELEMENT.replace(/[0-9]+$/, '0'),
+			element_id: ZZDIF_ELEMENT.replace(/^[a-z]+/, ''),
+			decided_by: decidedBy,
+		};
+	}
+
+	/** The hostile verdict: the record reads deleted ('absent') at every probe. */
+	const ABSENT: SettleProbes['verdicts'] = async (_sectionTipo, ids) =>
+		new Map(ids.map((id) => [id, 'absent' as const]));
+
+	async function owedRow(
+		rowId: number,
+	): Promise<{ action: number; stamp: Record<string, unknown> }> {
+		const rows = (await sql.unsafe(
+			`SELECT (relation->'dd1767'->0->>'diffusion_action')::int AS action,
+			        COALESCE(misc->'dd1758_retry', '{}'::jsonb) AS stamp
+			 FROM "${activityTable()}" WHERE section_tipo = 'dd1758' AND section_id = $1`,
+			[rowId],
+		)) as { action: number; stamp: Record<string, unknown> }[];
+		if (rows[0] === undefined) throw new Error(`dd1758 row ${rowId} vanished`);
+		return rows[0];
+	}
+
+	test('W7 review 2 #1: runner row → republish → retry: the record stays public, the row is superseded', async () => {
+		const pool = getTargetPool(SQL_DATABASE);
+		sqlTablesCreated.add(SQL_PRIMARY_TABLE);
+		const tableHas = async (id: number): Promise<boolean> =>
+			(
+				(await pool.unsafe(`SELECT 1 FROM \`${SQL_PRIMARY_TABLE}\` WHERE section_id = ? LIMIT 1`, [
+					id,
+				])) as unknown[]
+			).length > 0;
+		await sweepZzdifLedger();
+		// The debt a run decided for this record (a plan override / failed gate);
+		// the record is publishable again and the next run of the element writes it.
+		const rowId = await logDiffusionActivity({
+			sectionTipo: ZZDIF_SECTION,
+			sectionId: ZZDIF_PUBLISHABLE_ID,
+			elementTipo: ZZDIF_ELEMENT,
+			action: DIFFUSION_ACTION.unpublishPending,
+			userId: OWNER,
+			decidedBy: DECIDED_BY_RUNNER,
+		});
+		// A record-level row (no element) is NOT this run's to settle.
+		const recordLevel = await logDiffusionActivity({
+			sectionTipo: ZZDIF_SECTION,
+			sectionId: ZZDIF_PUBLISHABLE_ID,
+			elementTipo: null,
+			action: DIFFUSION_ACTION.unpublishPending,
+			userId: OWNER,
+			decidedBy: DECIDED_BY_RUNNER,
+		});
+		try {
+			expect((await runSql()).state).toBe('completed');
+			expect(await tableHas(ZZDIF_PUBLISHABLE_ID)).toBe(true);
+			const settled = await owedRow(rowId);
+			expect(settled.action).toBe(DIFFUSION_ACTION.unpublishPending);
+			expect(settled.stamp.superseded).toBe(REPUBLISHED_REASON);
+			expect((await owedRow(recordLevel)).stamp.superseded).toBeUndefined();
+			// The record-level row is not the subject here: out of the queue first.
+			await sql.unsafe(
+				`DELETE FROM "${activityTable()}" WHERE section_tipo = 'dd1758' AND section_id = $1`,
+				[recordLevel],
+			);
+
+			// The settle door on THIS row only (W7 review 3 #5 — never the whole queue), with
+			// the most hostile verdict: the locked re-check reads the row superseded and
+			// removes nothing.
+			registerNativeDiffusionSqlDelete(executeSqlDeleteTargets);
+			expect(
+				await settlePendingRowForTests(pendingOf(rowId, DECIDED_BY_RUNNER), {
+					verdicts: ABSENT,
+					targets: getSectionDiffusionTargets,
+				}),
+			).toBe(true);
+			expect(await tableHas(ZZDIF_PUBLISHABLE_ID), 'the retry removed a republished record').toBe(
+				true,
+			);
+			expect((await owedRow(rowId)).stamp.superseded).toBe(REPUBLISHED_REASON);
+		} finally {
+			resetNativeDiffusionSqlDeleteForTests();
+			await sql.unsafe(
+				`DELETE FROM "${activityTable()}" WHERE section_tipo = 'dd1758' AND section_id IN ($1, $2)`,
+				[rowId, recordLevel],
+			);
+		}
+	}, 120_000);
+
+	test("W7 review 3 #1: a delete intent committed WHILE the unit writes is not the run's to settle — it stays owed and its settle removes the record", async () => {
+		const pool = getTargetPool(SQL_DATABASE);
+		sqlTablesCreated.add(SQL_PRIMARY_TABLE);
+		const tableHas = async (id: number): Promise<boolean> =>
+			(
+				(await pool.unsafe(`SELECT 1 FROM \`${SQL_PRIMARY_TABLE}\` WHERE section_id = ? LIMIT 1`, [
+					id,
+				])) as unknown[]
+			).length > 0;
+		await sweepZzdifLedger();
+		// The race: the unit has found the record present (existingSectionIds) and is
+		// writing it; a user deletes the record and the delete door's transaction
+		// commits its intent row on its OWN connection — before the unit's tail.
+		let intent: number | null = null;
+		const original = mediaIndex.applyTableState;
+		const deleteMidUnit = spyOn(mediaIndex, 'applyTableState').mockImplementation(
+			async (database, table, sectionTipo, published, unpublished) => {
+				if (intent === null && published.map(String).includes(String(ZZDIF_PUBLISHABLE_ID))) {
+					intent = await runDetachedFromTransaction(() =>
+						logDiffusionActivity({
+							sectionTipo: ZZDIF_SECTION,
+							sectionId: ZZDIF_PUBLISHABLE_ID,
+							elementTipo: ZZDIF_ELEMENT,
+							action: DIFFUSION_ACTION.unpublishPending,
+							userId: OWNER,
+						}),
+					);
+				}
+				return original(database, table, sectionTipo, published, unpublished);
+			},
+		);
+		try {
+			let run: DiffusionJobRow;
+			try {
+				run = await runSql();
+			} finally {
+				deleteMidUnit.mockRestore();
+			}
+			expect(run.state).toBe('completed');
+			if (intent === null)
+				throw new Error('the unit never published the record — no race was played');
+			const intentRow: number = intent;
+			expect(await tableHas(ZZDIF_PUBLISHABLE_ID)).toBe(true);
+			// The run settles only its OWN debt: the intent is still owed …
+			const owed = await owedRow(intentRow);
+			expect(owed.action).toBe(DIFFUSION_ACTION.unpublishPending);
+			expect(owed.stamp.superseded, 'the run superseded a delete it never decided').toBeUndefined();
+			// … so its settle (the record reads deleted) removes the public row.
+			registerNativeDiffusionSqlDelete(executeSqlDeleteTargets);
+			expect(
+				await settlePendingRowForTests(pendingOf(intentRow, null), {
+					verdicts: ABSENT,
+					targets: getSectionDiffusionTargets,
+				}),
+			).toBe(true);
+			expect(await tableHas(ZZDIF_PUBLISHABLE_ID), 'a deleted record stayed public').toBe(false);
+			expect((await owedRow(intentRow)).action).toBe(DIFFUSION_ACTION.unpublished);
+		} finally {
+			resetNativeDiffusionSqlDeleteForTests();
+			await sweepZzdifLedger();
+			// The record is not really deleted (the verdict was played): publish it back.
+			await runSql().catch(() => undefined);
+			await sweepZzdifLedger();
+		}
+	}, 120_000);
 });
 
 describe('runJob — failure is a typed FAILURE RECORD on the job row', () => {
@@ -465,4 +714,125 @@ describe('runJob — cancellation and idempotent restarts', () => {
 	test('an unknown job id is a no-op, not a throw', async () => {
 		await expect(runJob('00000000-0000-4000-8000-000000000000', 1)).resolves.toBeUndefined();
 	});
+});
+
+describe('DIFF-Q6: a job queued before its element was excluded is refused at execution', () => {
+	/** The guard's two refusals (excluded element / malformed list). */
+	const EXCLUDED_CODE = 'diffusion.element_excluded';
+	const CONFIG_FAULT = 'tool.config_invalid';
+
+	/** Clean output + dd1758 rows, then plant a STALE file for the dd64/no record. */
+	async function freshSite(): Promise<void> {
+		rmSync(outputDir(), { recursive: true, force: true });
+		await sql.unsafe(
+			`DELETE FROM "${activityTable()}" WHERE section_tipo = 'dd1758'
+			   AND relation->'dd1763'->0->>'section_tipo' = $1`,
+			[ZZDIF_SECTION],
+		);
+		mkdirSync(outputDir(), { recursive: true });
+		writeFileSync(
+			recordFile(ZZDIF_UNPUBLISHABLE_ID),
+			'# stale — a refused run must not touch it\n',
+		);
+	}
+
+	async function ledgerEvents(jobId: string): Promise<number> {
+		let count = 0;
+		for await (const _event of readRunLedger(jobId)) count++;
+		return count;
+	}
+
+	/** Refused, recorded lease-fenced, and NOTHING published or unpublished. */
+	async function expectRefusedUntouched(claimed: DiffusionJobRow, code: string): Promise<void> {
+		const finished = await getJobById(claimed.job_id);
+		expect(finished?.state).toBe('failed');
+		expect(finished?.finished_at).not.toBeNull();
+		expect(finished?.result?.ok).toBe(false);
+		expect((finished?.result?.error as { code: string }).code).toBe(code);
+		// nothing written: no checkpoint, no run ledger, no dd1758, no files
+		expect(finished?.checkpoint).toEqual(claimed.checkpoint);
+		expect(finished?.totals.counter).toBe(claimed.totals.counter);
+		expect(finished?.totals.phase).toBe(claimed.totals.phase);
+		expect(await ledgerEvents(claimed.job_id)).toBe(0);
+		expect(await publishedActivityIds()).toEqual([]);
+		expect(publishedIds()).toEqual([ZZDIF_UNPUBLISHABLE_ID]);
+		// nothing UNPUBLISHED either: removeRecords never ran
+		expect(existsSync(recordFile(ZZDIF_UNPUBLISHABLE_ID))).toBe(true);
+	}
+
+	test('excluded after queueing → failed with diffusion.element_excluded, nothing written', async () => {
+		await freshSite();
+		const job = await enqueueAndClaim(ZZDIF_FILE_ELEMENT);
+		await withScratchToolConfig(EXCLUSION_TOOL, { [EXCLUSION_KEY]: [ZZDIF_FILE_ELEMENT] }, () =>
+			runJob(job.job_id, job.attempt),
+		);
+		await expectRefusedUntouched(job, EXCLUDED_CODE);
+		const finished = await getJobById(job.job_id);
+		expect(String(finished?.result?.msg)).toStartWith('Not run: ');
+	}, 120_000);
+
+	test('a MALFORMED list after queueing → failed with tool.config_invalid, nothing written', async () => {
+		await freshSite();
+		const job = await enqueueAndClaim(ZZDIF_FILE_ELEMENT);
+		await withScratchToolConfig(EXCLUSION_TOOL, { [EXCLUSION_KEY]: ['oh 63'] }, () =>
+			runJob(job.job_id, job.attempt),
+		);
+		await expectRefusedUntouched(job, CONFIG_FAULT);
+		const finished = await getJobById(job.job_id);
+		expect(String(finished?.result?.msg)).toContain('configuration is malformed');
+	}, 120_000);
+
+	test('a list naming ANOTHER element does not refuse — the run completes (anti-over-refusal)', async () => {
+		await freshSite();
+		const job = await enqueueAndClaim(ZZDIF_FILE_ELEMENT);
+		await withScratchToolConfig(EXCLUSION_TOOL, { [EXCLUSION_KEY]: [ZZDIF_ELEMENT] }, () =>
+			runJob(job.job_id, job.attempt),
+		);
+		const finished = await getJobById(job.job_id);
+		expect(finished?.state).toBe('completed');
+		expect(publishedIds()).toEqual(PUBLISHABLE_IDS);
+		expect(existsSync(recordFile(ZZDIF_UNPUBLISHABLE_ID))).toBe(false);
+	}, 120_000);
+
+	test('the STUB branch is guarded too (stub_run) → refused, no stub progress or checkpoint', async () => {
+		const job = await enqueueAndClaim(ZZDIF_FILE_ELEMENT, { stub_run: true });
+		await withScratchToolConfig(EXCLUSION_TOOL, { [EXCLUSION_KEY]: [ZZDIF_FILE_ELEMENT] }, () =>
+			runJob(job.job_id, job.attempt),
+		);
+		const finished = await getJobById(job.job_id);
+		expect(finished?.state).toBe('failed');
+		expect((finished?.result?.error as { code: string }).code).toBe(EXCLUDED_CODE);
+		expect(finished?.checkpoint).toEqual(job.checkpoint);
+		expect(finished?.totals.counter).toBe(job.totals.counter);
+	}, 120_000);
+
+	test('RCX-057: a stored stub_run OUTSIDE a test process is refused BY THE RUNNER — failed, no stub progress', async () => {
+		const job = await enqueueAndClaim(ZZDIF_FILE_ELEMENT, { stub_run: true });
+		await runJob(job.job_id, job.attempt, false);
+		const finished = await getJobById(job.job_id);
+		expect(finished?.state).toBe('failed');
+		expect((finished?.result?.error as { code: string }).code).toBe('internal.invariant');
+		expect(finished?.checkpoint).toEqual(job.checkpoint);
+		expect(finished?.totals.counter).toBe(job.totals.counter);
+		// anti-over-refusal: the same stored spec in a test process runs the stub to completion
+		const allowed = await enqueueAndClaim(ZZDIF_FILE_ELEMENT, { stub_run: true });
+		await runJob(allowed.job_id, allowed.attempt, true);
+		expect((await getJobById(allowed.job_id))?.state).toBe('completed');
+	}, 120_000);
+
+	test('a RESUMED attempt (sweeper requeue, reclaim) is checked again → refused at attempt 2', async () => {
+		await freshSite();
+		const first = await enqueueAndClaim(ZZDIF_FILE_ELEMENT);
+		// The first attempt is lost (never ran); the sweeper re-queues it — no list yet.
+		const swept = await sweepStaleJobs(0);
+		expect(swept.requeued).toContain(first.job_id);
+		const second = await claimNextQueuedJob('diffusion_runner_native');
+		expect(second?.job_id).toBe(first.job_id);
+		if (second === null) throw new Error('requeued job not reclaimed');
+		expect(second.attempt).toBe(first.attempt + 1);
+		await withScratchToolConfig(EXCLUSION_TOOL, { [EXCLUSION_KEY]: [ZZDIF_FILE_ELEMENT] }, () =>
+			runJob(second.job_id, second.attempt),
+		);
+		await expectRefusedUntouched(second, EXCLUDED_CODE);
+	}, 120_000);
 });

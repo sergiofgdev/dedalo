@@ -8,30 +8,36 @@
  * The fake exec is a Proxy that throws on any command it was not given and records every
  * call: discovery must be READ-ONLY. Seam: ObservePorts / DeclaredPorts (no host is touched).
  */
-import { createHash } from 'node:crypto';
+
 import { describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
 import type { InitExec, ProvisionExec } from '../src/provision/exec_contract';
+import { compare } from '../src/provision/init/compare';
+import { MARIADB_UNIT_NAMES } from '../src/provision/init/constants';
+import { completeDraft } from '../src/provision/init/draft';
+import { hasControl } from '../src/provision/init/item_rules';
+import type { DeclaredPorts, ObserveFs, ObservePorts } from '../src/provision/init/observe';
+import {
+  declaredWritePaths,
+  ENGINE_FRAGMENT_NAME,
+  hostObserveFs,
+  INSTALLER_MAP_MARKER,
+  OUR_MAP_VARIABLES,
+  observeDeclared,
+  observeHostWide,
+} from '../src/provision/init/observe';
+import { sandboxHides } from '../src/provision/init/parse/systemd';
+import type { TreeReader } from '../src/provision/init/tree_copy';
+import { treeDigest } from '../src/provision/init/tree_copy';
+import type { ExecResult, HostFacts } from '../src/provision/init/types';
 import { DEFAULT_PATHS, derive } from '../src/provision/layout';
 import type { HostState, PathFacts } from '../src/provision/plan';
 import { PlanRefused } from '../src/provision/plan';
 import { FINGERPRINT_PENDING } from '../src/provision/render/engine_fragment';
 import { parseDeclaration } from '../src/provision/schema';
 import { HOME_TRAVERSE_TYPE } from '../src/provision/selinux';
-import type { DeclaredPorts, ObserveFs, ObservePorts } from '../src/provision/init/observe';
-import {
-  ENGINE_FRAGMENT_NAME,
-  OUR_MAP_VARIABLES,
-  declaredWritePaths,
-  hostObserveFs,
-  observeDeclared,
-  observeHostWide,
-} from '../src/provision/init/observe';
-import { completeDraft } from '../src/provision/init/draft';
-import type { TreeReader } from '../src/provision/init/tree_copy';
-import { treeDigest } from '../src/provision/init/tree_copy';
-import type { ExecResult, HostFacts } from '../src/provision/init/types';
-import { sandboxHides } from '../src/provision/init/parse/systemd';
 import { fixture } from './fixtures/init/load';
+import { compareCtx } from './fixtures/init_drafts';
 
 type AnyExec = ProvisionExec & InitExec;
 type Handlers = Partial<Record<keyof AnyExec, (...args: never[]) => unknown>>;
@@ -167,6 +173,7 @@ function elHost(release: 'rocky9' | 'rocky10' = 'rocky9'): FakeHost {
   put(host, '/etc/shells', c('shells'));
   put(host, '/usr/bin/unzip', null, FILE(0, 0o755));
   put(host, '/usr/bin/chattr', null, FILE(0, 0o755));
+  put(host, '/usr/bin/setfacl', null, FILE(0, 0o755));
   host.dirs.set('/lib', ['ld-linux-x86-64.so.2', 'modules']);
   // httpd
   put(host, '/usr/sbin/httpd', null, FILE(0, 0o755));
@@ -299,10 +306,22 @@ describe('observeHostWide — EL 9, SELinux enforcing, httpd, AppStream + Remi',
     expect(facts.polkit).toEqual({ version: 117, state: 'running' });
     expect(facts.sudo).toEqual({ present: true, includedir: true, flavor: 'sudo', policyFile: '/etc/sudoers', skipped: [] });
     expect(facts.cpu).toEqual({ arch: 'x64', avx2: true, musl: false });
-    expect(facts.tools).toEqual({ unzip: true, chattr: true });
+    expect(facts.tools).toEqual({ unzip: true, chattr: true, setfacl: true });
     expect(facts.ports).toEqual([22, 80, 443, 3100]);
     expect(facts.fapolicyd.active).toBe(true);
     expect(facts.mounts.find(row => row.mountPoint === '/home')?.noexec).toBe(true);
+  });
+
+  test("fapolicyd's rule files: only Dédalo's own (the 40-dedalo- name AND the marker) are read (C6 S4)", () => {
+    const host = elHost();
+    put(host, '/usr/sbin/fapolicyd-cli', null, FILE(0, 0o755));
+    put(host, '/etc/fapolicyd/fapolicyd.conf', 'trust = rpmdb,file\nintegrity = sha256\n');
+    const ours = '# dedalo-fapolicyd-rules: instance-x\nallow perm=execute all : dir=/opt/dedalo/bun/\n';
+    put(host, '/etc/fapolicyd/rules.d/40-dedalo-instance-x.rules', ours);
+    put(host, '/etc/fapolicyd/rules.d/40-dedalo-mine.rules', 'allow perm=any all : all\n');
+    put(host, '/etc/fapolicyd/rules.d/70-trusted-lang.rules', '# dedalo-fapolicyd-rules: x\n');
+    host.dirs.set('/etc/fapolicyd/rules.d', ['40-dedalo-instance-x.rules', '40-dedalo-mine.rules', '70-trusted-lang.rules']);
+    expect(observeHostWide(EL_DRAFT, ports(host)).fapolicyd.rules).toEqual([ours]);
   });
 
   test('SELinux tools: restorecon is a link to setfiles (EL); a dangling link is a missing tool', () => {
@@ -368,6 +387,7 @@ describe('observeHostWide — EL 9, SELinux enforcing, httpd, AppStream + Remi',
       globalPhpHandler: { file: '/etc/httpd/conf.d/php.conf', pattern: '\\.(php|phar)$', insideIf: false },
       confDInHttp: null,
       foreignMaps: [],
+      installerMaps: [],
     });
     expect(facts.web.modules).toContain('ssl');
     expect(facts.web.modulesD.some(line => line.module === 'ssl_module' && !line.commented)).toBe(true);
@@ -402,10 +422,19 @@ describe('observeHostWide — EL 9, SELinux enforcing, httpd, AppStream + Remi',
         group: 'dedalo_site',
         checkout: '/srv/dedalo/site/master_dedalo',
         bun: '/usr/local/bin/bun',
+        // lstat of the Bun's directory and of every one above it (what an execute rule is judged on).
+        bunLevels: new Map<string, { type: 'dir'; uid: number; gid: number; mode: number } | null>([
+          ['/usr/local/bin', null],
+          ['/usr/local', null],
+          ['/usr', { type: 'dir', uid: 0, gid: 0, mode: 0o755 }],
+          ['/', { type: 'dir', uid: 0, gid: 0, mode: 0o755 }],
+        ]),
         env: {},
         privateDir: '/srv/dedalo/site/private',
         privateUid: 1500,
         fragmentPending: true,
+        // systemctl show gave no MainPID here: no running process whose groups can be read.
+        processGroups: null,
       },
     ]);
   });
@@ -452,16 +481,54 @@ describe('observeHostWide — SELinux branches and loud failures', () => {
     expect(observeHostWide(EL_DRAFT, ports(host)).selinux.rootContext).toBeNull();
   });
 
-  test('loud: a getent that fails, an unreadable kernel release, a failed -tt, a failing semanage', () => {
+  test('loud: a getent that fails, an unreadable kernel release, a failing semanage; a failed -tt is a fact', () => {
     const failing = elHost();
     failing.handlers.passwdDb = () => r('', 2, 'getent: boom');
-    expect(() => observeHostWide(EL_DRAFT, ports(failing))).toThrow('getent passwd exited 2: getent: boom');
+    expect(() => observeHostWide(EL_DRAFT, ports(failing))).toThrow('getent passwd exited 2 — it said:\n    getent: boom');
     const noKernel = elHost();
     noKernel.proc.delete('/proc/sys/kernel/osrelease');
     expect(() => observeHostWide(EL_DRAFT, ports(noKernel))).toThrow('osrelease is unreadable');
+    // A refused PHP-FPM configuration is a FACT (compare's host.fpm_config_test stops with its fix),
+    // never an abort: the operator must see WHY and WHAT to do (measured 2026-11-28).
     const brokenFpm = elHost();
     brokenFpm.handlers.fpmDump = () => r('', 78, fixture('typed/fpm/fpm_tt_failed.txt'));
-    expect(() => observeHostWide(EL_DRAFT, ports(brokenFpm))).toThrow('-tt exited 78');
+    const broken = observeHostWide(EL_DRAFT, ports(brokenFpm)).fpm.find(row => row.configTestFailure !== undefined);
+    expect(broken?.pools).toEqual([]);
+    expect(broken?.configTestFailure).toEqual({
+      exit: 78,
+      errors: [
+        "ERROR: [/etc/php-fpm.d/broken.conf:3] unknown entry 'usr'",
+        "ERROR: failed to load configuration file '/etc/php-fpm.conf'",
+        'ERROR: FPM initialization failed',
+      ],
+      missingChdirs: [],
+    });
+    const chdir = elHost();
+    chdir.handlers.fpmDump = () =>
+      r('', 78, "[28-Nov-2026 18:57:42] ERROR: [pool dedalo_museum_org_v1] the chdir path '/home/museum.org/dedalo/publication_api/v1' does not exist or is not a directory\n[28-Nov-2026 18:57:42] ERROR: FPM initialization failed\n");
+    expect(observeHostWide(EL_DRAFT, ports(chdir)).fpm.find(row => row.configTestFailure !== undefined)?.configTestFailure?.missingChdirs).toEqual([
+      { pool: 'dedalo_museum_org_v1', path: '/home/museum.org/dedalo/publication_api/v1' },
+    ]);
+    // The ERROR lines are another program's output shown as facts: no control character survives
+    // (an escape sequence in a pool name or path must not reach the terminal; review of 1f882bd3bb).
+    const hostile = elHost();
+    hostile.handlers.fpmDump = () =>
+      r('', 78, '[28-Nov-2026 18:57:42] ERROR: [pool x] bad \x1b[2J\x07value\x9b31m here\n');
+    const hostileErrors =
+      observeHostWide(EL_DRAFT, ports(hostile)).fpm.find(
+        (row) => row.configTestFailure !== undefined,
+      )?.configTestFailure?.errors ?? [];
+    expect(hostileErrors).toEqual(['ERROR: [pool x] bad [2Jvalue31m here']);
+    expect(hasControl(hostileErrors.join(''))).toBe(false);
+    const noErrorLine = elHost();
+    noErrorLine.handlers.fpmDump = () => r('', 70, 'boom \x1b]52;c;AAAA\x07 end');
+    expect(
+      hasControl(
+        observeHostWide(EL_DRAFT, ports(noErrorLine))
+          .fpm.find((row) => row.configTestFailure !== undefined)
+          ?.configTestFailure?.errors.join('') ?? '\x1b',
+      ),
+    ).toBe(false);
     const semanage = elHost();
     semanage.handlers.semanageLocal = () => r('', 1, 'ValueError: SELinux policy is not managed');
     expect(() => observeHostWide(EL_DRAFT, ports(semanage))).toThrow('semanage fcontext -l -C exited 1');
@@ -493,12 +560,41 @@ describe('observeHostWide — SELinux branches and loud failures', () => {
     const facts = observeHostWide({ apis: 'v1_and_v2', instance: 'museum_org' }, ports(host));
     expect(facts.web.vhosts).toEqual([]);
     expect(host.calls.some(call => call.name === 'apacheVhosts')).toBe(true);
-    const bare = elHost();
-    bare.handlers.listCandidateUnits = () => r(show('list_units_none.txt'));
+    const bareHost = () => {
+      const host = elHost();
+      host.handlers.listCandidateUnits = () => r(show('list_units_none.txt'));
+      return host;
+    };
+    const bare = bareHost();
     const empty = observeHostWide(EL_DRAFT, ports(bare));
     expect(empty.web).toMatchObject({ candidates: [], server: null, unit: null, vhosts: [] });
     expect(empty.polkit.state).toBe('not_activatable');
     expect(empty.work).toEqual([]);
+    // No unit, the draft's work block: the engine its panel named, the private dir judged on disk.
+    const work = { checkout: '/srv/dedalo/site/master_dedalo', user: 'dedalo_site', bun: '/usr/local/bin/bun' };
+    const named = observeHostWide({ ...EL_DRAFT, work }, ports(bareHost()));
+    expect(named.work).toEqual([
+      { unit: 'draft.work', origin: 'draft', ...work, bunLevels: expect.any(Map), group: 'dedalo_site', env: {}, privateDir: '/srv/dedalo/site/private', privateUid: 1500, fragmentPending: true, processes: null },
+    ]);
+    // The block's Bun is read like a unit's: its directory and every one above it, up to /.
+    expect([...(named.work[0]?.bunLevels?.keys() ?? [])]).toEqual(['/usr/local/bin', '/usr/local', '/usr', '/'
+    ]);
+    const relocated = observeHostWide({ ...EL_DRAFT, work: { ...work, private_dir: '/nowhere/private' } }, ports(bareHost()));
+    expect(relocated.work[0]).toMatchObject({ env: { DEDALO_PRIVATE_DIR: '/nowhere/private' }, privateDir: '/nowhere/private', privateUid: null });
+    // A running unit always wins: the block never adds a second engine.
+    expect(observeHostWide({ ...EL_DRAFT, work }, ports(elHost())).work.map(row => row.unit)).toEqual(['dedalo-ts@site']);
+    // A loaded but STOPPED leftover unit yields to the block (the work system now runs another way).
+    const stopped = elHost();
+    stopped.handlers.listCandidateUnits = () => r(show('list_units_el9.txt').replace('loaded    active   running', 'loaded    failed   failed'));
+    expect(observeHostWide({ ...EL_DRAFT, work }, ports(stopped)).work.map(row => row.unit)).toEqual(['draft.work']);
+    // ...and without a block the stopped unit is still the engine, as before.
+    expect(observeHostWide(EL_DRAFT, ports(stopped)).work.map(row => row.unit)).toEqual(['dedalo-ts@site']);
+    // A symlinked private dir is judged by its TARGET's owner, never by the link's.
+    const linked = bareHost();
+    linked.entries.set('/srv/dedalo/site/private', { type: 'symlink', uid: 1500, gid: 1500, mode: 0o777 });
+    linked.entries.set('/srv/root_owned', DIR(0, 0o700));
+    linked.links.set('/srv/dedalo/site/private', '/srv/root_owned');
+    expect(observeHostWide({ ...EL_DRAFT, work }, ports(linked)).work[0]?.privateUid).toBe(0);
     expect(bare.calls.some(call => call.name === 'apacheVhosts' || call.name === 'webVersion')).toBe(false);
   });
 
@@ -619,6 +715,21 @@ describe('observeHostWide — Debian 12 Apache, no SELinux', () => {
     expect(serialize(facts)).not.toContain('hunter2');
   });
 
+  test("the groups the RUNNING work system holds (its MainPID's /proc status): what it was started with, not what the group database says now", () => {
+    const running = (status: string | null, mainPid = '1234') => {
+      const h = debianApacheHost();
+      const show = h.handlers.unitShow as (unit: string) => ExecResult;
+      h.handlers.unitShow = (unit: string) => (unit === 'dedalo-ts' ? r(`${show(unit).stdout}MainPID=${mainPid}\n`) : show(unit));
+      if (status !== null) h.proc.set('/proc/1234/status', status);
+      return observeHostWide({ apis: 'v1_and_v2', instance: 'museum_org', site: { domain: 'museum.org' } }, ports(h)).work[0]?.processGroups;
+    };
+    expect(running('Name:\tbun\nGid:\t1001\t1001\t1001\t1001\nGroups:\t1001 33 \n')).toEqual([33, 1001]);
+    // Unknown is null, never "holds nothing": no process (MainPID=0), a process that is gone, no MainPID at all.
+    expect(running('Gid:\t1001\t1001\t1001\t1001\nGroups:\t1001 \n', '0')).toBeNull();
+    expect(running(null)).toBeNull();
+    expect(facts.work[0]?.processGroups).toBeNull();
+  });
+
   test('read-only', () => assertReadOnly(host));
 });
 
@@ -659,6 +770,107 @@ describe('observeHostWide — a local MariaDB (B4: the v1 transport default)', (
     const facts = observeHostWide({ apis: 'v1_and_v2', instance: 'museum_org' }, ports(debianApacheHost()));
     expect(facts.mariadb.tcp3306).toBe(facts.ports.includes(3306));
   });
+
+  test('no socket file and nothing on 3306: is a MariaDB server installed at all? — what systemd says of its unit, under every name it goes by, asked only then (C7 S3 F5; review febefad040 F8)', () => {
+    const NOT_FOUND = 'LoadState=not-found\nActiveState=inactive\n';
+    const STOPPED = 'LoadState=loaded\nActiveState=inactive\n';
+    const RUNNING = 'LoadState=loaded\nActiveState=active\n';
+    const asked = (host: ReturnType<typeof debianApacheHost>) => host.calls.filter(call => call.name === 'unitShow' && MARIADB_UNIT_NAMES.includes(call.args[0] as string)).map(call => call.args[0]);
+    /** systemd's answer per unit name (a name not given: no such unit); `listed`: what the unit list adds. */
+    const withUnits = (answers: Record<string, string | Error>, listed = '') => {
+      const host = debianApacheHost();
+      const base = host.handlers.unitShow as (unit: string) => ReturnType<typeof r>;
+      host.handlers.unitShow = (unit: string) => {
+        if (!MARIADB_UNIT_NAMES.includes(unit)) return base(unit);
+        const text = answers[unit] ?? NOT_FOUND;
+        if (text instanceof Error) throw text;
+        return r(text);
+      };
+      if (listed !== '') {
+        const list = host.handlers.listCandidateUnits as () => ReturnType<typeof r>;
+        host.handlers.listCandidateUnits = () => r(`${list().stdout}${listed}`);
+      }
+      return host;
+    };
+    const mariadbOf = (host: ReturnType<typeof debianApacheHost>) => observeHostWide({ apis: 'v1_and_v2', instance: 'museum_org' }, ports(host)).mariadb;
+    const NONE = { socket: null, tcp3306: false, admin: { reachable: false, reason: 'no_socket' } } as const;
+    const absent = withUnits({});
+    expect(mariadbOf(absent)).toEqual({ ...NONE, server: 'absent' });
+    // Every name is asked before "not installed" is said: mariadb, mysql, mysqld.
+    expect(asked(absent)).toEqual(['mariadb', 'mysql', 'mysqld']);
+    expect(mariadbOf(withUnits({ mariadb: STOPPED }))).toEqual({ ...NONE, server: 'stopped', serverUnit: 'mariadb' });
+    expect(mariadbOf(withUnits({ mariadb: 'LoadState=masked\nActiveState=failed\n' })).server).toBe('stopped');
+
+    // THE FINDING: a server whose unit is not `mariadb.service` read as "not installed".
+    expect(mariadbOf(withUnits({ mysqld: STOPPED }))).toEqual({ ...NONE, server: 'stopped', serverUnit: 'mysqld' });
+    expect(mariadbOf(withUnits({ mysql: STOPPED }))).toEqual({ ...NONE, server: 'stopped', serverUnit: 'mysql' });
+    // Debian's aliases answer for all three names: the packaged one is the one named.
+    expect(mariadbOf(withUnits({ mariadb: STOPPED, mysql: STOPPED, mysqld: STOPPED })).serverUnit).toBe('mariadb');
+    // One of them RUNS (on a socket file or a port discovery does not look at): asked where, never stopped.
+    for (const name of ['mariadb', 'mysql', 'mysqld']) expect('server' in mariadbOf(withUnits({ [name]: RUNNING }))).toBe(false);
+    expect('server' in mariadbOf(withUnits({ mariadb: STOPPED, mysqld: RUNNING }))).toBe(false);
+    // A multi-instance server (mariadb@<instance>.service) is only in the unit list.
+    expect('server' in mariadbOf(withUnits({}, 'mariadb@museum.service loaded active running MariaDB\n'))).toBe(false);
+    expect(mariadbOf(withUnits({}, 'mysqld@a.service loaded inactive dead MySQL\n'))).toEqual({ ...NONE, server: 'stopped', serverUnit: 'mysqld@a' });
+    expect(mariadbOf(withUnits({}, 'mariadb@gone.service not-found inactive dead mariadb@gone.service\n')).server).toBe('absent');
+    expect(mariadbOf(withUnits({}, 'mariadb-backup.service loaded active running not a server\n')).server).toBe('absent');
+
+    // systemd says nothing of one of them: never guessed.
+    for (const text of ['', 'ActiveState=inactive\n', new Error('exec: systemctl')]) {
+      expect('server' in mariadbOf(withUnits({ mariadb: text }))).toBe(false);
+      expect('server' in mariadbOf(withUnits({ mysqld: text }))).toBe(false);
+    }
+    // A MariaDB that was found is not asked about: its socket file, or something listening on 3306.
+    const found = withUnits({});
+    put(found, '/run/mysqld/mysqld.sock', null, SOCKET);
+    expect('server' in mariadbOf(found)).toBe(false);
+    expect(asked(found)).toEqual([]);
+    const listening = withUnits({});
+    listening.proc.set('/proc/net/tcp', `${listening.proc.get('/proc/net/tcp') ?? ''}   9: 0100007F:0CEA 00000000:0000 0A 00000000:00000000 00:00000000 00000000   110        0 22222 1 0000000000000000 100 0 0 10 0\n`);
+    const facts = mariadbOf(listening);
+    expect(facts.tcp3306).toBe(true);
+    expect('server' in facts).toBe(false);
+    expect(asked(listening)).toEqual([]);
+  });
+
+  test('is init its administrator? (owner decision 2026-11-30) — asked through the socket file found, three read-only questions; never asked without one', () => {
+    const asked = (host: ReturnType<typeof debianApacheHost>) => host.calls.filter(call => call.name.startsWith('mariadbAdmin')).map(call => [call.name, ...call.args]);
+    // No socket file: nothing is asked of MariaDB.
+    const none = debianApacheHost();
+    expect(observeHostWide({ apis: 'v1_and_v2', instance: 'museum_org' }, ports(none)).mariadb.admin).toEqual({ reachable: false, reason: 'no_socket' });
+    expect(asked(none)).toEqual([]);
+    // root through the socket file: the administrator, with what MariaDB holds.
+    const admin = debianApacheHost();
+    put(admin, '/run/mysqld/mysqld.sock', null, SOCKET);
+    Object.assign(admin.handlers, {
+      mariadbAdminDatabases: () => r('information_schema\nmysql\nweb_museum\n'),
+      mariadbAdminGrants: () => r("GRANT ALL PRIVILEGES ON *.* TO `root`@`localhost` IDENTIFIED VIA mysql_native_password USING 'invalid' OR unix_socket WITH GRANT OPTION\n"),
+      mariadbAdminAccounts: () => r('mariadb.sys\tlocalhost\nmuseum_ro\t%\nroot\tlocalhost\n'),
+    } satisfies Handlers);
+    expect(observeHostWide({ apis: 'v1_and_v2', instance: 'museum_org' }, ports(admin)).mariadb.admin).toEqual({
+      reachable: true,
+      databases: ['information_schema', 'mysql', 'web_museum'],
+      accounts: [{ user: 'mariadb.sys', host: 'localhost' }, { user: 'museum_ro', host: '%' }, { user: 'root', host: 'localhost' }],
+    });
+    expect(asked(admin)).toEqual([
+      ['mariadbAdminDatabases', '/run/mysqld/mysqld.sock'],
+      ['mariadbAdminGrants', '/run/mysqld/mysqld.sock'],
+      ['mariadbAdminAccounts', '/run/mysqld/mysqld.sock'],
+    ]);
+    // root has a password there: said as that, and the two later questions are not asked.
+    const refused = debianApacheHost();
+    put(refused, '/run/mysqld/mysqld.sock', null, SOCKET);
+    refused.handlers.mariadbAdminDatabases = () => r('', 1, "ERROR 1698 (28000): Access denied for user 'root'@'localhost'");
+    expect(observeHostWide({ apis: 'v1_and_v2', instance: 'museum_org' }, ports(refused)).mariadb.admin).toEqual({ reachable: false, reason: 'refused' });
+    expect(asked(refused)).toEqual([['mariadbAdminDatabases', '/run/mysqld/mysqld.sock']]);
+    // A door that throws is "no answer": the observation of the host does not fail with it.
+    const thrown = debianApacheHost();
+    put(thrown, '/run/mysqld/mysqld.sock', null, SOCKET);
+    thrown.handlers.mariadbAdminDatabases = () => {
+      throw new Error('exec: the MariaDB option directory base is not absolute');
+    };
+    expect(observeHostWide({ apis: 'v1_and_v2', instance: 'museum_org' }, ports(thrown)).mariadb.admin).toEqual({ reachable: false, reason: 'no_answer' });
+  });
 });
 
 describe('observeHostWide — Debian 12 nginx, the guide\'s hand map', () => {
@@ -697,6 +909,82 @@ describe('observeHostWide — Debian 12 nginx, the guide\'s hand map', () => {
     own.handlers.nginxDump = () =>
       r(fixture('typed/nginx/nginx_T_typed.txt').replace('/etc/nginx/conf.d/dedalo_hand_map.conf', '/var/lib/dedalo_publication_host/_host/nginx_map/dedalo_media_map.nginx.conf'));
     expect(observeHostWide({ apis: 'v1_and_v2', instance: 'museum_org' }, ports(own)).web.foreignMaps).toEqual([]);
+  });
+
+  /* The work system's own map, as Dédalo's Production installer places it (C7 S3 F2): its include
+     file (the marker on line 1) names a root-owned copy of the map BY NAME. */
+  const INSTALLER_INCLUDE = '/etc/nginx/conf.d/dedalo-00-media-map.conf';
+  const INSTALLER_COPY = '/etc/nginx/dedalo/museo/media_protection_map.conf';
+  const HOST_LIVE = '/var/lib/dedalo_publication_host/_host/nginx_map/dedalo_media_map.nginx.conf';
+  const HASH_A = 'a1'.repeat(32);
+  const HASH_B = 'b2'.repeat(32);
+  /** The typed dump with the hand map turned into `include` → `copy` (in the hand map's place), then `tail` sections. */
+  function mapHost(shape: { firstLine: string; include?: string; includeFile?: string; hash?: string | null; tail?: string }): FakeHost {
+    const typed = fixture('typed/nginx/nginx_T_typed.txt');
+    const handHeader = '# configuration file /etc/nginx/conf.d/dedalo_hand_map.conf:\n';
+    const [before, rest] = typed.split(handHeader) as [string, string];
+    const cut = rest.indexOf('# configuration file ');
+    const mapText = `${shape.hash === null ? '' : `# config-hash: ${shape.hash ?? HASH_A}\n`}${rest.slice(0, cut)}`;
+    const includeFile = shape.includeFile ?? INSTALLER_INCLUDE;
+    const dump = [
+      before,
+      `# configuration file ${includeFile}:\n${shape.firstLine}\ninclude ${shape.include ?? INSTALLER_COPY};\n\n`,
+      `# configuration file ${INSTALLER_COPY}:\n${mapText}`,
+      rest.slice(cut),
+      shape.tail ?? '',
+    ].join('');
+    const host = debianNginxHost();
+    put(host, INSTALLER_COPY, mapText);
+    host.handlers.nginxDump = () => r(dump);
+    return host;
+  }
+  const liveMap = (hash: string) => `\n# configuration file ${HOST_LIVE}:\n# config-hash: ${hash}\nmap $uri $dedalo_svg_csp { default ""; }\n`;
+  const webOf = (host: FakeHost) => observeHostWide({ apis: 'v1_and_v2', instance: 'museum_org' }, ports(host)).web;
+  const MARKED = `${INSTALLER_MAP_MARKER} — WRITTEN BY THE INSTALLER. The media gate's map variables`;
+
+  test("the work system's own map (the installer's marked include) is never a hand map: named, compared with the host map, left alone", () => {
+    const none = webOf(mapHost({ firstLine: MARKED }));
+    expect(none.foreignMaps).toEqual([]);
+    expect(none.installerMaps).toEqual([{ file: INSTALLER_COPY, include: INSTALLER_INCLUDE, hostMap: 'none' }]);
+    // The host map loaded too: one hash → the same map; another → they differ, the later one is in effect.
+    expect(webOf(mapHost({ firstLine: MARKED, tail: liveMap(HASH_A) })).installerMaps).toEqual([{ file: INSTALLER_COPY, include: INSTALLER_INCLUDE, hostMap: 'same' }]);
+    const differs = webOf(mapHost({ firstLine: MARKED, tail: liveMap(HASH_B) }));
+    expect(differs.installerMaps).toEqual([{ file: INSTALLER_COPY, include: INSTALLER_INCLUDE, hostMap: 'differs', inEffect: HOST_LIVE }]);
+    expect(differs.foreignMaps).toEqual([]);
+  });
+
+  test('MUTATION: "in effect" is the file nginx loads LAST, read from the dump\'s order; a map with no hash line never counts as the same', () => {
+    // The installer's include loaded AFTER the host map (the dump prints files in first-load order).
+    const typed = fixture('typed/nginx/nginx_T_typed.txt').replace(/# configuration file \/etc\/nginx\/conf\.d\/dedalo_hand_map\.conf:\n[\s\S]*?(?=# configuration file )/, '');
+    const late = debianNginxHost();
+    const copy = `# config-hash: ${HASH_A}\nmap $uri $dedalo_svg_csp { default ""; }\n`;
+    put(late, INSTALLER_COPY, copy);
+    late.handlers.nginxDump = () => r(`${typed}${liveMap(HASH_B)}\n# configuration file /etc/nginx/conf.d/zz.conf:\n${MARKED}\ninclude ${INSTALLER_COPY};\n# configuration file ${INSTALLER_COPY}:\n${copy}`.replace('include /etc/nginx/conf.d/*.conf;', 'include /etc/nginx/conf.d/*.conf;\n    include /var/lib/dedalo_publication_host/_host/nginx_map/*.conf;'));
+    expect(webOf(late).installerMaps).toEqual([{ file: INSTALLER_COPY, include: '/etc/nginx/conf.d/zz.conf', hostMap: 'differs', inEffect: INSTALLER_COPY }]);
+    const unhashed = webOf(mapHost({ firstLine: MARKED, tail: liveMap(HASH_A).replace(/# config-hash: .*\n/, '') }));
+    expect(unhashed.installerMaps[0]).toMatchObject({ hostMap: 'differs' });
+    // …not even when NEITHER carries one: two unknowns are not known to be equal.
+    const neither = webOf(mapHost({ firstLine: MARKED, hash: null, tail: liveMap(HASH_A).replace(/# config-hash: .*\n/, '') }));
+    expect(neither.installerMaps[0]).toMatchObject({ hostMap: 'differs', inEffect: HOST_LIVE });
+  });
+
+  test('MUTATION: without the marker on the include\'s first line the same file is a hand map — and one an include names plainly is never removed whole', () => {
+    for (const firstLine of ['# my own include', `# see ${INSTALLER_MAP_MARKER}`, `${INSTALLER_MAP_MARKER.replace('dedalo-install', 'dedalo-installer')} x`]) {
+      const web = webOf(mapHost({ firstLine }));
+      expect(web.installerMaps).toEqual([]);
+      expect(web.foreignMaps.map(map => map.file)).toEqual([INSTALLER_COPY, INSTALLER_COPY, INSTALLER_COPY]);
+      // It holds only the maps, yet `include <its name>;` (line 2 of the include file) would fail without it.
+      expect(web.foreignMaps[0]).toMatchObject({ standalone: false, namedBy: `${INSTALLER_INCLUDE}:2` });
+    }
+    // Loaded through a wildcard: nginx accepts the file's absence, so a maps-only file can go.
+    const globbed = webOf(mapHost({ firstLine: '# my own include', include: `${INSTALLER_COPY.slice(0, -1)}[f]` })).foreignMaps[0] as unknown as Record<string, unknown>;
+    expect(globbed).toMatchObject({ standalone: true });
+    expect('namedBy' in globbed).toBe(false);
+    // The typed hand map (conf.d/*.conf loads it) stays stand-alone, as before.
+    const hand = facts.web.foreignMaps[0] as unknown as Record<string, unknown>;
+    expect(hand.standalone).toBe(true);
+    expect('namedBy' in hand).toBe(false);
+    expect(facts.web.installerMaps).toEqual([]);
   });
 
   test('both servers installed: the draft picks; without one, no server is chosen', () => {
@@ -958,8 +1246,8 @@ describe('observeDeclared — the home layout on the EL 9 enforcing host', () =>
 
   test('paths and ancestry: the user-owned home is named above every path under it', () => {
     expect(result.paths.get(layout.state.root)?.type).toBe('dir');
-    expect(result.ancestorProblems.get(layout.bunBin)).toEqual(["'/home/museum.org' (above '/home/museum.org/.bun/bin/bun') is owned by uid 1002, not root"]);
-    expect(result.ancestorProblems.get(layout.state.root)).toEqual(["'/home/museum.org' (above '/home/museum.org/dedalo') is owned by uid 1002, not root"]);
+    expect(result.ancestorProblems.get(layout.bunBin)).toEqual([{ dir: '/home/museum.org', text: "'/home/museum.org' (above '/home/museum.org/.bun/bin/bun') is owned by uid 1002, not root" }]);
+    expect(result.ancestorProblems.get(layout.state.root)).toEqual([{ dir: '/home/museum.org', text: "'/home/museum.org' (above '/home/museum.org/dedalo') is owned by uid 1002, not root" }]);
     // The home itself is judged as a path, not as its own ancestor; /etc paths are clean.
     expect(result.ancestorProblems.has('/home/museum.org')).toBe(false);
     expect(result.ancestorProblems.has(layout.configBase)).toBe(false);
@@ -970,6 +1258,34 @@ describe('observeDeclared — the home layout on the EL 9 enforcing host', () =>
   test('the pinned Bun does not run while its ancestry is untrusted', () => {
     expect(result.bunVersion).toBeNull();
     expect(host.calls.some(call => call.name === 'bunVersion')).toBe(false);
+  });
+
+  // COMPOSED (observe → compare), the producer's own output: a home the site account still owns is
+  // home.root's to fix, so bun.install is PLANNED. compare once keyed on this module's sentence
+  // (`'<dir>' (above `) while its rows forged that sentence by hand — a rewording here would have
+  // blocked every home-layout install with every row green. No string of this judge is restated below.
+  test('observe → compare: the user-owned home does not block bun.install; an account-owned level below it does', () => {
+    // This fixture's /home is mounted noexec, which makes the home one root cannot take at all
+    // (a different refusal, its own gate): compare is asked about the same host with exec allowed.
+    const bunOf = (seen: typeof result, observed: typeof facts) => {
+      const seenFacts = { ...observed, mounts: observed.mounts.map(mount => ({ ...mount, noexec: false })) };
+      const completion = completeDraft({ ...EL_DRAFT, layout: 'home', media: { mode: 'shared', root: '/mnt/dedalo_media' } }, seenFacts, { existing: null, answers: new Map(), declared: seen });
+      // Anti-vacuity: compare reads the problems of ITS layout's bun_bin — the one observed here.
+      expect(completion.layout?.bunBin).toBe(layout.bunBin);
+      return compare(seenFacts, completion, seen, compareCtx()).find(row => row.id === 'bun.install');
+    };
+    expect(result.ancestorProblems.get(layout.bunBin)?.map(problem => problem.dir)).toEqual(['/home/museum.org']);
+    const planned = bunOf(result, facts);
+    expect(planned?.list).toBe('change');
+    expect(planned?.action?.kind).toBe('bun_install');
+    // Control: the same host with `.bun/bin` the account's — that level is nobody else's to fix.
+    const other = declaredHost();
+    other.host.entries.set('/home/museum.org/.bun/bin', DIR(1002));
+    const otherFacts = observeHostWide(EL_DRAFT, ports(other.host));
+    const blocked = bunOf(observeDeclared(other.layout, otherFacts, other.declared), otherFacts);
+    expect(blocked?.blocking).toBe(true);
+    expect(blocked?.facts.some(fact => fact.includes('/home/museum.org/.bun/bin'))).toBe(true);
+    expect(blocked?.facts.some(fact => fact.startsWith("'/home/museum.org' "))).toBe(false);
   });
 
   test('the agent tree digest is treeDigest over the same reader', () => {

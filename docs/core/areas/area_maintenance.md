@@ -152,8 +152,111 @@ flowchart TB
 !!! warning "Dispatchability is not authorization"
     `apiActions` answers *"is this method reachable at all?"*. It is orthogonal
     to what the operation itself checks. Several widgets add their own
-    conditions on top — the data-version upgrade requires maintenance mode, and
-    the state-writing operations are root-only.
+    conditions on top — the data-version upgrade requires maintenance mode, for
+    example. Who may call each operation is the door class the dispatcher
+    enforces, listed in [Who may run each operation](#who-may-run-each-operation).
+
+## Who may run each operation
+
+Every operation declares a door class, and the dispatcher enforces it before the
+operation runs. Two kinds of caller appear in the table:
+
+- **the superuser** — the root account, and nobody else;
+- **a maintenance admin** — the superuser, or a global administrator or developer
+  granted the maintenance area (`dd88`) at level 2. Giving a colleague that grant
+  lets them run every operation marked *a maintenance admin*, including those
+  that write state: the area and menu lists, counters, caches, database assets,
+  tools, diffusion jobs, backups.
+
+The table is generated from the engine's door table, so it is the rule the
+server applies.
+
+<!-- door-classes:begin — GENERATED from src/core/update/door_class.ts by `bun run scripts/render_door_classes.ts`; never edit by hand -->
+
+| Operation | Class | Who may run it |
+|---|---|---|
+| `add_hierarchy.install_hierarchies` | reversible_admin | a maintenance admin |
+| `add_hierarchy.reset_hierarchies` | destructive_shared | the superuser, in maintenance mode, with a fresh database backup (or `waive_backup: true`), no update run in flight |
+| `build_database_version.build_install_version` | reversible_admin | a maintenance admin |
+| `build_database_version.build_recovery_version_file` | reversible_admin | the superuser |
+| `build_database_version.restore_dd_ontology_recovery_from_file` | destructive_shared | the superuser, in maintenance mode, with a fresh database backup (or `waive_backup: true`), no update run in flight |
+| `build_database_version.seed_preflight` | read | a maintenance admin |
+| `check_config.set_maintenance_mode` | superuser_state | the superuser |
+| `check_config.set_notification` | superuser_state | the superuser |
+| `config_areas.save_config_areas` | reversible_admin | a maintenance admin |
+| `counters_status.get_value` | read | a maintenance admin |
+| `counters_status.modify_counter` | reversible_admin | a maintenance admin |
+| `counters_status.reconcile_media_counters` | reversible_admin | a maintenance admin |
+| `counters_status.repair_all_counters` | reversible_admin | a maintenance admin |
+| `database_info.analyze_db` | reversible_admin | a maintenance admin |
+| `database_info.analyze_statistics` | reversible_admin | a maintenance admin |
+| `database_info.backfill_search_stores` | reversible_admin | a maintenance admin |
+| `database_info.consolidate_tables` | reversible_admin | a maintenance admin |
+| `database_info.optimize_tables` | reversible_admin | a maintenance admin |
+| `database_info.rebuild_db_constraints` | reversible_admin | a maintenance admin |
+| `database_info.rebuild_db_functions` | reversible_admin | a maintenance admin |
+| `database_info.rebuild_db_indexes` | reversible_admin | a maintenance admin |
+| `database_info.rebuild_user_stats` | reversible_admin | a maintenance admin |
+| `database_info.recreate_db_assets` | reversible_admin | a maintenance admin |
+| `database_info.relation_integrity_report` | read | a maintenance admin |
+| `dataframe_control.get_value` | read | a maintenance admin |
+| `dataframe_control.run_check` | read | a maintenance admin |
+| `dataframe_control.run_fix` | reversible_admin | a maintenance admin |
+| `diffusion_server_control.cancel_process` | reversible_admin | a maintenance admin |
+| `diffusion_server_control.get_value` | read | a maintenance admin |
+| `diffusion_server_control.purge_jobs` | reversible_admin | a maintenance admin |
+| `diffusion_server_control.requeue_job` | reversible_admin | a maintenance admin |
+| `diffusion_server_control.retry_pending_deletions` | reversible_admin | a maintenance admin |
+| `diffusion_server_control.set_scheduler` | reversible_admin | a maintenance admin |
+| `error_reports.get_reports` | read | a maintenance admin |
+| `export_hierarchy.export_hierarchy` | reversible_admin | a maintenance admin |
+| `export_hierarchy.export_hierarchy_json` | reversible_admin | a maintenance admin |
+| `export_hierarchy.sync_hierarchy_active_status` | reversible_admin | a maintenance admin |
+| `legacy_passwords.migrate` | reversible_admin | a maintenance admin |
+| `make_backup.get_dedalo_backup_files` | read | a maintenance admin |
+| `make_backup.make_psql_backup` | reversible_admin | a maintenance admin |
+| `media_control.get_value` | read | a maintenance admin |
+| `media_control.rebuild_media_index` | reversible_admin | a maintenance admin |
+| `media_control.set_media_access_mode` | reversible_admin | a maintenance admin |
+| `menu_skip_tipos.save_menu_skip_tipos` | reversible_admin | a maintenance admin |
+| `move_lang.move_lang` | destructive_shared | the superuser, in maintenance mode, with a fresh database backup (or `waive_backup: true`), no update run in flight; its dry run (the default): a maintenance admin |
+| `move_locator.move_locator` | destructive_shared | the superuser, in maintenance mode, with a fresh database backup (or `waive_backup: true`), no update run in flight; its dry run (the default): a maintenance admin |
+| `move_tld.move_tld` | destructive_shared | the superuser, in maintenance mode, with a fresh database backup (or `waive_backup: true`), no update run in flight; its dry run (the default): a maintenance admin |
+| `move_to_portal.move_to_portal` | destructive_shared | the superuser, in maintenance mode, with a fresh database backup (or `waive_backup: true`), no update run in flight; its dry run (the default): a maintenance admin |
+| `move_to_table.move_to_table` | destructive_shared | the superuser, in maintenance mode, with a fresh database backup (or `waive_backup: true`), no update run in flight; its dry run (the default): a maintenance admin |
+| `publication_hosts.apply_rules` | reversible_admin | the superuser |
+| `publication_hosts.build_kit` | reversible_admin | the superuser |
+| `publication_hosts.download_kit` | read | the superuser |
+| `publication_hosts.pair_package` | reversible_admin | the superuser |
+| `publication_hosts.probe` | read | the superuser |
+| `publication_hosts.probe_public` | read | the superuser |
+| `publication_hosts.propose_draft` | reversible_admin | the superuser |
+| `publication_hosts.propose_probe` | read | the superuser |
+| `publication_hosts.push_apis` | reversible_admin | the superuser |
+| `publication_hosts.reconcile_media_copy` | reversible_admin | the superuser |
+| `publication_hosts.remove_draft` | reversible_admin | the superuser |
+| `publication_hosts.remove_host` | reversible_admin | the superuser |
+| `publication_hosts.rollback_api` | reversible_admin | the superuser |
+| `publication_hosts.save_draft` | reversible_admin | the superuser |
+| `publication_hosts.set_host_fields` | reversible_admin | the superuser |
+| `reconcile_status.run_reconcile` | reversible_admin | a maintenance admin |
+| `register_tools.register_tools` | reversible_admin | a maintenance admin |
+| `runtime_info.clear_cache_files` | reversible_admin | a maintenance admin |
+| `runtime_info.clear_session_files` | reversible_admin | a maintenance admin |
+| `serve_code.build_version_from_git_master` | release_build | the superuser |
+| `unit_test.create_test_record` | reversible_admin | a maintenance admin |
+| `unit_test.long_process_stream` | reversible_admin | a maintenance admin |
+| `update_code.cancel_image_update_request` | update_run | the superuser (starts or withdraws an update run) |
+| `update_code.delete_restore_point` | reversible_admin | the superuser |
+| `update_code.request_image_update` | update_run | the superuser (starts or withdraws an update run) |
+| `update_code.restore_code` | destructive_shared | the superuser, in maintenance mode, with a fresh database backup (or `waive_backup: true`), no update run in flight |
+| `update_code.update_code` | update_run | the superuser (starts or withdraws an update run) |
+| `update_data_version.update_data_version` | destructive_shared | the superuser, in maintenance mode, with a fresh database backup (or `waive_backup: true`), no update run in flight |
+| `update_ontology.export_to_translate` | read | a maintenance admin |
+| `update_ontology.rebuild_lang_files` | read | a maintenance admin |
+| `update_ontology.update_ontology` | update_run | the superuser (starts or withdraws an update run) |
+
+<!-- door-classes:end -->
 
 ## The catalog
 
@@ -204,10 +307,10 @@ read-only panel: it reports state through `getValue` or an eager catalog value.
 | widget | category | registered actions |
 | --- | --- | --- |
 | `make_backup` | data | `make_psql_backup`, `get_dedalo_backup_files` |
-| `build_database_version` | data | `build_install_version` — compile the install seed from the repository's own sources plus a chosen ontology release (this master's export, a configured master, or the shipped one) and verify it with a fresh install, as a background job into `<private>/seed_builds/` or this checkout; reads no database (same as `bun run seed:build [--from <master>]`, see [the seed](../../development/ts_install_internals.md#seed)) · `seed_preflight` — what a build needs, each failed check with its fix · download: `GET /dedalo/install/seed_build/<file>` (the newest private build's seed, manifest or `build.json`; maintenance-area callers only) · `build_recovery_version_file`, `restore_dd_ontology_recovery_from_file` |
+| `build_database_version` | data | `build_install_version` — compile the install seed from the repository's own sources plus a chosen ontology release (this master's export, a configured master, or the shipped one) and verify it with a fresh install, as a background job into `<private>/seed_builds/` or this checkout; reads no database (same as `bun run seed:build [--from <master>]`, see [the seed](../../development/ts_install_internals.md#seed)) · `seed_preflight` — what a build needs, each failed check with its fix · download: `GET /dedalo/install/seed_build/<file>` (the newest private build's seed, manifest or `build.json`; maintenance-area callers only) · `build_recovery_version_file` (superuser only) — rebuild the dd_ontology recovery file the offline repair restores from; the file it replaces is kept (the newest 3 generations, `<file>.<time>.prev`), and a build whose ontology looks degraded against the previous file's per-TLD counts (`<file>.counts.json`: rows left out, `dd` empty, a TLD emptied, a TLD shrunk below half) is refused and leaves the file untouched — `accept_shrink: true` lets a shrink through, never an emptied TLD · `restore_dd_ontology_recovery_from_file` |
 | `update_data_version` | data | `update_data_version` |
 | `export_hierarchy` | data | `sync_hierarchy_active_status`, `export_hierarchy` (an explicit list of section tipos of ACTIVE hierarchies; the core `lg` is refused), `export_hierarchy_json` (writes the `hierarchy.json` manifest: active hierarchies + the sha256 of the data files present) — everything lands in the engine's own `install/import/hierarchy`, the directory `add_hierarchy` imports from; see [moving a hierarchy between installations](../../administration/install_new_hierarchies.md#moving-a-hierarchy-between-installations) |
-| `add_hierarchy` | data | `install_hierarchies`, `reset_hierarchies` — import + activate the selected TLDs; `reset` is the destructive re-import |
+| `add_hierarchy` | data | `install_hierarchies`, `reset_hierarchies` — import + activate the selected TLDs; `reset` is the destructive re-import (Import with an installed TLD ticked, behind an acknowledged warning; optional `waive_backup`) |
 | `move_tld`, `move_locator`, `move_to_portal`, `move_to_table`, `move_lang` | migration | one transform action each, named after the widget; the panel value carries the explanation body and the JSON definition files to pick from, so both halves of the `getValue` pair are wired |
 | `check_config` | config | `set_maintenance_mode`, `set_notification` |
 | `config_areas` | config | `save_config_areas` |
@@ -217,7 +320,7 @@ read-only panel: it reports state through `getValue` or an eager catalog value.
 | `register_tools` | config | `register_tools` |
 | `update_code` | config | `update_code`, `restore_code`, `delete_restore_point` — PULL: install a release from a code server |
 | `serve_code` | config | `build_version_from_git_master` — SERVE: the code-server readout and the release builds; catalogued only on a code server or the `development` entity |
-| `legacy_passwords` | migration | `migrate` — the accounts still on a Dédalo v6 password (reversible AES, refused by the login) and their conversion to Argon2id with the v6 key values the administrator types; dry unless `execute:true`, in batches; the same door as `bun run dedalo:migrate-passwords`. `getValue` is the count. No password value, plaintext or typed key is ever answered or logged. Every batch, dry or executed, is recorded in the [activity log](../system/logger.md) by the door itself — `SAVE` on `dd88`, `action: 'legacy_passwords.migrate'`, the actor, `execute`, the converted user `section_id`s and the counts (never a credential) |
+| `legacy_passwords` | migration | `migrate` — the accounts still on a Dédalo v6 password (reversible AES, refused by the login) and their conversion to Argon2id with the v6 key values the administrator types; dry unless `execute:true`, in batches; the same door as `bun run dedalo:migrate-passwords`. `getValue` is the count. No password value, plaintext or typed key is ever answered or logged. Every batch, dry or executed, is recorded in the [activity log](../system/logger.md) by the door itself — `SAVE` on `dd88`, `action: 'legacy_passwords.migrate'`, the actor, `execute`, the converted user `section_id`s and the counts (never a credential); the batches of one click share one `run_id` |
 | `lock_components` | integrity | *(area-level action — see the dispatch table)* |
 | `sequences_status` | integrity | *(read-only panel)* |
 | `media_control` | integrity | `set_media_access_mode`, `rebuild_media_index` |
@@ -229,9 +332,9 @@ read-only panel: it reports state through `getValue` or an eager catalog value.
 | `error_reports` | system | `get_reports` |
 | `publication_api` | diffusion | *(read-only panel)* |
 | `diffusion_server_control` | diffusion | `cancel_process`, `requeue_job`, `purge_jobs`, `set_scheduler`, `retry_pending_deletions` |
-| `publication_hosts` | publication | `apply_rules`, `probe`, `rollback_api`, `set_host_fields`, `remove_host` — all root-only; `getValue` reports whether each host's secrets are present, never their values; hosts are added only by the pairing command on the work host ([operator page](../../install/publication_host.md#pair-it-with-the-work-system)) |
+| `publication_hosts` | publication | `apply_rules`, `probe`, `rollback_api`, `set_host_fields`, `remove_host` — all root-only; `getValue` reports whether each host's secrets are present, never their values; hosts are added only by the pairing command on the work host ([operator page](../../install/publication_host_manual.md#pair-it-with-the-work-system)) |
 | `dedalo_api_test_environment`, `sqo_test_environment` | dev | *(interactive consoles)* |
-| `unit_test` | dev | `create_test_record` (development servers only: refused unless `DEDALO_DEV_MODE` is on), `long_process_stream` |
+| `unit_test` | dev | `create_test_record`, `long_process_stream` (development servers only: both refused unless `DEDALO_DEV_MODE` is on) |
 
 The `system` category also carries a **runtime panel** reporting the running
 engine's version, pid, memory and uptime, and offering real cache and session

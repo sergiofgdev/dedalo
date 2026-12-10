@@ -78,6 +78,7 @@
  */
 
 import { resolve } from 'node:path';
+import { bootstrapMention } from '../../config/units_refresh_command.ts';
 import { DedaloError } from '../errors/dedalo_error.ts';
 import { type DevCertificatePlan, devCertificatePlan } from './dev_certificate.ts';
 import { type DevListenerPlan, devListenerPlan, devListenerWarnings } from './dev_listener.ts';
@@ -2003,6 +2004,10 @@ export const INSTALL_CLI_FLAGS: readonly {
 	{ flag: '--json', key: null, kind: 'bool' },
 	{ flag: '--events-jsonl', key: null, kind: 'bool' },
 	{ flag: '--request-stdin', key: null, kind: 'bool' },
+	// The one maintenance verb (RCD-04): re-stage bin/ and re-render the units of an installed instance.
+	{ flag: '--refresh-units', key: null, kind: 'bool' },
+	// RCX-246: the verb may stage a release older than root's bin/ record only when told to.
+	{ flag: '--allow-downgrade', key: null, kind: 'bool' },
 ]);
 
 const FLAGS_BY_NAME: ReadonlyMap<string, (typeof INSTALL_CLI_FLAGS)[number]> = new Map(
@@ -2070,6 +2075,19 @@ export interface CliInstallInvocation {
 	 * answers AND the secrets without a file or an argv (phase 4, critique B10).
 	 */
 	requestStdin: boolean;
+	/**
+	 * --refresh-units (with `--route production --instance <i>` and nothing else):
+	 * re-stage the instance's root-run scripts and re-render its systemd units from
+	 * its frozen plan, from the sha-verified staged release only (RCD-04 —
+	 * host/production/refresh_units_verb.ts).
+	 */
+	refreshUnits: boolean;
+	/**
+	 * --allow-downgrade (only with --refresh-units): stage a release that orders
+	 * before the one root last staged into the instance's bin/ (RCX-246,
+	 * host/production/release_provenance.ts).
+	 */
+	allowDowngrade: boolean;
 	/** The argv secret flags given (each earns a stderr warning). */
 	argvSecretFlags: string[];
 	errors: string[];
@@ -2118,6 +2136,8 @@ const FRONT_END_SETTERS: ReadonlyMap<string, FrontEndSetter> = new Map<string, F
 	['--json', (invocation) => (invocation.json = true)],
 	['--events-jsonl', (invocation) => (invocation.eventsJsonl = true)],
 	['--request-stdin', (invocation) => (invocation.requestStdin = true)],
+	['--refresh-units', (invocation) => (invocation.refreshUnits = true)],
+	['--allow-downgrade', (invocation) => (invocation.allowDowngrade = true)],
 ]);
 
 /** Apply one parsed flag to the invocation. */
@@ -2206,6 +2226,7 @@ const HEADLESS_SOURCES: readonly ((invocation: CliInstallInvocation) => boolean)
 	(invocation) => invocation.status,
 	(invocation) => invocation.eventsJsonl,
 	(invocation) => invocation.requestStdin,
+	(invocation) => invocation.refreshUnits,
 ];
 
 /** Headless for a reason other than --resume (the one run control --plain may join: it prompts the secrets). */
@@ -2232,6 +2253,7 @@ const RUN_CONTROL_FLAGS: readonly {
 	{ sets: (invocation) => invocation.status, flag: '--status' },
 	{ sets: (invocation) => invocation.eventsJsonl, flag: '--events-jsonl' },
 	{ sets: (invocation) => invocation.requestStdin, flag: '--request-stdin' },
+	{ sets: (invocation) => invocation.refreshUnits, flag: '--refresh-units' },
 ];
 
 /** The flag an answer key sets: its registered flag, else the key spelled with dashes. */
@@ -2248,6 +2270,13 @@ function headlessFlags(invocation: CliInstallInvocation): string[] {
 /** The --plain refusal: names the flags, and says where their answers go instead. */
 const plainRefusal = (flags: readonly string[]): string =>
 	`${flags.join(', ')} cannot be combined with --plain: give the answers on the interactive screens — --plain is the interactive front end and takes no answer flag, --answers, --plan, --list-*, --secrets-stdin, --execute or --root-password`;
+
+/** The verb's flag rule (its bootstrap line: units_refresh_command.ts, the one door). */
+export const REFRESH_UNITS_ALONE_SENTENCE = `--refresh-units takes exactly --route production --instance <i> and no other flag: ${bootstrapMention('--release <archive> --release-sha256 <sha256> -- --route production --instance <i> --refresh-units')}`;
+
+/** --allow-downgrade belongs to the verb alone (RCX-246). */
+export const ALLOW_DOWNGRADE_ALONE_SENTENCE =
+	'--allow-downgrade is a choice of the --refresh-units verb only: it lets the verb stage a release older than the one root last staged into the instance (bin/.release)';
 
 /** The run-control combinations that cannot mean anything — each a parser error. */
 const COMBINATION_RULES: readonly {
@@ -2303,7 +2332,33 @@ const COMBINATION_RULES: readonly {
 		error:
 			'--request-stdin carries the answers and the secrets: it takes no answer flag, --answers or --secrets-stdin',
 	},
+	{
+		refuses: (invocation) => invocation.refreshUnits && !refreshUnitsAlone(invocation),
+		error: REFRESH_UNITS_ALONE_SENTENCE,
+	},
+	{
+		refuses: (invocation) => invocation.allowDowngrade && !invocation.refreshUnits,
+		error: ALLOW_DOWNGRADE_ALONE_SENTENCE,
+	},
 ]);
+
+/** What --refresh-units may NOT be joined by (each a flag the verb has no use for). */
+const REFRESH_UNITS_EXCLUDES: readonly ((invocation: CliInstallInvocation) => boolean)[] = [
+	(invocation) =>
+		RUN_CONTROL_FLAGS.some(({ sets, flag }) => flag !== '--refresh-units' && sets(invocation)),
+	continuing,
+	(invocation) => invocation.plain || invocation.json,
+	(invocation) => invocation.confirmDatabase !== undefined,
+	(invocation) => invocation.writeAnswersPath !== undefined,
+	(invocation) => invocation.argvSecretFlags.length > 0,
+];
+
+/** Is --refresh-units given with `--route production --instance <i>` and nothing else? */
+function refreshUnitsAlone(invocation: CliInstallInvocation): boolean {
+	const keys = Object.keys(invocation.raw).sort().join(',');
+	if (keys !== 'instance,route' || invocation.raw.route !== 'production') return false;
+	return !REFRESH_UNITS_EXCLUDES.some((excluded) => excluded(invocation));
+}
 
 /** The run-control combinations that cannot mean anything, as parser errors. */
 function combinationErrors(invocation: CliInstallInvocation): string[] {
@@ -2337,6 +2392,8 @@ export function answersFromCliArgs(argv: readonly string[]): CliInstallInvocatio
 		json: false,
 		eventsJsonl: false,
 		requestStdin: false,
+		refreshUnits: false,
+		allowDowngrade: false,
 		argvSecretFlags: [],
 		errors: [],
 	};

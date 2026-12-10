@@ -140,8 +140,8 @@ function installFakeExec(script: { configtest?: number[]; reload?: number[]; con
   const reload = [...(script.reload ?? [])];
   const state: FakeExec = { calls: [], seenAtConfigtest: [] };
   const fake: Exec = {
-    async startTrust(): Promise<ExecResult> {
-      throw new Error('rules.apply never starts the trust unit');
+    async mediaAccessLists() {
+      throw new Error('rules tests never read a media access list');
     },
     async webConfigtest(): Promise<ExecResult> {
       state.calls.push('configtest');
@@ -166,6 +166,9 @@ function installFakeExec(script: { configtest?: number[]; reload?: number[]; con
     },
     v2ScratchBoot() {
       throw new Error('rules.apply must never boot a v2 scratch');
+    },
+    async v2ScratchStopOrphans() {
+      throw new Error('rules.apply must never stop a v2 scratch');
     },
     async startHostMap() {
       throw new Error('rules.apply must never start the host map renderer');

@@ -1,0 +1,56 @@
+# WC-2026-11-28-record-delete-one-door — the MCP / agent record delete runs the human delete's orchestration
+
+- **Date:** 2026-11-28 (RC delta audit RCD-05, S2; also closes RCD-06 legs a+b).
+- **Decision:** DEC-12 (gated: `test/unit/mcp_delete_record_door_native.test.ts` — a
+  non-admin `dd128` user whose profile grants `hierarchy1` and `test3` at level 2,
+  `hierarchy1` scratch records declaring scratch TLDs `zzrcdfive` / `zzrcdfived` /
+  `zzrcdfivw` and the protected `test`, one `zzrcdfive1` dd_ontology node, and a
+  `test3` parent/child pair built at runtime).
+- **Shape before (TS):** `dedalo_delete_record` (`src/ai/mcp/tools/records_write.ts`,
+  also the change-plan apply path through `runTool`) ran the level-2 record door, then
+  the bare `deleteSectionRecord` engine. The delete orchestration lived inline in
+  `dd_core_api.delete`, so the agent door skipped all of it: a NON-ADMIN with level 2
+  on `hierarchy1` / `ontology35` deleted a registry record (the human door answers
+  `perm.denied`, global admin only); a superuser deleted it with NO cascade (the TLD's
+  `dd_ontology` nodes, `<tld>0` and its records left dangling) and with no protected /
+  shared-TLD refusal; a tree parent with children was deleted (subtree orphaned); no
+  Activity DELETE row was written.
+- **Shape after (TS):** one module, `src/core/section/record/delete_door.ts`
+  (`deleteRecordsThroughDoor`), runs AFTER each caller's own record door, for both
+  `dd_core_api.delete` and `dedalo_delete_record`: the registry cascade (global admin,
+  `perm.denied` otherwise; every target admitted before the first runs,
+  `ontology.teardown_refused` + `reason`), the children-exist refusal, the engine, the
+  Activity DELETE row, security-cache invalidation and the account revocation seam.
+  MCP specifics: the tool never accepts orphaning (no `delete_with_children`), and a
+  refused parent is a TOOL ERROR `record.delete_children_refused` (409,
+  `details.not_deleted`), nothing deleted — the human door keeps answering it as a
+  notice on a success, unchanged. MCP success payload unchanged (`{deleted: [id]}`).
+- **Human door:** byte-for-byte the same answers (the code moved, not the behaviour);
+  `delete_children_guard`, `delete_multi_native`, `delete_data_native` stay green.
+- **Reason:** an LLM acting as its configured user must never delete what that user
+  could not delete through the web client, nor leave the half-state the human door
+  refuses to leave.
+- **Gate reconciliation:** no parity gate replays the MCP door; no fixture change.
+
+## Addendum 2026-11-30 — the third door closed, the children refusal under the lock (RCX-143, RCX-307)
+
+- **The bulk revert's D2 delete** of a record born in the run (tool_time_machine
+  `bulk_revert_records.ts deleteIfSafe`) called the bare engine. It now goes through
+  `deleteRecordsThroughDoor`, passing `engine: { bulkProcessId, precondition }` (the run id
+  for the role-4 twin, and its own "only the run's values, unreferenced" check). It gains the
+  Activity DELETE row, the security-cache drop and the revocation seam (it called only the
+  seam by hand). A born REGISTRY record (hierarchy1 / ontology35) is never uninstalled by a
+  revert: a door that passes `engine` gets every registry target back in `refused` as
+  `registry_record`, which the revert reports `created_record_kept`. The TLD cascade stays an
+  operator's act through the human/MCP door (global admin).
+- **The children refusal** is the engine's locked `precondition` (evaluated after its
+  `FOR UPDATE` on the parent), no longer a plain read before it. Same answers (`notDeleted` /
+  `record.delete_children_refused`); a child linked while the delete waits is now seen.
+- **`RecordDeleteOutcome.refused`** (new, internal): targets a caller's precondition (or the
+  registry rule) refused, with the reason. `engine.precondition` on `delete_data` is refused
+  `internal.invariant` (the wipe takes no locked precondition).
+- **Census:** `test/unit/delete_door_census_native.test.ts` — the direct callers of
+  `deleteSectionRecord` / `deleteSectionData`, derived from the writer closure; no tool server
+  calls an engine but the owned-hierarchy force rebuild.
+- **Gates:** `bulk_revert_undo_native` (D2 leaves one Activity DELETE row),
+  `delete_children_locked_native` (forced interleave).

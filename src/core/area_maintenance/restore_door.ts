@@ -27,7 +27,9 @@
  *     ts_state.json, so an engine restarted before the operator has read the
  *     report boots refusing non-superusers.
  *  3. RESTORE INTO A SIDECAR `<db>_restoring_<stamp>`, created empty from
- *     template0, with `--single-transaction --exit-on-error --no-owner
+ *     template0 AS THE TARGET'S TWIN — ENCODING 'UTF8', the target's locale and
+ *     ACL, read back before a byte is restored (restore_sidecar_identity.ts,
+ *     RCX-067/068) — with `--single-transaction --exit-on-error --no-owner
  *     --no-privileges`, exit status checked. A failure DROPS the sidecar and
  *     throws `recovery.restore_failed`: the target was never touched.
  *  4. SWAP by two `ALTER DATABASE … RENAME`: target → `<db>_pre_restore_<stamp>`
@@ -106,6 +108,15 @@ import {
 	resolvePgRestore,
 	verifyBackupArtifact,
 } from './backup.ts';
+import {
+	type AclEntry,
+	aclStatements,
+	createSidecarStatement,
+	type DatabaseIdentity,
+	expectedAcl,
+	identityMismatch,
+	readDatabaseIdentity,
+} from './restore_sidecar_identity.ts';
 
 /** Where a run's journal lands, under the backup directory. */
 export const RESTORE_JOURNAL_SUBDIR = 'restores';
@@ -389,17 +400,20 @@ async function restoreIntoSidecar(
 	pgRestoreBin: string,
 	artifact: string,
 ): Promise<Awaited<ReturnType<typeof pgRestoreInto>>> {
+	// The target's own encoding/locale/ACL, read BEFORE the sidecar exists (RCX-067/068).
+	const targetIdentity = await readDatabaseIdentity(ctx, ctx.names.target);
 	const created = await admin(
 		ctx.conn,
 		ctx.maintenanceDatabase,
-		`CREATE DATABASE "${ctx.names.sidecar}" TEMPLATE template0 OWNER ${quoteIdentifier(ctx.conn.user)}`,
+		createSidecarStatement(ctx.names.sidecar, quoteIdentifier(ctx.conn.user), targetIdentity),
 	);
 	if (!created.ok) {
 		throw new DedaloError('recovery.restore_failed', {
-			message: `restore door: cannot create the sidecar '${ctx.names.sidecar}' (the role needs CREATEDB): ${created.stderr}`,
+			message: `restore door: cannot create the sidecar '${ctx.names.sidecar}' (the role needs CREATEDB; the sidecar takes the target's locale with ENCODING 'UTF8'): ${created.stderr}`,
 			coordinates: { phase: 'restore', sidecar: ctx.names.sidecar },
 		});
 	}
+	await twinSidecar(ctx, targetIdentity);
 	const restored = await pgRestoreInto(pgRestoreBin, ctx.conn, ctx.names.sidecar, artifact);
 	if (restored.exitCode !== 0) {
 		const dropped = await dropSidecar(ctx);
@@ -414,6 +428,42 @@ async function restoreIntoSidecar(
 		});
 	}
 	return restored;
+}
+
+/**
+ * The sidecar carries the target's ACL (or, with no target, the installer's
+ * isolation) and UTF8 — read back and compared, or dropped and refused before
+ * pg_restore writes into it (restore_sidecar_identity.ts).
+ */
+async function twinSidecar(ctx: DoorContext, target: DatabaseIdentity | null): Promise<void> {
+	const owner = (await readDatabaseIdentity(ctx, ctx.names.sidecar))?.owner ?? '';
+	const expected = expectedAcl(target, owner);
+	const granted = await admin(
+		ctx.conn,
+		ctx.maintenanceDatabase,
+		aclStatements(ctx.names.sidecar, expected),
+	);
+	const why = granted.ok
+		? await sidecarMismatch(ctx, expected)
+		: `its ACL could not be set: ${granted.stderr}`;
+	if (why === null) return;
+	const dropped = await dropSidecar(ctx);
+	throw new DedaloError('recovery.restore_failed', {
+		message: `restore door: the sidecar '${ctx.names.sidecar}' is not the twin of '${ctx.names.target}' — ${why}; ${dropped.ok ? 'sidecar dropped' : `sidecar NOT dropped (${dropped.stderr})`}, '${ctx.names.target}' untouched`,
+		coordinates: {
+			phase: 'restore',
+			sidecar: ctx.names.sidecar,
+			sidecar_dropped: dropped.ok ? 'yes' : 'no',
+		},
+	});
+}
+
+async function sidecarMismatch(
+	ctx: DoorContext,
+	expected: readonly AclEntry[],
+): Promise<string | null> {
+	const sidecar = await readDatabaseIdentity(ctx, ctx.names.sidecar);
+	return sidecar === null ? 'it does not exist' : identityMismatch(sidecar, expected);
 }
 
 /** Phase 4a: park the existing target under its `_pre_restore_` name; a failure drops the sidecar. */
@@ -561,6 +611,30 @@ function writeJournal(
 	return report;
 }
 
+/** The sentence a refusal after the quiesce phase carries (RCX-213): the stamp stays on. */
+export const MAINTENANCE_STAYS_ON =
+	'maintenance mode is ON (ts_state.json, switched on before the restore began) — switch it off from the maintenance area if you will not run the door again';
+
+/**
+ * Run the phases after the maintenance stamp; a DedaloError they throw names the
+ * stamp in its message (RCX-213: "the database is untouched" was the whole story
+ * the CLI told, and the instance stayed in maintenance with no word of it).
+ */
+async function saysStampOnFailure<T>(stamped: boolean, phases: () => Promise<T>): Promise<T> {
+	try {
+		return await phases();
+	} catch (error) {
+		if (!stamped || !(error instanceof DedaloError)) throw error;
+		throw new DedaloError(error.code, {
+			details: error.details,
+			publicMessage: error.publicMessage,
+			cause: error,
+			message: `${error.message}; ${MAINTENANCE_STAYS_ON}`,
+			coordinates: { ...error.coordinates, maintenance_mode: 'on' },
+		});
+	}
+}
+
 /**
  * The door. Throws a typed refusal from the phase that fired; returns the
  * report (also written as the journal) on success.
@@ -578,13 +652,18 @@ export async function runRestoreDoor(options: RestoreDoorOptions): Promise<Resto
 	const stampMaintenance = door.mode === 'restore';
 	if (stampMaintenance) setServerState({ maintenance_mode: true });
 
-	// ── 3. RESTORE INTO THE SIDECAR ──────────────────────────────────────────
-	const restored = await restoreIntoSidecar(door, pgRestoreBin, options.artifact);
-
-	// ── 4. SWAP: two renames, target untouched until the sidecar is complete ─
-	const previous = targetExists ? await parkTarget(door) : null;
-	await promoteSidecar(door, previous);
-	const previousDropped = await dropPreviousIfAsked(door, previous, door.dropPrevious);
+	// ── 3 + 4. RESTORE INTO THE SIDECAR, then SWAP (two renames, target untouched
+	// until the sidecar is complete). A refusal from here on says the stamp stays.
+	const { restored, previous, previousDropped } = await saysStampOnFailure(
+		stampMaintenance,
+		async () => {
+			const restored = await restoreIntoSidecar(door, pgRestoreBin, options.artifact);
+			const previous = targetExists ? await parkTarget(door) : null;
+			await promoteSidecar(door, previous);
+			const previousDropped = await dropPreviousIfAsked(door, previous, door.dropPrevious);
+			return { restored, previous, previousDropped };
+		},
+	);
 
 	// ── 5. RECONCILE through the plan (restore mode only), then the journal ──
 	// In a rehearsal the plan would run through the pool — bound to the

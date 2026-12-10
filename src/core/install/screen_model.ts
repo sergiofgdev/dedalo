@@ -35,6 +35,7 @@
  */
 
 import { check_password } from '../../../client/dedalo/core/component_password/js/password_policy.js';
+import { trimChars } from '../concepts/linear_text.ts';
 import masterLabels from '../labels/master.json';
 import { identifiableOrigin } from '../resolve/public_reach_rule.ts';
 import { devTrustReviewText } from './dev_certificate.ts';
@@ -85,7 +86,7 @@ import {
 } from './ontology_choice.ts';
 import type { SecretKey } from './run_files.ts';
 import {
-	ENTRY_COMMAND,
+	entryCommand,
 	HELP_LINKS,
 	MARK_TEXT,
 	NOTICE_TEXT,
@@ -1086,10 +1087,11 @@ export function entitySlug(text: string): string {
 		.normalize('NFD')
 		.replace(/\p{M}+/gu, '')
 		.toLowerCase()
-		.replace(/[^a-z0-9]+/g, '_')
-		.replace(/^_+|_+$/g, '');
-	if (slug === '') return 'entity';
-	return /^[a-z]/.test(slug) ? slug : `e_${slug}`;
+		.replace(/[^a-z0-9]+/g, '_');
+	// Edge `_` runs trimmed linearly (W3 ReDoS lint: `_+$` was quadratic on a long interior run).
+	const trimmed = trimChars(slug, '_');
+	if (trimmed === '') return 'entity';
+	return /^[a-z]/.test(trimmed) ? trimmed : `e_${trimmed}`;
 }
 
 /**
@@ -2179,13 +2181,12 @@ export function equivalentCommand(answers: InstallAnswers): string[] {
 
 /**
  * The whole "same as" command line of a plan, as the operator types it: the
- * route's own entry command (ENTRY_COMMAND — `sh install.sh` on docker and
- * trial, `sudo sh install.sh` on production, bun on developer), then the
- * flags. Display only; never a secret.
+ * route's own entry command (screen_text.ts entryCommand — the bootstrap door's line
+ * on the host routes, the root one carrying the bootstrap rule; bun on developer),
+ * the flags its arguments. Display only; never a secret.
  */
 export function sameAsCommand(answers: InstallAnswers): string {
-	const entry = (ENTRY_COMMAND[answers.route] ?? ENTRY_COMMAND.developer ?? '').split(' ');
-	return [...entry, ...equivalentCommand(answers).map(shellQuote)].join(' ');
+	return entryCommand(answers.route, equivalentCommand(answers).map(shellQuote).join(' '));
 }
 
 /** One argv token quoted for a POSIX shell (display only). */

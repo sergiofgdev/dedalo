@@ -188,6 +188,15 @@ export function isHomeLayout(layout: AgentLayout): boolean {
   return under(layout.state.root) && under(layout.agentDir) && under(layout.bunBin);
 }
 
+/**
+ * Does provision apply create the site's own web log directory and render its rotation? The home
+ * layout, unless the declaration says the vhost's logs are rotated elsewhere (layout.ts
+ * DeclaredSite.web_logs). ONE answer for the plan's directories, the renderer and init's reads.
+ */
+export function siteLogsProvisioned(layout: AgentLayout): boolean {
+  return isHomeLayout(layout) && layout.site?.webLogs === 'site_dir';
+}
+
 /** The S9 label table for this layout, in table order. */
 export function selinuxRules(layout: AgentLayout, facts: SelinuxRuleFacts = DEFAULT_RULE_FACTS): FcontextRule[] {
   const S = layout.state.root;
@@ -376,15 +385,20 @@ export function labelScope(
  * THE EL DRILL'S INPUTS (spec §9.11): the agent-package files (package-relative) whose behaviour only
  * an SELinux-enforcing EL VM can prove — the S9 label table, the renderers EL runs (pool, include,
  * units, their dated directives, the nginx map pieces), the parsers of EL discovery, install.sh, and
- * the fapolicyd trust set, its oneshot and its parser (owner decision 2026-10-09). The
+ * the instance's fapolicyd rule set, its renderer and fapolicyd.conf's parser, and the audit
+ * rotation (its units, its root entry, the chain it seals: real chattr +a/+i on ext4/xfs). EVERY
+ * renderer of a systemd artifact is listed, found from what is rendered (census: tests/provision_selinux). The
  * drill's `--record` digests them into engineering/el_drill_record.json; the root ratchet
  * (test/unit/publication_host_el_drill_record.test.ts) recomputes the digest and is red when any of
  * them changed after the last recorded drill. Sorted; every entry exists (tests/provision_selinux).
  */
 export const EL_DRILL_INPUTS: readonly string[] = Object.freeze([
   'deploy/install.sh',
-  'src/provision/fapolicyd_trust.ts',
-  'src/provision/fapolicyd_trust_main.ts',
+  'src/audit_append.ts',
+  'src/audit_chain.ts',
+  'src/audit_rotate_main.ts',
+  'src/provision/fapolicyd_instance.ts',
+  'src/provision/fapolicyd_rules.ts',
   'src/provision/init/parse/apache.ts',
   'src/provision/init/parse/fapolicyd.ts',
   'src/provision/init/parse/fpm.ts',
@@ -393,11 +407,11 @@ export const EL_DRILL_INPUTS: readonly string[] = Object.freeze([
   // parse/apache.ts's redirect-only classification (which EL vhost may receive the include).
   'src/provision/init/parse/redirect.ts',
   'src/provision/init/parse/selinux.ts',
+  'src/provision/render/audit_rotate.ts',
   'src/provision/render/fpm_pool.ts',
   'src/provision/render/host_map_unit.ts',
   'src/provision/render/nginx_map_include.ts',
   'src/provision/render/systemd_floors.ts',
-  'src/provision/render/trust_unit.ts',
   'src/provision/render/unit_agent.ts',
   'src/provision/render/unit_v2.ts',
   'src/provision/render/web_include.ts',

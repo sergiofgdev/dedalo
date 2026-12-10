@@ -106,15 +106,14 @@ export interface FakeHostState {
   /** Whether releases/<id> already held its sha record when it was scratch-booted (must be never). */
   scratchHadRecord: boolean[];
   scratchBoots: string[];
+  /** Scratch units started and not stopped yet (RCX-267: what systemd would list). */
+  scratchRunning: Map<string, { dir: string; halt: () => void }>;
+  /** Each orphan stop: the unit, and whether its release dir still existed when it was stopped. */
+  orphanStops: { unit: string; dirExisted: boolean }[];
+  /** What an UNHEALTHY scratch boot answers, by the number of the request (from 1); null = a bare 503. */
+  scratchAnswer: ((request: number) => Response) | null;
   restarts: number;
   live: string | null;
-  /**
-   * fapolicyd hosts (releases/trust.ts, with setTrustSeamForTests): what each `startTrust` saw —
-   * `current` and the releases on disk at that moment — and the handler that answers it (default:
-   * none installed = a call is a test failure). The handler plays the root oneshot.
-   */
-  trustCalls: { current: string | null; scratchBoots: number; restarts: number }[];
-  onTrust: (() => Promise<ExecResult>) | null;
 }
 
 export interface FakeReleaseHost {
@@ -133,10 +132,11 @@ export function fakeReleaseHost(): FakeReleaseHost {
     scratchDirs: [],
     scratchHadRecord: [],
     scratchBoots: [],
+    scratchRunning: new Map(),
+    orphanStops: [],
+    scratchAnswer: null,
     restarts: 0,
     live: null,
-    trustCalls: [],
-    onTrust: null,
   };
   const liveServer = Bun.serve({
     hostname: '127.0.0.1',
@@ -155,10 +155,8 @@ export function fakeReleaseHost(): FakeReleaseHost {
     startHostMap: async () => {
       throw new Error('release tests never start the host map renderer');
     },
-    startTrust: async () => {
-      state.trustCalls.push({ current: currentRelease('v2'), scratchBoots: state.scratchBoots.length, restarts: state.restarts });
-      if (state.onTrust === null) throw new Error('this release test has no trust unit (no fapolicyd host)');
-      return state.onTrust();
+    mediaAccessLists: async () => {
+      throw new Error('release tests never read a media access list');
     },
     v2Restart: async () => {
       state.restarts++;
@@ -180,17 +178,34 @@ export function fakeReleaseHost(): FakeReleaseHost {
       const id = basename(releaseDir);
       state.scratchBoots.push(id);
       const healthy = state.scratchHealthy.has(id);
+      let requests = 0;
       const server = Bun.serve({
         hostname: '127.0.0.1',
         port,
-        fetch: () => new Response(null, { status: healthy ? 200 : 503 }),
+        fetch: () => {
+          requests += 1;
+          if (healthy) return new Response(null, { status: 200 });
+          return state.scratchAnswer === null ? new Response(null, { status: 503 }) : state.scratchAnswer(requests);
+        },
       });
+      state.scratchRunning.set(unit.unit, { dir: releaseDir, halt: () => server.stop(true) });
       return {
         unit: unit.unit,
         stop: async () => {
           server.stop(true);
+          state.scratchRunning.delete(unit.unit);
         },
       };
+    },
+    v2ScratchStopOrphans: async () => {
+      const units = [...state.scratchRunning.keys()].sort();
+      for (const unit of units) {
+        const running = state.scratchRunning.get(unit) as { dir: string; halt: () => void };
+        state.orphanStops.push({ unit, dirExisted: existsSync(running.dir) });
+        running.halt();
+        state.scratchRunning.delete(unit);
+      }
+      return units;
     },
   };
   return {
@@ -204,10 +219,12 @@ export function fakeReleaseHost(): FakeReleaseHost {
       state.scratchDirs.length = 0;
       state.scratchHadRecord.length = 0;
       state.scratchBoots.length = 0;
+      for (const running of state.scratchRunning.values()) running.halt();
+      state.scratchRunning.clear();
+      state.orphanStops.length = 0;
+      state.scratchAnswer = null;
       state.restarts = 0;
       state.live = null;
-      state.trustCalls.length = 0;
-      state.onTrust = null;
     },
     close() {
       liveServer.stop(true);

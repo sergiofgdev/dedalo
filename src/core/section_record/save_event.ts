@@ -40,7 +40,13 @@
  * with about-to-be-stale or uncommitted state).
  */
 
-import { deferPostTransaction } from '../db/postgres.ts';
+import {
+	deferPostTransaction,
+	isInTransaction,
+	withSavepointIfInTransaction,
+} from '../db/postgres.ts';
+import { currentOntologyGeneration, mayMemoizeAt } from '../ontology/cache_invalidation.ts';
+import { forgetCacheOrigin, recordCacheOrigin } from '../ontology/cache_origins.ts';
 import {
 	PROFILE_SECTION_TIPO,
 	TOOLS_CONFIG_SECTION_TIPO,
@@ -66,14 +72,22 @@ export function registerRagRecordHook(hook: RagRecordHook | null): void {
 	ragRecordHook = hook;
 }
 
+/** The registered RAG handler — a gate that swaps in its own restores this one after. */
+export function registeredRagRecordHook(): RagRecordHook | null {
+	return ragRecordHook;
+}
+
 /**
  * Fire the RAG seam for a record write/delete. Best-effort: a hook failure is
  * logged and swallowed — it must never fail the triggering write (PHP posture).
  */
 export async function fireRagRecordEvent(event: RagRecordEvent): Promise<void> {
-	if (ragRecordHook === null) return;
+	const hook = ragRecordHook;
+	if (hook === null) return;
 	try {
-		await ragRecordHook(event);
+		// Under a savepoint (RCX-310): the hook's swallowed SQL failure (a missing
+		// queue table) would otherwise leave the save's transaction aborted (25P02).
+		await withSavepointIfInTransaction(() => hook(event));
 	} catch (error) {
 		console.error(
 			`save_event: RAG ${event.kind} hook failed for ${event.sectionTipo}/${event.sectionId}:`,
@@ -91,15 +105,96 @@ const sectionDataListeners = new Set<SectionDataListener>();
  * Idempotent (Set-backed); call once at module load.
  */
 export function registerSectionDataListener(listener: SectionDataListener): void {
+	recordCacheOrigin('section_data', listener);
 	sectionDataListeners.add(listener);
 }
 
 /** Remove a listener — for a gate that registers one for its own run only. */
 export function unregisterSectionDataListener(listener: SectionDataListener): void {
 	sectionDataListeners.delete(listener);
+	forgetCacheOrigin(listener);
+}
+
+/**
+ * THE SECTION-DATA GENERATION (RCX-271, WC-2026-12-06-data-cache-generation):
+ * bumped by every section-data notification, BEFORE its listeners clear. The
+ * twin of cache_invalidation.ts ontologyGeneration for the caches cleared by a
+ * RECORD write (a hierarchy1 / ontology35 registry record, a dd1244 preset): a
+ * build-then-set read captures it before its first await and memoizes only if
+ * no data clear ran meanwhile — else a read that overlapped the write re-seeds
+ * the pre-write answer until the NEXT write to that section. Not request state:
+ * an invalidation counter. THE RULE IS THE CHANNEL'S: every
+ * registerSectionDataListener / createDataCache registrant memoizes through
+ * memoizeDataReadAt / memoizeDerivedReadAt (or the may… predicates on the
+ * assignment line of a single-slot cache) or sits in the pinned exemption list
+ * with its reason — derived census: test/unit/data_cache_generation_native.test.ts
+ * (a TRIPWIRES.md row).
+ */
+let sectionDataGeneration = 0;
+
+/** The current section-data generation (capture BEFORE the read's first await). */
+export function currentSectionDataGeneration(): number {
+	return sectionDataGeneration;
+}
+
+/**
+ * May an answer read under section-data `generation` be memoized now? No when a
+ * data clear ran meanwhile, nor inside an open transaction (the read may see
+ * uncommitted rows that a rollback takes back).
+ */
+export function mayMemoizeDataReadAt(generation: number): boolean {
+	return !isInTransaction() && generation === sectionDataGeneration;
+}
+
+/**
+ * Memoize `value` read under section-data `generation` (captured BEFORE the
+ * read's first await) unless mayMemoizeDataReadAt says no — the answer is still
+ * served by the caller. THE memoize door of a record-derived cache: every
+ * registerSectionDataListener / createDataCache registrant memoizes through it
+ * (or memoizeDerivedReadAt), or sits in the pinned exemption list of
+ * test/unit/data_cache_generation_native.test.ts with its reason.
+ */
+export function memoizeDataReadAt<K, V>(
+	cache: Map<K, V>,
+	key: K,
+	value: V,
+	generation: number,
+): void {
+	if (mayMemoizeDataReadAt(generation)) cache.set(key, value);
+}
+
+/**
+ * memoizeDataReadAt for a cache derived from BOTH channels (record data and the
+ * ontology): memoized only if neither a record write nor an ontology write
+ * overlapped the read (cache_invalidation.ts mayMemoizeAt) and no tx is open.
+ */
+export function memoizeDerivedReadAt<K, V>(
+	cache: Map<K, V>,
+	key: K,
+	value: V,
+	generations: DerivedGenerations,
+): void {
+	if (mayMemoizeDerivedAt(generations)) cache.set(key, value);
+}
+
+/** Both generations a two-channel read captures BEFORE its first await. */
+export interface DerivedGenerations {
+	readonly ontology: number;
+	readonly data: number;
+}
+
+/** Capture both generations (ontology + section data) before a two-channel read. */
+export function currentDerivedGenerations(): DerivedGenerations {
+	return { ontology: currentOntologyGeneration(), data: sectionDataGeneration };
+}
+
+/** May a two-channel answer be memoized now (memoizeDerivedReadAt's predicate)? */
+export function mayMemoizeDerivedAt(generations: DerivedGenerations): boolean {
+	return mayMemoizeAt(generations.ontology) && mayMemoizeDataReadAt(generations.data);
 }
 
 function notifySectionDataListeners(sectionTipo: string): void {
+	sectionDataGeneration++;
 	for (const listener of sectionDataListeners) {
 		try {
 			listener(sectionTipo);

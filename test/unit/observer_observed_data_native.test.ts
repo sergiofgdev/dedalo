@@ -37,12 +37,19 @@
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { config } from '../../src/config/config.ts';
+import { getCounters } from '../../src/core/api/counters.ts';
 import { sql } from '../../src/core/db/postgres.ts';
 import { createSectionRecord } from '../../src/core/section/record/create_record.ts';
 import { deleteSectionRecord } from '../../src/core/section/record/delete_record.ts';
 import { refreshExternalMirror } from '../../src/core/section/record/observers.ts';
 import { saveComponentData } from '../../src/core/section/record/save_component.ts';
 import { hiIndexDisagrees } from '../../src/core/section_record/record_write.ts';
+import {
+	dropSituation,
+	ensureSituation,
+	residueOf,
+	situation,
+} from '../../src/core/test_data/situations/situation.ts';
 import { assertTestDatabase } from '../../src/core/test_data/test_database_marker.ts';
 import { cleanScratchRecord } from '../helpers/test_data.ts';
 
@@ -268,5 +275,208 @@ describe('8. the gone-record rule — a deleted tag target never comes back', ()
 		expect(await hiIndexDisagrees(TAG_SLOT, await slot(legend), await slotIndex(legend))).toBe(
 			false,
 		);
+	}, 120_000);
+});
+
+describe('9-11. a tag payload is TEXT: only its address reaches the mirror (RCX-259, RCX-106)', () => {
+	const forged = (sectionId: number) =>
+		`[svg-n-7--data:{'section_tipo':'${COIN_SECTION}','section_id':'${sectionId}','component_tipo':'${PAYLOAD_COMPONENT}','type':'dd96','tag_id':'9','section_top_tipo':'${LEGEND_SECTION}','section_top_id':'1'}:data]`;
+
+	test('9. a forged type / tag keys are dropped: the item takes the observer’s own type', async () => {
+		const legend = await born(LEGEND_SECTION);
+		await saveLegend(legend, `<p>${forged(coinA)}</p>`);
+		const [item, ...rest] = await slot(legend);
+		expect(rest).toEqual([]);
+		expect(item?.section_id).toBe(coinA); // FLOOR: the tag was mirrored
+		expect(item?.type, 'a payload `type` forged the mirror edge').not.toBe('dd96');
+		expect(item?.tag_id).toBeUndefined();
+		expect(item?.section_top_tipo).toBeUndefined();
+		expect(item?.section_top_id).toBeUndefined();
+		expect(item?.component_tipo).toBe(PAYLOAD_COMPONENT); // the address keeps its component
+		const index = (await sql.unsafe(
+			`SELECT count(*)::int AS n FROM matrix_relation_index
+			  WHERE section_tipo = $1 AND section_id = $2 AND type = 'dd96'`,
+			[LEGEND_SECTION, legend],
+		)) as { n: number }[];
+		expect(index[0]?.n, 'a dd96 edge was indexed from a mirror').toBe(0);
+	}, 120_000);
+
+	test('10. a tag into a section the mirror does not target is not mirrored (the save door’s gate 1)', async () => {
+		// test6380's targets come from hierarchy_types, which resolve to none on the suite
+		// DB (the gate's declared exemption) — so the predicate is driven on a component
+		// that DOES declare its targets: test80, the test3 portal.
+		const { resolveCallerTargets } = await import('../../src/core/relations/picker_constraint.ts');
+		const { keepDeclaredTargets } = await import(
+			'../../src/core/section/record/external_laws/observed_data.ts'
+		);
+		const targets = await resolveCallerTargets('test80', 'test3');
+		expect(targets.length, 'FLOOR: test80 declares its targets').toBeGreaterThan(0);
+		expect(targets).not.toContain(LEGEND_SECTION);
+		const onTarget = { section_tipo: targets[0] as string, section_id: 1 };
+		const offTarget = { section_tipo: LEGEND_SECTION, section_id: 1 };
+		const { kept, offTarget: named } = await keepDeclaredTargets(
+			{ observerTipo: 'test80' } as never,
+			'test3',
+			[offTarget, onTarget],
+		);
+		expect(kept).toEqual([onTarget]);
+		expect(named).toEqual([LEGEND_SECTION]);
+	}, 120_000);
+
+	test('11. a tag id past int4 names no record: the save and every recompute go on', async () => {
+		const legend = await born(LEGEND_SECTION);
+		const huge = `[svg-n-9--data:{'section_tipo':'${COIN_SECTION}','section_id':'3000000000'}:data]`;
+		await saveLegend(legend, `<p>${huge} ${svgTag(1, coinA)}</p>`);
+		expect(ids(await slot(legend))).toEqual([coinA]);
+		const outcome = await refreshExternalMirror(
+			TAG_SLOT,
+			LEGEND_SECTION,
+			legend,
+			USER_ID,
+			new Date(),
+		);
+		expect(outcome.refusedLaw).toBeUndefined();
+		expect(ids(await slot(legend))).toEqual([coinA]);
+	}, 120_000);
+});
+
+// ── 12. the off-target gate WIRED into the mirror compute (W5 review part 2 #3) ──
+//
+// Test 10 drives the predicate alone; this builds the situation the law reads:
+// a scratch observed_data mirror whose OWN request_config declares its target
+// section, and a legend carrying one tag on target and one off it. The mirror
+// holds only the on-target locator, and the off-target counter moved by one.
+// Red with `targetedTagLocators` unwired from computeObservedData.
+//   zzoxd1   section (the legend host)
+//     zzoxd2   component_text_area  the legend, observed by zzoxd3
+//     zzoxd3   component_portal     the mirror — targets [zzoxd10], set_observed_data svg
+//   zzoxd10  section  ON target
+//   zzoxd20  section  OFF target
+const odt = situation({
+	tld: 'zzoxd',
+	name: 'observed_data declared targets',
+	nodes: [
+		{
+			tipo: 'zzoxd1',
+			parent: 'test1',
+			model: 'section',
+			term: { 'lg-spa': 'Leyenda', 'lg-eng': 'Legend' },
+			relations: [{ tipo: 'test24' }],
+		},
+		{
+			tipo: 'zzoxd2',
+			parent: 'zzoxd1',
+			model: 'component_text_area',
+			order_number: 1,
+			term: { 'lg-spa': 'Texto', 'lg-eng': 'Text' },
+			properties: { observers: [{ section_tipo: 'self', component_tipo: 'zzoxd3' }] },
+		},
+		{
+			tipo: 'zzoxd3',
+			parent: 'zzoxd1',
+			model: 'component_portal',
+			order_number: 2,
+			term: { 'lg-spa': 'Símbolos', 'lg-eng': 'Symbols' },
+			properties: {
+				source: {
+					mode: 'external',
+					request_config: [
+						{
+							type: 'main',
+							sqo: { section_tipo: [{ source: 'section', value: ['zzoxd10'] }] },
+							show: { ddo_map: [{ tipo: 'zzoxd11', parent: 'self', section_tipo: 'self' }] },
+						},
+					],
+					set_observed_data: [
+						{
+							tipo: 'zzoxd2',
+							perform: { function: 'get_locators_of_tags', params: { ar_tags: ['svg'] } },
+						},
+					],
+				},
+				observe: [
+					{
+						component_tipo: 'zzoxd2',
+						server: {
+							perform: {
+								function: 'set_dato_external',
+								params: { save: true, changed: false, current_dato: false, references_limit: 0 },
+							},
+						},
+					},
+				],
+			},
+		},
+		{
+			tipo: 'zzoxd10',
+			parent: 'test1',
+			model: 'section',
+			term: { 'lg-spa': 'Dentro', 'lg-eng': 'On target' },
+			relations: [{ tipo: 'test24' }],
+		},
+		{
+			tipo: 'zzoxd11',
+			parent: 'zzoxd10',
+			model: 'component_input_text',
+			order_number: 1,
+			term: { 'lg-spa': 'Nombre', 'lg-eng': 'Name' },
+		},
+		{
+			tipo: 'zzoxd20',
+			parent: 'test1',
+			model: 'section',
+			term: { 'lg-spa': 'Fuera', 'lg-eng': 'Off target' },
+			relations: [{ tipo: 'test24' }],
+		},
+	],
+	records: [
+		{ section_tipo: 'zzoxd1', section_id: 1, columns: { data: {} } },
+		{ section_tipo: 'zzoxd10', section_id: 1, columns: { data: {} } },
+		{ section_tipo: 'zzoxd20', section_id: 1, columns: { data: {} } },
+	],
+});
+
+const offTargetCount = (): number => getCounters().observers_observed_data_off_target ?? 0;
+
+describe('12. the declared-target gate is WIRED into the observed_data compute', () => {
+	beforeAll(async () => {
+		await dropSituation(odt);
+		await ensureSituation(odt);
+	}, 60_000);
+
+	afterAll(async () => {
+		expect(await dropSituation(odt)).toBe(0);
+		expect(await residueOf(odt)).toBe(0);
+	});
+
+	test('a save of the legend mirrors the on-target tag only; the off-target one is counted', async () => {
+		const tag = (n: number, sectionTipo: string) =>
+			`[svg-n-${n}--data:{'section_tipo':'${sectionTipo}','section_id':'1'}:data]`;
+		const before = offTargetCount();
+		const lang = config.lang.dataLangDefault;
+		const saved = await saveComponentData({
+			componentTipo: 'zzoxd2',
+			sectionTipo: 'zzoxd1',
+			sectionId: 1,
+			lang,
+			changedData: [
+				{
+					action: 'set_data',
+					value: [{ id: 1, lang, value: `<p>${tag(1, 'zzoxd20')} ${tag(2, 'zzoxd10')}</p>` }],
+				},
+			] as never,
+			userId: USER_ID,
+		});
+		expect(saved.ok, saved.message).toBe(true);
+		const rows = (await sql.unsafe(
+			`SELECT relation->'zzoxd3' AS value FROM "${TABLE}" WHERE section_tipo = 'zzoxd1' AND section_id = 1`,
+		)) as { value: Item[] | null }[];
+		const mirrored = (rows[0]?.value ?? []).map(
+			(item) => `${item.section_tipo}/${item.section_id}`,
+		);
+		expect(mirrored, 'FLOOR + verdict: exactly the on-target tag is mirrored').toEqual([
+			'zzoxd10/1',
+		]);
+		expect(offTargetCount() - before).toBe(1);
 	}, 120_000);
 });

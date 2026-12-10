@@ -43,6 +43,7 @@ export const iri_section_id		= 12 // test_component_iri owns test3/12
 export const geo_section_id		= 14 // test_component_geolocation owns test3/14
 export const media_3d_section_id = 15 // test_component_3d owns test3/15
 export const additional_text_area_section_id = 16 // test_additional_text_area owns test3/16
+export const uca_maps_section_id = 17 // the tool_uca_maps suites own test3/17
 
 
 
@@ -96,8 +97,8 @@ export const additional_text_area_section_id = 16 // test_additional_text_area o
 		section_id			: section_id,
 		mode				: mode,
 		lang				: page_globals?.dedalo_data_nolan ?? 'lg-nolan',
-		new_value			: fn.random_locator,
-		new_value_params	: ['dd64','test88']
+		new_value			: fn.datalist_locator,
+		new_value_params	: ['dd64','test88',[1,2]] // dd64 yes/no: its datalist ids
 	})
 
 // component_date
@@ -316,8 +317,8 @@ export const additional_text_area_section_id = 16 // test_additional_text_area o
 		section_id			: section_id,
 		mode				: mode,
 		lang				: page_globals?.dedalo_data_nolan ?? 'lg-nolan',
-		new_value			: fn.random_locator,
-		new_value_params	: ['dd64','test92']
+		new_value			: fn.datalist_locator,
+		new_value_params	: ['dd64','test92',[1,2]] // dd64 yes/no: its datalist ids
 	})
 
 // component_radio_button
@@ -328,8 +329,8 @@ export const additional_text_area_section_id = 16 // test_additional_text_area o
 		section_id			: section_id,
 		mode				: mode,
 		lang				: page_globals?.dedalo_data_nolan ?? 'lg-nolan',
-		new_value			: fn.random_locator,
-		new_value_params	: ['dd64','test87']
+		new_value			: fn.datalist_locator,
+		new_value_params	: ['dd64','test87',[1,2]] // dd64 yes/no: its datalist ids
 	})
 
 // component_relation_children
@@ -442,8 +443,8 @@ export const additional_text_area_section_id = 16 // test_additional_text_area o
 		section_id			: section_id,
 		mode				: mode,
 		lang				: page_globals?.dedalo_data_nolan ?? 'lg-nolan',
-		new_value			: fn.random_locator,
-		new_value_params	: ['dd64','test91']
+		new_value			: fn.datalist_locator,
+		new_value_params	: ['dd64','test91',[1,2]] // dd64 yes/no: its datalist ids
 	})
 
 // component_select_lang

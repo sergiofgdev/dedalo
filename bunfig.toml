@@ -29,9 +29,16 @@ root = "test"
 # (the same module-load side effect production boot performs — see
 # src/core/ontology/resolver.ts seam note).
 # ORDER MATTERS.
-# 1. test_media    — sets DEDALO_TEST_MEDIA_ROOT, which repoints the media root AND arms
-#    the .dedalo_test_media guard. It is FIRST for a second reason on top of the freeze
-#    rule below: the tree is keyed by the SUITE DATABASE NAME, which it derives as
+# 0. daemon_run_roots — names each daemon package's env file (publication/host_agent,
+#    publication/site_builder: a per-run copy of its .env.test, outside the checkout).
+#    Their configs resolve AT IMPORT and process.exit(1) under NODE_ENV=test when neither
+#    the env file nor the package's own .test-tmp exists — a root test importing them
+#    killed the whole single-process run (no JUnit). Node builtins only, so it may go first.
+#    Gate: test/unit/daemon_run_roots_native.test.ts.
+# 1. test_media   — sets DEDALO_TEST_MEDIA_ROOT, which repoints the media root AND arms
+#    the .dedalo_test_media guard. It is the FIRST preload that rewrites process.env for
+#    src/config (only src-free preloads, like 0, may precede it), for a second reason on top
+#    of the freeze rule below: the tree is keyed by the SUITE DATABASE NAME, which it derives as
 #    `<DB_NAME>_test` — so it has to read DB_NAME while it still names the APPLICATION
 #    database, i.e. before test_database rewrites it.
 # 2. test_database — repoints DB_NAME at the dedicated test DB. Both of these have to
@@ -66,9 +73,16 @@ root = "test"
 # 8. engine_state  — sweeps the AI spend ledger, so a suite database is never walked into a
 #    fixture user's budget. Last: it imports the write path (config freeze, the matrix
 #    pool), so it needs 1-3 done.
+# 9. host_agent   — the publication host agent's OWN preload (publication/host_agent/tests/
+#    preload.ts): declares the package checkout (.test-tmp marker) and names a per-run env
+#    file. Root gates import agent modules whose graph reaches its src/config.ts, which
+#    resolves AT IMPORT and process.exit(1)s an undeclared checkout — killing the whole run
+#    before the JUnit reporter writes. Without this the run passed only when some earlier
+#    package run had left .test-tmp behind. No src/ graph; position is free.
 # The DB-touching preloads warn (never throw) when there is no Postgres — the hermetic tier
 # runs on a bare runner, and a throw here would take down all ~2000 tests.
 preload = [
+	"./test/preload/daemon_run_roots.ts",
 	"./test/preload/test_media.ts",
 	"./test/preload/test_database.ts",
 	"./test/preload/suite_mariadb.ts",
@@ -77,4 +91,5 @@ preload = [
 	"./test/preload/canonical_test3.ts",
 	"./test/preload/rag_db.ts",
 	"./test/preload/engine_state.ts",
+	"./publication/host_agent/tests/preload.ts",
 ]

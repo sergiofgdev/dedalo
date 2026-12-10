@@ -10,7 +10,9 @@
 # <repo>/deploy/, the installed copy at /opt/dedalo/bin/dedalo-ts-watchdog.sh
 # (the units point there). The watchdog must stay runnable while the app tree
 # is mid-swap or gone. Refresh after updating (PRODUCTION.md §12):
-#   sudo install -m 0755 deploy/dedalo-ts-watchdog.sh /opt/dedalo/bin/
+#   sudo install -m 0755 "$SRC"/deploy/dedalo-ts-watchdog.sh /opt/dedalo/bin/
+#   ($SRC: a root-owned copy of the release verified against its sha256 — the
+#   installer refreshes these with --refresh-units; never the instance's own tree)
 #
 # Invoked by dedalo-ts-watchdog.service every 30 s (via the .timer). A GREEN
 # probe exits 0 and touches nothing. A RED probe exits non-zero AFTER starting
@@ -167,14 +169,17 @@ if [ -f "$SENTINEL" ] \
 fi
 
 # Red because of a BOOT FACT (update audit 2026-10-29, U-01/U-04; owner rule
-# D-2): this boot's schema migration failed, or the database's data version is
-# AHEAD of the code (older code over a newer database). The server answers;
+# D-2; RCX-069): this boot's schema migration failed, or the database's data
+# version is AHEAD of the code (older code over a newer database) or of an older
+# major no rung starts from (a v6 database never migrated). The server answers;
 # a restart re-reads the same database and a rollback (old code on a moved
 # schema) makes it worse. A human restores a compatible backup or fixes
 # forward — the watchdog only says so, every tick, and never loops a restart.
-if printf '%s' "$HEALTH_BODY" | grep -q '"boot_schema"[[:space:]]*:[[:space:]]*"failed"' \
-	|| printf '%s' "$HEALTH_BODY" | grep -q '"data_version"[[:space:]]*:[[:space:]]*{[^}]*"state"[[:space:]]*:[[:space:]]*"ahead"'; then
-	echo "== watchdog: /health RED on a boot fact (failed boot migration or data version ahead of code) — the server NEEDS A HUMAN: no rollback, no restart; see its journal and $SENTINEL" >&2
+# WHICH reds those are is decided ONCE, by the server: /health carries
+# "needs_human":true (src/core/api/health_payload.ts restartCannotHeal) — this
+# script keeps no list of states of its own.
+if printf '%s' "$HEALTH_BODY" | grep -q '"needs_human"[[:space:]]*:[[:space:]]*true'; then
+	echo "== watchdog: /health RED on a boot fact (failed boot migration, or a data version ahead of the code or not migrated from an older major) — the server NEEDS A HUMAN: no rollback, no restart; see its journal and $SENTINEL" >&2
 	exit 1
 fi
 

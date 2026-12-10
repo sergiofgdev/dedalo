@@ -9,6 +9,7 @@
  * `declaredFor(layout)` is the second pass of a FRESH host (nothing of ours exists yet);
  * `compareCtx()` a source-mode run. Instance `demo`, domain `example.org` (RFC 2606).
  */
+import { dirname } from 'node:path';
 import type { AgentLayout } from '../../src/provision/layout';
 import type { DraftDeclaration } from '../../src/provision/init/draft';
 import type {
@@ -110,13 +111,27 @@ export function appStreamFpm(version = '8.0', overrides: Partial<FpmInstall> = {
   };
 }
 
+/**
+ * WorkUnit.bunLevels for a Bun whose directory is root's alone all the way up (root, 0755) — but
+ * for the rows given (a level owned by an account, writable, a link; null = nothing there).
+ */
+export function bunLevels(bun: string, rows: Record<string, PathFacts | null> = {}): Map<string, PathFacts | null> {
+  const levels = new Map<string, PathFacts | null>();
+  for (let at = dirname(bun); ; at = dirname(at)) {
+    levels.set(at, at in rows ? (rows[at] as PathFacts | null) : { type: 'dir', uid: 0, gid: 0, mode: 0o755 });
+    if (at === '/') return levels;
+  }
+}
+
 export function workUnit(overrides: Partial<WorkUnit> = {}): WorkUnit {
+  const bun = overrides.bun ?? '/opt/dedalo/bun/bin/bun';
   return {
     unit: 'dedalo-ts',
     user: 'dedalo',
     group: 'dedalo',
     checkout: '/opt/dedalo/master_dedalo',
-    bun: '/opt/dedalo/bun/bin/bun',
+    bun,
+    bunLevels: bunLevels(bun),
     env: { DEDALO_PRIVATE_DIR: '/opt/dedalo/private' },
     privateDir: '/opt/dedalo/private',
     privateUid: 1001,
@@ -177,7 +192,7 @@ export function debianHost(): HostFacts {
     polkit: { version: 122, state: 'running' },
     sudo: { present: true, includedir: true, flavor: 'sudo', policyFile: '/etc/sudoers', skipped: [] },
     cpu: { arch: 'x64', avx2: true, musl: false },
-    tools: { unzip: true, chattr: true },
+    tools: { unzip: true, chattr: true, setfacl: true },
     nss: { passwdFilesOnly: true, groupFilesOnly: true, sssDomains: false },
     accounts: {
       users: [
@@ -205,18 +220,19 @@ export function debianHost(): HostFacts {
       unitSandbox: SANDBOX,
       runUser: 'www-data',
       runGroup: 'www-data',
-      modules: ['ssl_module', 'proxy_module', 'proxy_http_module', 'proxy_fcgi_module', 'headers_module', 'rewrite_module'],
+      modules: ['ssl_module', 'alias_module', 'proxy_module', 'proxy_http_module', 'proxy_fcgi_module', 'headers_module', 'rewrite_module'],
       modulesD: [],
       phpModule: false,
       phpModuleOnly: false,
       globalPhpHandler: null,
       confDInHttp: null,
       foreignMaps: [],
+      installerMaps: [],
       vhosts: [vhost()],
     },
     fpm: [debianFpm()],
     ports: [22, 80, 443, 3306],
-    mariadb: { socket: '/run/mysqld/mysqld.sock', tcp3306: true },
+    mariadb: { socket: '/run/mysqld/mysqld.sock', tcp3306: true, admin: { reachable: false, reason: 'refused' } },
     work: [workUnit()],
   };
 }
@@ -397,8 +413,10 @@ export function args(overrides: Partial<InitArgs> = {}): InitArgs {
     decide: new Map(),
     resume: false,
     dryRun: false,
+    questions: false,
     pairName: INSTANCE,
     noPair: false,
+    abort: false,
     ...overrides,
   };
 }
@@ -455,3 +473,35 @@ export function withInstanceAccounts(facts: HostFacts): HostFacts {
     },
   };
 }
+
+/**
+ * A ONE-MACHINE DRAFT AS THE WORK SYSTEM'S PANEL BUILDS IT (src/core/publication_host/drafts.ts
+ * proposeDraft + oneMachineDraftJson): every field the panel knows is in it — the accounts, the
+ * socket group of the account that runs Dédalo, the v2 unit and port, the media tree, the
+ * databases it publishes into, its own entity name and itself (`work`). The reference draft of
+ * the "never ask what a machine knows" ratchet (tests/init_run.test.ts); a root gate
+ * (test/unit/publication_host_final_urls_native.test.ts) holds its KEYS to what the panel writes.
+ */
+export const PANEL_ONE_MACHINE_DRAFT = Object.freeze({
+  instance: 'test',
+  layout: 'home',
+  apis: 'v2_only',
+  listen: { kind: 'unix' },
+  agent_user: 'test_agent',
+  engine_group: 'ded_museo_pubagent',
+  web: { server: 'apache' },
+  site: { domain: DOMAIN },
+  media: { mode: 'shared', root: '/srv/dedalo_media' },
+  v2: { unit: 'dedalo-publication-api-v2-test', user: 'test_v2', port: 3100 },
+  databases: { v2: ['web_museum'] },
+  entity: 'museo',
+  work: { checkout: '/home/dedalo/v7/master_dedalo', user: 'ded_museo', bun: '/home/dedalo/.bun/bin/bun', private_dir: '/home/dedalo/v7/private' },
+} as const satisfies DraftDeclaration);
+
+/** The same, for a site that also serves API v1 (the panel's v1+v2 choice): v1's account and database added, nothing else. */
+export const PANEL_ONE_MACHINE_DRAFT_V1_V2 = Object.freeze({
+  ...PANEL_ONE_MACHINE_DRAFT,
+  apis: 'v1_and_v2',
+  v1: { user: 'test_v1' },
+  databases: { v2: ['web_museum'], v1: 'web_museum' },
+} as const satisfies DraftDeclaration);

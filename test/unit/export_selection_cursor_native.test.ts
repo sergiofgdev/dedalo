@@ -154,11 +154,12 @@ else {
 	const cursorModule = (await import('../../src/diffusion/export/selection_cursor.ts').catch(
 		() => ({}),
 	)) as Partial<CursorModule>;
-	const exportSelectionSlots = (): { slots: number; inUse: number; waiting: number } =>
+	const exportSelectionSlots = (): ReturnType<CursorModule['exportSelectionSlots']> =>
 		cursorModule.exportSelectionSlots?.() ?? {
 			slots: Number.NaN,
 			inUse: Number.NaN,
 			waiting: Number.NaN,
+			requestOwners: Number.NaN,
 		};
 	const openSelectionCursor = ((...args: Parameters<CursorModule['openSelectionCursor']>) => {
 		if (cursorModule.openSelectionCursor === undefined) {
@@ -427,6 +428,9 @@ else {
 
 	/** A TIE-FREE sort: one section, the default (section_id) order. */
 	const TIE_FREE_SQO = { section_tipo: [MAIN], offset: 0 };
+
+	/** The same grants under another user id — the request path's per-user share keys on it (RCX-073). */
+	const asUser = (principal: Principal, userId: number): Principal => ({ ...principal, userId });
 
 	const jobContext = (principal: Principal, options: Record<string, unknown>) => ({
 		principal,
@@ -753,12 +757,21 @@ else {
 		test('6. admission: with every selection slot held, the next open is refused eagerly (export.busy)', async () => {
 			const held: Awaited<ReturnType<typeof openExportGrid>>[] = [];
 			try {
+				// one request-path cursor per user (RCX-073): SLOTS distinct users fill them
 				for (let i = 0; i < SLOTS; i++) {
-					held.push(await openExportGrid(jobContext(admin, exportOptions()), runOptions()));
+					held.push(
+						await openExportGrid(
+							jobContext(asUser(admin, 9_900 + i), exportOptions()),
+							runOptions(),
+						),
+					);
 				}
 				let refusal: unknown = null;
 				try {
-					const extra = await openExportGrid(jobContext(admin, exportOptions()), runOptions());
+					const extra = await openExportGrid(
+						jobContext(asUser(admin, 9_900 + SLOTS), exportOptions()),
+						runOptions(),
+					);
 					await extra.lines.return(undefined);
 				} catch (error) {
 					refusal = error;
@@ -770,6 +783,130 @@ else {
 			} finally {
 				for (const grid of held) await grid.lines.return(undefined);
 			}
+		});
+
+		test('6c. RCX-073 per-user share: ONE request-path cursor per user — the same user is refused (export.too_many_jobs) before the slot check, another user meets the slot bound, a close frees the share', async () => {
+			const first = await openExportGrid(
+				jobContext(asUser(admin, 9_950), exportOptions()),
+				runOptions(),
+			);
+			const outcome = async (userId: number): Promise<string> => {
+				try {
+					const extra = await openExportGrid(
+						jobContext(asUser(admin, userId), exportOptions()),
+						runOptions(),
+					);
+					await extra.lines.return(undefined);
+					return 'admitted';
+				} catch (error) {
+					return String((error as { code?: string }).code);
+				}
+			};
+			try {
+				expect(exportSelectionSlots()).toEqual({
+					slots: SLOTS,
+					inUse: 1,
+					waiting: 0,
+					requestOwners: 1,
+				});
+				expect(await outcome(9_950)).toBe('export.too_many_jobs');
+				// another user: not the share — the slot bound (one slot here) or admitted
+				expect(await outcome(9_951)).toBe(SLOTS > 1 ? 'admitted' : 'export.busy');
+			} finally {
+				await first.lines.return(undefined);
+			}
+			expect(exportSelectionSlots()).toEqual({
+				slots: SLOTS,
+				inUse: 0,
+				waiting: 0,
+				requestOwners: 0,
+			});
+			// the share is free again
+			expect(await outcome(9_950)).toBe('admitted');
+		});
+
+		test('6c2. RCX-073 race: two same-user request-path opens in ONE tick — exactly one is admitted, the other refused export.too_many_jobs (the share is taken in the slot step, before any await)', async () => {
+			const sqo = sanitizeClientSqo(structuredClone(SQO));
+			sqo.limit = null as unknown as number;
+			sqo.offset = 0;
+			const built = await buildSearchSql(sqo, { idsOnly: true });
+			// no await between the two opens: both admission checks run before either settles
+			const settled = await Promise.allSettled([
+				openSelectionCursor(built, { pageRows: 1, owner: 9_970 }),
+				openSelectionCursor(built, { pageRows: 1, owner: 9_970 }),
+			]);
+			try {
+				const admitted = settled.filter((one) => one.status === 'fulfilled');
+				const refused = settled.flatMap((one) =>
+					one.status === 'rejected' ? [String((one.reason as { code?: string }).code)] : [],
+				);
+				expect(admitted.length).toBe(1);
+				expect(refused).toEqual(['export.too_many_jobs']);
+			} finally {
+				for (const one of settled) if (one.status === 'fulfilled') await one.value.close();
+			}
+			expect(exportSelectionSlots()).toEqual({
+				slots: SLOTS,
+				inUse: 0,
+				waiting: 0,
+				requestOwners: 0,
+			});
+		});
+
+		test('6d. RCX-073 lifetime: a request-path cursor past its lifetime is closed (next pull export.deadline_exceeded {limit_s}, not retryable — never consumer_idle: it WAS read), however often it is pulled; the background lane has none', async () => {
+			const sqo = sanitizeClientSqo(structuredClone(SQO));
+			sqo.limit = null as unknown as number;
+			sqo.offset = 0;
+			const built = await buildSearchSql(sqo, { idsOnly: true });
+			const cursor = await openSelectionCursor(built, {
+				pageRows: 1,
+				owner: 9_960,
+				lifetimeMs: 300,
+			});
+			// pulled steadily: the idle window never expires, the lifetime does
+			let refusal: unknown = null;
+			try {
+				const started = Date.now();
+				while (Date.now() - started < 3_000) {
+					const page = await cursor.pages.next();
+					if (page.done === true) break;
+					cursor.consumerWaiting(true);
+					await Bun.sleep(20);
+				}
+			} catch (error) {
+				refusal = error;
+			} finally {
+				await cursor.close();
+			}
+			expect(refusal).toBeInstanceOf(DedaloError);
+			const error = refusal as InstanceType<typeof DedaloError>;
+			expect(error.code).toBe('export.deadline_exceeded');
+			expect(error.details).toEqual({ limit_s: 1 });
+			expect(error.spec.retryable).toBe(false);
+			expect(exportSelectionSlots()).toEqual({
+				slots: SLOTS,
+				inUse: 0,
+				waiting: 0,
+				requestOwners: 0,
+			});
+			// control: the background lane is not cut by the request path's lifetime
+			const queued = await openSelectionCursor(built, {
+				pageRows: 1,
+				admission: 'queue',
+				lifetimeMs: 50,
+			});
+			try {
+				await Bun.sleep(150);
+				expect((await queued.pages.next()).done).toBe(false);
+			} finally {
+				await queued.close();
+			}
+			expect(exportSelectionSlots()).toEqual({
+				slots: SLOTS,
+				inUse: 0,
+				waiting: 0,
+				requestOwners: 0,
+			});
 		});
 
 		test('6b. NO RESERVED SLOT (D4): background cursors may take EVERY slot; a request-path open is then refused (export.busy)', async () => {
@@ -800,7 +937,12 @@ else {
 					}
 					held.push(outcome);
 				}
-				expect(exportSelectionSlots()).toEqual({ slots: SLOTS, inUse: SLOTS, waiting: 0 });
+				expect(exportSelectionSlots()).toEqual({
+					slots: SLOTS,
+					inUse: SLOTS,
+					waiting: 0,
+					requestOwners: 0,
+				});
 				let refusal: unknown = null;
 				try {
 					const extra = await openExportGrid(jobContext(admin, exportOptions()), runOptions());
@@ -812,7 +954,12 @@ else {
 			} finally {
 				for (const cursor of held) await cursor.close();
 			}
-			expect(exportSelectionSlots()).toEqual({ slots: SLOTS, inUse: 0, waiting: 0 });
+			expect(exportSelectionSlots()).toEqual({
+				slots: SLOTS,
+				inUse: 0,
+				waiting: 0,
+				requestOwners: 0,
+			});
 		});
 
 		test('11. page size: a pageRows outside [1, the grid page] is internal.invariant before any slot is taken', async () => {
@@ -1137,11 +1284,20 @@ else {
 				await Bun.sleep(50);
 				// Waiting, not failed: before the lane fix this rejected with export.busy here.
 				expect(settled).toBe(false);
-				expect(exportSelectionSlots()).toEqual({ slots: SLOTS, inUse: SLOTS, waiting: 1 });
+				expect(exportSelectionSlots()).toEqual({
+					slots: SLOTS,
+					inUse: SLOTS,
+					waiting: 1,
+					requestOwners: 1,
+				});
 				// The request path stays eager while a build waits.
 				let refusal: unknown = null;
 				try {
-					const extra = await openExportGrid(jobContext(admin, exportOptions()), runOptions());
+					// another user (the holder's own share would answer too_many_jobs first, RCX-073)
+					const extra = await openExportGrid(
+						jobContext(asUser(admin, 9_970), exportOptions()),
+						runOptions(),
+					);
 					await extra.lines.return(undefined);
 				} catch (error) {
 					refusal = error;
@@ -1151,7 +1307,12 @@ else {
 				await held.lines.return(undefined);
 			}
 			// HANDED OVER, never freed: the waiter holds the slot the grid gave back.
-			expect(exportSelectionSlots()).toEqual({ slots: SLOTS, inUse: SLOTS, waiting: 0 });
+			expect(exportSelectionSlots()).toEqual({
+				slots: SLOTS,
+				inUse: SLOTS,
+				waiting: 0,
+				requestOwners: 0,
+			});
 			const response = (await build) as {
 				ok?: boolean;
 				data?: { job_id: string; status: string; records: number };
@@ -1172,7 +1333,12 @@ else {
 					}
 				}
 			}
-			expect(exportSelectionSlots()).toEqual({ slots: SLOTS, inUse: 0, waiting: 0 });
+			expect(exportSelectionSlots()).toEqual({
+				slots: SLOTS,
+				inUse: 0,
+				waiting: 0,
+				requestOwners: 0,
+			});
 		});
 
 		test('12b. queued admission: the job signal ends the wait (export.cancelled), no job written, nothing held', async () => {
@@ -1185,12 +1351,22 @@ else {
 				controller.abort();
 				const outcome = await build;
 				expect((outcome as { code?: string }).code).toBe('export.cancelled');
-				expect(exportSelectionSlots()).toEqual({ slots: SLOTS, inUse: SLOTS, waiting: 0 });
+				expect(exportSelectionSlots()).toEqual({
+					slots: SLOTS,
+					inUse: SLOTS,
+					waiting: 0,
+					requestOwners: 1,
+				});
 				expect(readerJobDirs()).toEqual(before);
 			} finally {
 				await held.lines.return(undefined);
 			}
-			expect(exportSelectionSlots()).toEqual({ slots: SLOTS, inUse: 0, waiting: 0 });
+			expect(exportSelectionSlots()).toEqual({
+				slots: SLOTS,
+				inUse: 0,
+				waiting: 0,
+				requestOwners: 0,
+			});
 		});
 
 		test('12c. queued admission: a signal that fired BEFORE the open queues is refused at once, never enqueued', async () => {
@@ -1221,12 +1397,22 @@ else {
 						? (outcome as { code?: string }).code
 						: outcome;
 				expect(code).toBe('export.cancelled');
-				expect(exportSelectionSlots()).toEqual({ slots: SLOTS, inUse: SLOTS, waiting: 0 });
+				expect(exportSelectionSlots()).toEqual({
+					slots: SLOTS,
+					inUse: SLOTS,
+					waiting: 0,
+					requestOwners: 1,
+				});
 			} finally {
 				await held.lines.return(undefined);
 				await open;
 			}
-			expect(exportSelectionSlots()).toEqual({ slots: SLOTS, inUse: 0, waiting: 0 });
+			expect(exportSelectionSlots()).toEqual({
+				slots: SLOTS,
+				inUse: 0,
+				waiting: 0,
+				requestOwners: 0,
+			});
 		});
 
 		test('13. release without a pull: a failing DECLARE, an abort while the consumer holds control, a cursor never pulled', async () => {

@@ -114,6 +114,10 @@
  *  5. ASSIGNMENT MASKING IS ORDER-BLIND. A name assigned anywhere in a file is
  *     treated as local to it. A script that read a variable from the
  *     environment BEFORE assigning it would be missed.
+ *  5b. A QUOTED HEREDOC BODY IS NOT CODE: after `<<'X'`, `<<"X"` or `<<\X` the
+ *     shell expands nothing up to the `X` line, so a template it prints (the
+ *     nginx map `dedalo-media-rules.sh` carries, RCX-248: `$uri`, `$h`) is not an
+ *     environment read. An UNQUOTED heredoc (`<<X`) still expands and is scanned.
  *  6. SCOPE IS `deploy/` UNITS AND SHELL SCRIPTS. `deploy/*.conf` (nginx's
  *     `$host`, `$request_uri` are web-server variables, not environment) and
  *     the compose stacks are out of scope; a compose `environment:` block is a
@@ -206,13 +210,25 @@ function unsingleQuoted(line: string): string {
 	return out;
 }
 
+/** `<<'X'`, `<<"X"`, `<<\X` (also `<<-`): a heredoc whose body never expands (honest limit 5b). */
+const QUOTED_HEREDOC_RE =
+	/<<-?\s*(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)"|\\([A-Za-z_][A-Za-z0-9_]*))/;
+
 function scan(text: string, file: string, isUnit: boolean): ScanResult {
 	const references: Reference[] = [];
 	const assigned = new Set<string>();
 	const provides = new Set<string>();
 	const lines = text.split('\n');
+	let heredocEnd: string | null = null;
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i] as string;
+		// Honest limit 5b: inside a quoted heredoc body until its delimiter line.
+		if (heredocEnd !== null) {
+			if (line.replace(/^\t+/, '') === heredocEnd) heredocEnd = null;
+			continue;
+		}
+		const heredoc = isUnit ? null : QUOTED_HEREDOC_RE.exec(line);
+		if (heredoc) heredocEnd = (heredoc[1] ?? heredoc[2] ?? heredoc[3]) as string;
 		// See honest limit 4: a full-line comment is not code.
 		if (/^\s*#/.test(line)) continue;
 		if (isUnit) {
@@ -366,6 +382,8 @@ interface RetentionScan {
 	readonly deletingRsyncs: readonly { line: string; at: number }[];
 	/** dedalo-tree-backup.sh invocations (logical lines). */
 	readonly treeBackups: readonly { line: string; at: number }[];
+	/** dedalo-db-backup.sh invocations (logical lines) — RCX-086: a dump series is pruned too. */
+	readonly dbBackups: readonly { line: string; at: number }[];
 	/** Does the file build --link-dest generations under a stated retention? */
 	readonly generational: boolean;
 }
@@ -375,6 +393,7 @@ function scanRetention(text: string): RetentionScan {
 	const assemblesDelete = lines.some((l) => /\bset\s+--.*--delete\b/.test(l));
 	const deletingRsyncs: { line: string; at: number }[] = [];
 	const treeBackups: { line: string; at: number }[] = [];
+	const dbBackups: { line: string; at: number }[] = [];
 	lines.forEach((line, i) => {
 		// `rsync` as a command, not the word in a message or a `command -v` probe.
 		if (/(^|[\s=;|&(`/])rsync\s+(?!>)/.test(line) && !/command -v rsync|echo|fail "/.test(line)) {
@@ -387,13 +406,16 @@ function scanRetention(text: string): RetentionScan {
 		) {
 			treeBackups.push({ line, at: i + 1 });
 		}
+		if (/dedalo-db-backup\.sh"?\s+--/.test(line) && !/\bcp\b|\bchmod\b|\binstall\b/.test(line)) {
+			dbBackups.push({ line, at: i + 1 });
+		}
 	});
 	// On CODE lines only: dedalo-tree-backup.sh's header explains --link-dest at
 	// length, and a scanner reading comments would call a script that lost the
 	// flag generational on the strength of its own documentation.
 	const code = lines.join('\n');
 	const generational = /--link-dest/.test(code) && (/--keep\b/.test(code) || /\bKEEP\b/.test(code));
-	return { deletingRsyncs, treeBackups, generational };
+	return { deletingRsyncs, treeBackups, dbBackups, generational };
 }
 
 /** A deleting rsync in a file that is NOT a generation store. */
@@ -403,6 +425,11 @@ function bareMirrors(scanned: RetentionScan): number[] {
 /** A tree-backup invocation without `--keep`. */
 function keeplessTreeBackups(scanned: RetentionScan): number[] {
 	return scanned.treeBackups.filter((t) => !/--keep\b/.test(t.line)).map((t) => t.at);
+}
+
+/** A db-backup invocation without `--keep` (the script then prunes nothing and exits 3). */
+function keeplessDbBackups(scanned: RetentionScan): number[] {
+	return scanned.dbBackups.filter((t) => !/--keep\s/.test(t.line)).map((t) => t.at);
 }
 
 /**
@@ -431,6 +458,13 @@ describe('deploy_env_contract_tripwire', () => {
 			'echo "$LOCAL_ONE $BARE ${BRACED} ${WITH_DEFAULT:-x} ${TRIMMED%/} ${#COUNTED}"',
 			'printf "%s" "$1" "$@" "$(date)" "$$"',
 			'for LOOP_VAR in a b; do echo "$LOOP_VAR"; done',
+			"cat <<'QUOTED'",
+			'map $IN_QUOTED_HEREDOC $x {}',
+			'QUOTED',
+			'cat <<PLAIN',
+			'$IN_PLAIN_HEREDOC',
+			'PLAIN',
+			'echo "$AFTER_HEREDOC"',
 		].join('\n');
 		const s = scan(sample, 'sample.sh', false);
 		const names = s.references.map((r) => r.name);
@@ -443,6 +477,11 @@ describe('deploy_env_contract_tripwire', () => {
 		// The negative half: a scanner that matched these would be over-eager.
 		expect(names).not.toContain('COMMENT_ONLY');
 		expect(names).not.toContain('date');
+		// Honest limit 5b: a quoted heredoc body is a literal; an unquoted one expands,
+		// and scanning resumes after the delimiter.
+		expect(names).not.toContain('IN_QUOTED_HEREDOC');
+		expect(names).toContain('IN_PLAIN_HEREDOC');
+		expect(names).toContain('AFTER_HEREDOC');
 
 		// Only the `:-` form is a guarded read.
 		const defaulted = s.references.filter((r) => r.defaulted).map((r) => r.name);
@@ -599,6 +638,26 @@ describe('deploy_env_contract_tripwire', () => {
 			keeplessTreeBackups(s).map((at) => `${s.file}:${at}`),
 		);
 		expect(offenders).toEqual([]);
+	});
+
+	test('G. every dedalo-db-backup.sh invocation prunes its dump series (--keep, RCX-086)', () => {
+		// The systemd reference unit (2: matrix + the commented-out rag line is not code),
+		// both compose stacks, the image updater's pre-update dump.
+		expect(RETENTION_SCANS.flatMap((s) => s.dbBackups).length).toBeGreaterThanOrEqual(4);
+		const offenders = RETENTION_SCANS.flatMap((s) =>
+			keeplessDbBackups(s).map((at) => `${s.file}:${at}`),
+		);
+		expect(offenders).toEqual([]);
+		// positive control: the pre-RCX-086 compose shape is caught, a split --keep is not.
+		const before = scanRetention(
+			[
+				'"$$D/dedalo-db-backup.sh" --label compose --dir /backups/db \\',
+				'  --db-key DB_NAME --pg-dump pg_dump',
+				'"$$D/dedalo-db-backup.sh" --label compose --dir /backups/db \\',
+				'  --keep "$$DEDALO_BACKUP_KEEP" --db-key DB_NAME',
+			].join('\n'),
+		);
+		expect(keeplessDbBackups(before)).toEqual([1]);
 	});
 
 	test('G. positive control — the historical --delete mirror is a bare mirror, the generation build is not', () => {

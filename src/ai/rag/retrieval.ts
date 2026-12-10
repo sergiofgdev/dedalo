@@ -22,16 +22,19 @@ import { DedaloError } from '../../core/errors/dedalo_error.ts';
 import { runSearch } from '../../core/search/search_statement.ts';
 import { buildSearchSql } from '../../core/search/sql_assembler.ts';
 import { getPermissions, type Principal } from '../../core/security/permissions.ts';
+import { noteScopeConsulted } from '../../core/security/scope_ledger.ts';
+import { mapBounded, SIMILAR_SCAN_CONCURRENCY, similarSeedLimit } from '../bounds.ts';
 import { RAG_GROUP_PREFIX } from './config.ts';
 import { getEmbeddingProvider } from './embedding_provider.ts';
 import { collapseToRecords, fuse } from './fusion.ts';
-import type { Candidate } from './types.ts';
+import type { Candidate, RecordLocator } from './types.ts';
 import {
 	denseSearch,
 	getRecordVectors,
 	lexicalSearch,
 	parseChunkMeta,
 	type RagHit,
+	type StoredRecordVector,
 } from './vector_store.ts';
 
 /** A store hit → fusion Candidate (fills provenance the store doesn't carry). */
@@ -79,7 +82,8 @@ export function contributorSectionTipos(chunkMeta: Record<string, unknown> | nul
  * ddo entries of the group, from chunk_meta.contributors). Each is a component
  * of the chunk's host section, so it gates via getPermissions(principal,
  * sectionTipo, componentTipo) — the per-ddo parity of the human read
- * (ddoIsAuthorized). Empty for pre-group / image-path chunks. RAG-01.
+ * (ddoIsAuthorized). RAG-01. An image row records here the role components
+ * that wrote its context (RCD-08); empty for pre-group chunks.
  */
 export function contributorComponentTipos(chunkMeta: Record<string, unknown> | null): string[] {
 	const raw = chunkMeta?.contributors;
@@ -129,6 +133,9 @@ async function aclGate(
 	limit: number,
 	scope?: string[],
 ): Promise<Candidate[]> {
+	// THE RAG doors' record-scope decision (security/scope_ledger.ts): every
+	// candidate passes the section + component grants and the record predicate.
+	noteScopeConsulted();
 	const scopeSet = scope && scope.length > 0 ? new Set(scope) : null;
 	const out: Candidate[] = [];
 	const schemaLevel = new Map<string, number>();
@@ -148,12 +155,10 @@ async function aclGate(
 		//    0. Contributors are always written by the indexer for a stored group
 		//    chunk (a doc with no harvested text is never indexed), so an empty set
 		//    is anomalous → fail CLOSED. A per-component (image-path) chunk gates
-		//    its ONE component.
-		const isGroupChunk = candidate.componentTipo.startsWith(RAG_GROUP_PREFIX);
-		const gateTipos = isGroupChunk
-			? contributorComponentTipos(candidate.chunkMeta)
-			: [candidate.componentTipo];
-		if (isGroupChunk && gateTipos.length === 0) continue; // fail closed
+		//    its ONE component AND the role components that wrote its context
+		//    (RCD-08) — see chunkGateTipos.
+		const gateTipos = chunkGateTipos(candidate);
+		if (gateTipos === null) continue; // fail closed
 		// EVERY chunk additionally requires the section read grant beside its
 		// components (the human read shows the record only when section ≥ 1).
 		// Until P1-3 (SEC-11, 2026-09-03) only a GROUP chunk did: an image chunk
@@ -194,6 +199,43 @@ async function aclGate(
 }
 
 /**
+ * The COMPONENT tipos a chunk is authorized on (beside its section), or null
+ * when the chunk cannot say what fed it (fail closed).
+ *
+ *  - a `rag:<group>` chunk: every contributing host-section component (RAG-01);
+ *    none recorded is anomalous → null.
+ *  - any other chunk: its own component, plus every contributor it records. An
+ *    IMAGE row records the role components whose values wrote its context
+ *    (`source_text`, composed under the system principal — RCD-08): without
+ *    them a role allowed the image but holding 0 on a role received that
+ *    role's value as `context` / a lexical `snippet`, and could probe it through
+ *    the lexical legs. A row that is all or nothing is the group-chunk law: the
+ *    context is one text, so a caller who may not read every part of it does
+ *    not get the row.
+ *  - an image row written before that law (media_tipo + context text, no
+ *    contributors key) cannot say which roles wrote its text → null until the
+ *    next index pass rewrites it (IMAGE_HASH_VERSION img_v3).
+ */
+function chunkGateTipos(candidate: Candidate): string[] | null {
+	const contributors = contributorComponentTipos(candidate.chunkMeta);
+	if (candidate.componentTipo.startsWith(RAG_GROUP_PREFIX)) {
+		return contributors.length > 0 ? contributors : null;
+	}
+	if (isPreLawImageContext(candidate)) return null;
+	return [candidate.componentTipo, ...contributors];
+}
+
+/** An image row carrying context text but no contributors record (pre-RCD-08). */
+function isPreLawImageContext(candidate: Candidate): boolean {
+	const meta = candidate.chunkMeta;
+	return (
+		typeof meta?.media_tipo === 'string' &&
+		!Array.isArray(meta.contributors) &&
+		(candidate.sourceText ?? '') !== ''
+	);
+}
+
+/**
  * Filter candidates to those the principal may read (schema ACL + per-record
  * projects ACL), preserving order and keeping ALL accessible ones (no cap). The
  * reusable chokepoint for the object-retrieval / characterizer paths.
@@ -204,6 +246,49 @@ export async function aclFilterCandidates(
 	scope?: string[],
 ): Promise<Candidate[]> {
 	return aclGate(principal, candidates, candidates.length, scope);
+}
+
+/**
+ * THE SEED GATE (RCD-07). A similarity search reads a caller-named record's
+ * STORED vectors as its query, so the seed is a record read and passes the
+ * SAME gate as every hit: each seed chunk becomes a candidate and goes through
+ * {@link aclGate} — section read grant, the chunk's own component(s) (a group
+ * chunk: every contributing component), and the per-record projects ACL. Only
+ * the chunks the caller could have read survive; none ⇒ `[]`, which every
+ * caller already answers exactly like an unindexed record (no existence oracle).
+ *
+ * Before this gate only the NEIGHBOURS were filtered: naming a record outside
+ * the caller's scope returned its neighbours, proving it exists and disclosing
+ * what it is about through them (and, in hybrid image mode, its context text
+ * became the lexical query). Order-preserving.
+ */
+export async function gateSeedVectors(
+	principal: Principal,
+	seed: RecordLocator,
+	vectors: StoredRecordVector[],
+): Promise<StoredRecordVector[]> {
+	const candidates = vectors.map((vector) => seedCandidate(seed, vector));
+	const readable = new Set(await aclFilterCandidates(principal, candidates));
+	return vectors.filter((_, index) => readable.has(candidates[index] as Candidate));
+}
+
+/** One stored seed chunk as an ACL candidate (only the gate-relevant fields matter). */
+function seedCandidate(seed: RecordLocator, vector: StoredRecordVector): Candidate {
+	return {
+		sectionTipo: seed.sectionTipo,
+		sectionId: seed.sectionId,
+		componentTipo: vector.componentTipo,
+		lang: '',
+		chunkIndex: vector.chunkIndex,
+		// The seed's context text is its hybrid lexical query: the gate must see
+		// it to fail a pre-law image row closed (chunkGateTipos).
+		sourceText: vector.sourceText,
+		sourceKind: null,
+		modality: null,
+		egressClass: null,
+		parentKey: null,
+		chunkMeta: vector.chunkMeta,
+	};
 }
 
 /** Per-record projects-ACL existence check (never an existence oracle). */
@@ -369,11 +454,15 @@ export async function similarTo(
 ): Promise<RagSearchHit[]> {
 	const provider = getEmbeddingProvider();
 	const facetTipo = groupStorageTipo(group);
-	const seedVectors = await getRecordVectors(
-		{ sectionTipo, sectionId },
-		provider.model,
-		'text',
-		facetTipo,
+	const seed = { sectionTipo, sectionId };
+	// The seed is gated BEFORE its vectors are used (RCD-07, gateSeedVectors).
+	const seedVectors = await gateSeedVectors(
+		principal,
+		seed,
+		await getRecordVectors(seed, provider.model, {
+			componentTipo: facetTipo,
+			limit: similarSeedLimit(),
+		}),
 	);
 	// This path does NOT embed — it reuses the seed's STORED vectors, so the
 	// AIX-01 hazard (an absent query vector binding SQL NULL) cannot arise here.
@@ -394,10 +483,11 @@ export async function similarTo(
 	const overFetch = Math.max(limit * 4, 20);
 	// scope pushdown (devil #5): without it the neighbours are the GLOBAL
 	// nearest and a dominant section starves the scoped ones out of the top-K.
-	const perVector = await Promise.all(
-		usableSeeds.map((vector) =>
-			denseSearch(provider.model, vector.embedding, overFetch + 1, facetTipo, scope),
-		),
+	// BOUNDED (RCX-033): the seeds are capped at the door (getRecordVectors(limit),
+	// similarSeedLimit) and scanned SIMILAR_SCAN_CONCURRENCY at a time — never a
+	// seed-sized Promise.all on the small RAG pool.
+	const perVector = await mapBounded(usableSeeds, SIMILAR_SCAN_CONCURRENCY, (vector) =>
+		denseSearch(provider.model, vector.embedding, overFetch + 1, facetTipo, scope),
 	);
 	const lists = perVector.map((hits) =>
 		hits

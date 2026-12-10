@@ -12,7 +12,7 @@ import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import type { ActContext, ActPorts, MapSeedRequest, OperatorEditRequest, TxnResult } from '../src/provision/init/act';
-import { cleanupAfterSuccess, executeItems, readSebool, relocationFileType, relocationLines, resumeOpen, seededPaths, specPath } from '../src/provision/init/act';
+import { cleanupAfterSuccess, executeItems, readSebool, removeInstallerFapolicydRules, relocationFileType, relocationLines, resumeOpen, seededPaths, specPath } from '../src/provision/init/act';
 import type { V1Values, V2Values } from '../src/provision/init/api_config';
 import { openJournal } from '../src/provision/init/journal';
 import { decodeJournal } from '../src/provision/init/journal_format';
@@ -22,6 +22,7 @@ import type { InitAction, Item, ItemList } from '../src/provision/init/types';
 import type { AgentLayout, HostDeclaration } from '../src/provision/layout';
 import { canonicalDeclaration, derive, HOME_ROOT_MODE } from '../src/provision/layout';
 import type { LockHandle } from '../src/provision/lock';
+import { initExec } from '../src/exec';
 import { FakeInitHost, type FakeOs, siteHomeDeclaration } from './support/provision_fake_host';
 
 const INIT_DIR = '/var/lib/dedalo_publication_host_init/test';
@@ -200,7 +201,7 @@ describe('executeItems decides nothing', () => {
     const bare = { ...item({ kind: 'verify_agent' }) };
     delete (bare as { action?: InitAction }).action;
     const report = executeItems([right, bare], w.ctx);
-    expect(report).toEqual({ ok: true, exit: 0, outcomes: [], stillToDo: [] });
+    expect(report).toEqual({ ok: true, exit: 0, outcomes: [], undoIfAbandoned: [] });
     expect(w.host.groups.has('newgroup')).toBe(false);
   });
 });
@@ -258,6 +259,196 @@ describe('accounts (§5.1)', () => {
     const w = makeWorld();
     w.host.entries.delete('/usr/sbin/nologin');
     expect(executeItems([item({ kind: 'user_add_own', name: 'u1' })], w.ctx).outcomes[0]?.detail).toContain('no nologin shell');
+  });
+});
+
+describe("the agent's socket group on one machine (owner decision 2026-11-29)", () => {
+  const GROUP = 'ded_museo_pubagent';
+  const action: InitAction = { kind: 'engine_group', group: GROUP, user: 'ded_museo', unit: 'dedalo-ts', installAccounts: ['test_agent', 'test_v2'] };
+  const groupItem = (over: Partial<Extract<InitAction, { kind: 'engine_group' }>> = {}) => item({ ...action, ...over } as InitAction, 'change', 'account.engine_group');
+  /** The measured Debian 13 host: the work system's installer put www-data in the account's own group; Dédalo runs. */
+  function museum(): World {
+    const w = makeWorld();
+    w.host.users.set('www-data', 33);
+    w.host.users.set('ded_museo', 1500);
+    w.host.groups.set('ded_museo', 1500);
+    w.host.accountGroups.set('ded_museo', { primary: 1500, all: [1500] });
+    w.host.accountGroups.set('www-data', { primary: 33, all: [33, 1500] });
+    w.host.groupMembers.set('ded_museo', ['www-data']);
+    w.host.unitProps.set('dedalo-ts', { LoadState: 'loaded', ActiveState: 'active', User: 'ded_museo' });
+    w.host.units.set('dedalo-ts', { enabled: true, active: true });
+    w.host.startWorkProcess('dedalo-ts');
+    return w;
+  }
+  const socketCalls = (w: World) => w.host.calls.filter(call => /^(groupadd|usermod|restart) /.test(call));
+  const processGids = (w: World) => {
+    const pid = w.host.unitProps.get('dedalo-ts')?.MainPID;
+    return /^Groups:\t(.*)$/m.exec(w.host.procFiles.get(`/proc/${pid}/status`) ?? '')?.[1]?.trim().split(' ').map(Number);
+  };
+
+  test('created, ONLY the account added, Dédalo restarted so the running process has it; www-data and its groups untouched; a re-run is a noop', () => {
+    const w = museum();
+    expect(processGids(w)).toEqual([1500]);
+    const report = executeItems([groupItem()], w.ctx);
+    expect(report).toMatchObject({ ok: true, exit: 0 });
+    expect(socketCalls(w)).toEqual([`groupadd ${GROUP}`, `usermod -aG ${GROUP} ded_museo`, 'restart dedalo-ts']);
+    const gid = w.host.groups.get(GROUP) as number;
+    expect(w.host.groupMembers.get(GROUP)).toEqual(['ded_museo']);
+    expect(processGids(w)).toEqual([1500, gid]);
+    // Nothing else changed: www-data keeps exactly its groups, the account's own group its members.
+    expect(w.host.accountGroups.get('www-data')).toEqual({ primary: 33, all: [33, 1500] });
+    expect(w.host.groupMembers.get('ded_museo')).toEqual(['www-data']);
+    expect(report.outcomes).toEqual([{ item: 'account.engine_group', status: 'done', detail: `created ${GROUP}; added ded_museo to it (no other account); restarted dedalo-ts` }]);
+    const records = decodeJournal(w.journalText()).records.filter(r => r.item === 'account.engine_group');
+    expect(records.map(r => r.phase)).toEqual(['begin', 'done']);
+    expect(records[0]?.detail).toEqual({ group: GROUP, user: 'ded_museo', unit: 'dedalo-ts' });
+    expect(records[1]?.detail).toEqual({ group: GROUP, user: 'ded_museo', created: true, joined: true, restarted: true, unit: 'dedalo-ts' });
+    const before = socketCalls(w).length;
+    const again = executeItems([groupItem()], w.ctx);
+    expect(again.outcomes).toEqual([{ item: 'account.engine_group', status: 'noop', detail: 'already right' }]);
+    expect(socketCalls(w)).toHaveLength(before);
+  });
+
+  test('MUTATION: a group somebody else holds is REFUSED naming them — no groupadd, no usermod, no restart, no member removed', () => {
+    for (const foreign of ['supplementary', 'primary'] as const) {
+      const w = museum();
+      w.host.groups.set(GROUP, 986);
+      if (foreign === 'supplementary') w.host.groupMembers.set(GROUP, ['ded_museo', 'www-data']);
+      else {
+        w.host.groupMembers.set(GROUP, ['ded_museo']);
+        w.host.users.set('intruder', 1600);
+        w.host.accountGroups.set('intruder', { primary: 986, all: [986] });
+      }
+      const members = [...(w.host.groupMembers.get(GROUP) ?? [])];
+      const report = executeItems([groupItem()], w.ctx);
+      expect(report.exit).toBe(3);
+      const name = foreign === 'supplementary' ? 'www-data' : 'intruder';
+      expect(report.outcomes[0]).toMatchObject({ status: 'refused' });
+      expect(report.outcomes[0]?.detail).toContain(`the group '${GROUP}' is also held by '${name}': init never takes an account out of a group, and nothing was changed`);
+      expect(socketCalls(w)).toEqual([]);
+      expect(w.host.groupMembers.get(GROUP)).toEqual(members);
+      expect(phases(w, 'account.engine_group')).toEqual(['begin', 'failed']);
+    }
+  });
+
+  test('each step only when its fact asks for it: an empty group is joined, a held one only restarted, a process that has it is left running', () => {
+    const empty = museum();
+    empty.host.groups.set(GROUP, 986);
+    executeItems([groupItem()], empty.ctx);
+    expect(socketCalls(empty)).toEqual([`usermod -aG ${GROUP} ded_museo`, 'restart dedalo-ts']);
+    // usermod ran earlier (a run that stopped before the restart): the running Dédalo predates it.
+    const stale = museum();
+    stale.host.groups.set(GROUP, 986);
+    stale.host.groupMembers.set(GROUP, ['ded_museo']);
+    stale.host.accountGroups.set('ded_museo', { primary: 1500, all: [1500, 986] });
+    const report = executeItems([groupItem()], stale.ctx);
+    expect(socketCalls(stale)).toEqual(['restart dedalo-ts']);
+    expect(report.outcomes[0]).toMatchObject({ status: 'done', detail: 'restarted dedalo-ts' });
+    expect(processGids(stale)).toEqual([1500, 986]);
+  });
+
+  test('no service runs Dédalo, or it is stopped: nothing is restarted, and the outcome says how it gets the group', () => {
+    const none = museum();
+    const byHand = executeItems([groupItem({ unit: null })], none.ctx);
+    expect(socketCalls(none)).toEqual([`groupadd ${GROUP}`, `usermod -aG ${GROUP} ded_museo`]);
+    expect(byHand.outcomes[0]?.detail).toContain('Dédalo has the group only once it is started again FROM A NEW LOGIN of ded_museo: stop it, log out and in again (an open shell, or a tmux or screen session, keeps the groups it had), check that the command id names ded_museo_pubagent, then start Dédalo the way you start it. To start it without logging in again, give your start command, in quotes, to: sg ded_museo_pubagent -c');
+    const stopped = museum();
+    stopped.host.units.set('dedalo-ts', { enabled: true, active: false });
+    const report = executeItems([groupItem()], stopped.ctx);
+    expect(socketCalls(stopped)).toEqual([`groupadd ${GROUP}`, `usermod -aG ${GROUP} ded_museo`]);
+    expect(report.outcomes[0]?.detail).toContain('dedalo-ts is not running: it has the group when it is next started (systemctl start dedalo-ts)');
+  });
+
+  test('failures stop the run loudly: usermod, the restart, a unit that does not come back, a process still without the group', () => {
+    const usermod = museum();
+    usermod.host.failOn = `usermod -aG ${GROUP} ded_museo`;
+    const failed = executeItems([groupItem(), item({ kind: 'group_add', name: 'later' })], usermod.ctx);
+    expect(failed.exit).toBe(4);
+    expect(failed.outcomes.map(o => o.status)).toEqual(['failed', 'not_reached']);
+    expect(failed.outcomes[0]?.detail).toContain(`usermod -aG ${GROUP} ded_museo exited 1`);
+    expect(socketCalls(usermod)).not.toContain('restart dedalo-ts');
+
+    const restart = museum();
+    restart.host.failOn = 'restart dedalo-ts';
+    expect(executeItems([groupItem()], restart.ctx).outcomes[0]?.detail).toContain('systemctl restart dedalo-ts exited 1');
+
+    const dead = museum();
+    dead.host.restartFails.add('dedalo-ts');
+    expect(executeItems([groupItem()], dead.ctx).outcomes[0]?.detail).toContain('dedalo-ts is not active after its restart; see journalctl -u dedalo-ts');
+
+    // A unit whose process does not take its account's groups (the fake: the restart starts no new process).
+    const deaf = museum();
+    (deaf.ctx as { exec: typeof deaf.host.exec }).exec = { ...deaf.host.exec, restartWorkUnit: () => ({ code: 0, stdout: '', stderr: '' }) };
+    const report = executeItems([groupItem()], deaf.ctx);
+    expect(report.exit).toBe(4);
+    expect(report.outcomes[0]?.detail).toContain(`dedalo-ts was restarted and still runs without the group '${GROUP}'`);
+  });
+
+  test('the restart is judged once the new process has taken its account: the first instants (forked, still root, no groups) are not a failure', () => {
+    const w = museum();
+    const restart = w.host.exec.restartWorkUnit;
+    let final: string | undefined;
+    // systemd says "active" while the main process is the pre-exec child: root, no groups.
+    (w.ctx as { exec: typeof w.host.exec }).exec = {
+      ...w.host.exec,
+      restartWorkUnit: (unit: string) => {
+        const result = restart(unit);
+        const path = `/proc/${w.host.unitProps.get(unit)?.MainPID}/status`;
+        final = w.host.procFiles.get(path);
+        w.host.procFiles.set(path, 'Name:\t(bun)\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t \n');
+        return result;
+      },
+    };
+    let waits = 0;
+    (w.ctx as { sleepSync: (ms: number) => void }).sleepSync = () => {
+      waits += 1;
+      if (waits === 2) w.host.procFiles.set(`/proc/${w.host.unitProps.get('dedalo-ts')?.MainPID}/status`, final as string);
+    };
+    const report = executeItems([groupItem()], w.ctx);
+    expect(report).toMatchObject({ ok: true, exit: 0 });
+    expect(waits).toBe(2);
+    expect(socketCalls(w).filter(call => call === 'restart dedalo-ts')).toHaveLength(1);
+  });
+
+  test('MUTATION: only the account into its own dedicated group — another group or another account is REFUSED before ANY command (no half-done change)', () => {
+    for (const bad of [{ group: 'ded_museo_x' }, { group: 'sudo' }, { user: 'www-data' }, { user: 'root', group: 'root_pubagent' }, { user: 'other', group: GROUP }]) {
+      const w = museum();
+      w.host.users.set('other', 1700);
+      // The REAL doors over a recording spawner: act refuses first, so nothing reaches them (their own rules: init_exec.test.ts).
+      const spawned: string[][] = [];
+      const real = initExec({
+        run: argv => {
+          spawned.push([...argv]);
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      });
+      (w.ctx as { exec: typeof w.host.exec }).exec = { ...w.host.exec, engineGroupCreate: real.engineGroupCreate, engineGroupJoin: real.engineGroupJoin };
+      const report = executeItems([groupItem(bad)], w.ctx);
+      expect(report.exit, JSON.stringify(bad)).toBe(3);
+      expect(report.outcomes[0]?.detail).toContain('nothing was changed');
+      expect(spawned).toEqual([]);
+      expect(socketCalls(w)).toEqual([]);
+    }
+  });
+
+  test("MUTATION: one of this install's own accounts is REFUSED as the account that runs Dédalo — no groupadd, no usermod", () => {
+    const w = museum();
+    w.host.users.set('test_agent', 1800);
+    const report = executeItems([groupItem({ user: 'test_agent', group: 'test_agent_pubagent' })], w.ctx);
+    expect(report.exit).toBe(3);
+    expect(report.outcomes[0]?.detail).toContain('test_agent is one of the accounts of this install (test_agent, test_v2)');
+    expect(socketCalls(w)).toEqual([]);
+    expect(w.host.groups.has('test_agent_pubagent')).toBe(false);
+  });
+
+  test('MUTATION: an account that does not exist is REFUSED before groupadd — no group left half-done', () => {
+    const w = museum();
+    w.host.users.delete('ded_museo');
+    const report = executeItems([groupItem()], w.ctx);
+    expect(report.exit).toBe(3);
+    expect(report.outcomes[0]?.detail).toContain('the account ded_museo does not exist on this server');
+    expect(socketCalls(w)).toEqual([]);
+    expect(w.host.groups.has(GROUP)).toBe(false);
   });
 });
 
@@ -325,7 +516,7 @@ describe('home.root and directories (§5.2)', () => {
     const report = executeItems([homeRoot(), item({ kind: 'provision_apply', instance: 'test' })], w.ctx);
     expect(report.exit).toBe(4);
     expect(w.host.lstat(HOME)?.uid).toBe(0);
-    expect(report.stillToDo).toEqual([`chown 1001:1001 '${HOME}' && chmod 0700 '${HOME}'`]);
+    expect(report.undoIfAbandoned).toEqual([`chown 1001:1001 '${HOME}' && chmod 0700 '${HOME}'`]);
   });
 
   test('mkdir creates root-owned; never chowns an existing directory with other metadata', () => {
@@ -369,7 +560,7 @@ describe('SELinux booleans (§5.3)', () => {
     w.host.failOn = null;
     w.behave.verify = 'failed';
     const later = executeItems([relay(), item({ kind: 'verify_agent' })], w.ctx);
-    expect(later.stillToDo).toEqual(['setsebool -P httpd_can_network_relay off']);
+    expect(later.undoIfAbandoned).toEqual(['setsebool -P httpd_can_network_relay off']);
   });
 
   test('an unreadable boolean is a failure; readSebool parses only its own line', () => {
@@ -463,6 +654,57 @@ describe('Bun (§5.4) and agent code (§5.5)', () => {
       return { outcome: 'done' };
     };
     expect(executeItems([bun()], wrong.ctx).outcomes[0]?.detail).toContain('not the pin 1.4.3');
+  });
+
+  /**
+   * RCX-112. This step is root, and asking a Bun its version RUNS it. The site account that owned
+   * the home before init left `<home>/.dedalo_bun/bin/bun` (the relocated name init itself proposes):
+   * act asked it `--version` before any chain check, as root. Now a program that is not root's alone
+   * is never asked — not before the install (so it is never "already at the pin"), not after it.
+   */
+  const RELOCATED = `${HOME}/.dedalo_bun/bin/bun`;
+  const relocated = (): Item => item({ kind: 'bun_install', archive: `${INIT_DIR}/stage/bun/bun-linux-x64.zip`, sums: null, asset: 'bun-linux-x64', pin: '1.4.3', table: '# bun-v1.4.3', target: RELOCATED }, 'change', 'bun.install');
+  const ran = (w: World): string[] => w.host.calls.filter(call => call.startsWith('bun --version'));
+
+  test.each([
+    ['the file is the account\'s', (w: World) => w.host.seedFile(RELOCATED, '#!/bin/sh\necho 1.4.3\n', 0o755, 1002, 1002)],
+    ['its directory is the account\'s', (w: World) => { w.host.seedFile(RELOCATED, 'x', 0o755); (w.host.entries.get(`${HOME}/.dedalo_bun`) as { uid: number }).uid = 1002; }],
+    ['a directory above is group-writable', (w: World) => { w.host.seedFile(RELOCATED, 'x', 0o755); (w.host.entries.get(`${HOME}/.dedalo_bun/bin`) as { mode: number }).mode = 0o775; }],
+    ['the file is a symbolic link', (w: World) => { w.host.seedFile(RELOCATED, 'x', 0o755); (w.host.entries.get(RELOCATED) as { type: string }).type = 'symlink'; }],
+  ])('a bun_bin that is not root\'s alone is never run, even answering the pin: %s', (_name, plant) => {
+    const w = makeWorld();
+    plant(w);
+    w.host.bunVersions.set(RELOCATED, '1.4.3'); // what the planted program would print
+    // The install port refuses the chain (bun_install.ts): nothing was run to get there.
+    w.behave.bun = 'refused';
+    const result = executeItems([relocated()], w.ctx);
+    expect(result.exit).toBe(3);
+    expect(w.calls).toEqual([`installBun ${RELOCATED}`]);
+    expect(ran(w)).toEqual([]);
+  });
+
+  test('an account\'s bun_bin under a root chain is replaced by the install, then the one root wrote is checked', () => {
+    const w = makeWorld();
+    w.host.seedFile(RELOCATED, '#!/bin/sh\necho 1.4.3\n', 0o755, 1002, 1002);
+    w.host.bunVersions.set(RELOCATED, '1.4.3');
+    const result = executeItems([relocated()], w.ctx);
+    expect(result.outcomes[0]?.status).toBe('done');
+    expect(w.calls).toEqual([`installBun ${RELOCATED}`]);
+    expect(ran(w)).toEqual([`bun --version ${RELOCATED}`]);
+    expect(w.host.lstat(RELOCATED)).toMatchObject({ type: 'file', uid: 0 });
+  });
+
+  test('a target still not root\'s alone after the install is refused with the fix, not run', () => {
+    const w = makeWorld();
+    (w.ctx.ports as { installBun: ActPorts['installBun'] }).installBun = req => {
+      w.host.seedFile(req.target, 'x', 0o755, 1002, 1002);
+      w.host.bunVersions.set(req.target, '1.4.3');
+      return { outcome: 'done' };
+    };
+    const result = executeItems([relocated()], w.ctx);
+    expect(result.exit).toBe(3);
+    expect(result.outcomes[0]?.detail).toMatch(/was not run to check its version: .*bun is not root's \(uid 1002\).*declare a bun_bin under one \(for example \/opt\/dedalo\/bun\/1\.4\.3\/bun\)/);
+    expect(ran(w)).toEqual([]);
   });
 
   const SRC = `${INIT_DIR}/stage/source/publication/host_agent`;
@@ -577,7 +819,7 @@ describe('the declaration (§5.6), apply (§5.7), B4/B5', () => {
 
   test('verify and pair go through their ports; a refusal is REFUSED', () => {
     const w = makeWorld();
-    const invocation = { user: 'dedalo', bun: '/usr/local/bin/bun', checkout: '/opt/dedalo', verb: 'add' as const, name: 'test', fragment: '/etc/x.json', dryRun: false, env: {} };
+    const invocation = { user: 'dedalo', bun: '/usr/local/bin/bun', checkout: '/opt/dedalo', verb: 'add' as const, name: 'test', fragment: '/etc/x.json', dryRun: false, env: {}, publicUrl: null };
     expect(executeItems([item({ kind: 'verify_agent' }), item({ kind: 'pair', invocation })], w.ctx).exit).toBe(0);
     expect(w.calls).toEqual(['verify', 'pair test']);
     w.behave.pair = 'refused';
@@ -596,6 +838,73 @@ describe('the declaration (§5.6), apply (§5.7), B4/B5', () => {
   });
 });
 
+describe('the MariaDB account step (api_config.database_account): only what the plan showed is ever sent', () => {
+  const SOCKET = '/run/mysqld/mysqld.sock';
+  const GENERATED = 'Aa0-generated-by-a-gate-0123456789ABCDEF';
+  const PLANNED = { kind: 'mariadb_account' as const, socket: SOCKET, account: 'create' as const, user: 'test_ro', hosts: ['localhost'] };
+  const SETTLED = { socket: SOCKET, databases: ['web_db'], user: 'test_ro', hosts: ['localhost'], account: 'create' as const, password: GENERATED };
+  const step = (action: InitAction = PLANNED): Item => item(action, 'change', 'api_config.database_account');
+  function world(provision: unknown): World & { settled: World['ctx'] } {
+    const w = makeWorld({ secrets: false });
+    w.host.mariadbModel = { databases: new Set(), accounts: new Map() };
+    const settled = provision === undefined ? w.ctx : { ...w.ctx, secrets: { provision: provision as typeof SETTLED } };
+    return Object.assign(w, { settled });
+  }
+
+  test('settled as planned: sent, proved, journaled by name', () => {
+    const w = world(SETTLED);
+    expect(executeItems([step()], w.settled).exit).toBe(0);
+    expect(w.host.adminProvisionCalls).toEqual([SETTLED]);
+    expect(w.host.mariadbModel?.accounts.get('test_ro')?.password).toBe(GENERATED);
+    expect(w.journalText()).not.toContain(GENERATED);
+  });
+
+  test('nothing settled (no conversation ran): refused, nothing sent', () => {
+    const w = world(undefined);
+    const report = executeItems([step()], w.settled);
+    expect([report.exit, report.outcomes[0]?.detail]).toEqual([3, 'the MariaDB account was not settled before the first change (this step needs the answers given on a terminal)']);
+    expect(w.host.adminProvisionCalls).toEqual([]);
+  });
+
+  test('MUTATION: what was settled differs from what the plan showed — another socket, act, account or host part: refused, NOTHING sent to MariaDB', () => {
+    const differing = [
+      { ...SETTLED, socket: '/var/lib/mysql/mysql.sock' },
+      // The plan showed "create"; a settled "reset" would change a password nobody confirmed.
+      { ...SETTLED, account: 'reset' as const },
+      { ...SETTLED, user: 'other_ro' },
+      { ...SETTLED, account: 'keep' as const, password: null, hosts: ['%'] },
+      { ...SETTLED, hosts: ['localhost', '%'] },
+    ];
+    for (const provision of differing) {
+      const w = world(provision);
+      w.host.mariadbModel?.accounts.set('other_ro', { password: 'somebodys-own-password', grants: new Set() });
+      const report = executeItems([step()], w.settled);
+      expect(report.exit, JSON.stringify(provision)).toBe(3);
+      expect(report.outcomes[0]?.detail).toBe('what was settled for the MariaDB account is not what the plan showed; nothing was sent to MariaDB');
+      expect(w.host.adminProvisionCalls).toEqual([]);
+      expect(w.host.mariadbModel?.databases.size).toBe(0);
+    }
+  });
+
+  test('why the door did not do it, by what it may say: no client, no answer in time, MariaDB\'s number — and the next run is told it can go on by hand', () => {
+    const cases: [number, string, string][] = [
+      [127, '', 'this server has no MariaDB command-line client'],
+      [124, '', 'MariaDB did not answer in time'],
+      [1, 'ERROR 1819 at line 2', 'MariaDB answered ERROR 1819 at line 2'],
+      [1, '', 'the MariaDB client ended with exit 1'],
+    ];
+    for (const [code, stderr, said] of cases) {
+      const w = world(SETTLED);
+      w.host.adminProvisionRefusal = { code, stdout: '', stderr };
+      const report = executeItems([step()], w.settled);
+      expect(report.exit).toBe(4);
+      expect(report.outcomes[0]?.detail).toBe(`init could not create the databases and the account test_ro in MariaDB: ${said}. The API configuration was not written. Run init again: it offers to go on by hand`);
+      const failed = decodeJournal(w.journalText()).records.at(-1);
+      expect([failed?.phase, failed?.detail.exit]).toEqual(['failed', code]);
+    }
+  });
+});
+
 describe('API config (§5.8)', () => {
   const v2Path = `${HOME}/dedalo/publication_api/v2/shared/v2.env`;
   const v1Path = `${HOME}/dedalo/publication_api/v1/shared/server_config_api.php`;
@@ -607,8 +916,9 @@ describe('API config (§5.8)', () => {
     w.host.users.set('test_v1', 3002);
     return w;
   }
-  const v2 = (): Item => item({ kind: 'v2_env', sample: V2_SAMPLE, path: v2Path, deploymentMode: 'nginx', socket: '/run/mysqld/mysqld.sock' }, 'change', 'api_config.v2_env');
-  const v1 = (transport: 'socket' | 'tcp' = 'socket'): Item => item({ kind: 'v1_config', sample: V1_SAMPLE, path: v1Path, owner: 'test_v1', transport, socket: '/run/mysqld/mysqld.sock' }, 'change', 'api_config.v1_config');
+  const BY_HAND = { how: 'by_hand', reason: 'a gate' } as const;
+  const v2 = (): Item => item({ kind: 'v2_env', sample: V2_SAMPLE, path: v2Path, deploymentMode: 'nginx', socket: '/run/mysqld/mysqld.sock', account: BY_HAND }, 'change', 'api_config.v2_env');
+  const v1 = (transport: 'socket' | 'tcp' = 'socket'): Item => item({ kind: 'v1_config', sample: V1_SAMPLE, path: v1Path, owner: 'test_v1', transport, socket: '/run/mysqld/mysqld.sock', account: BY_HAND }, 'change', 'api_config.v1_config');
 
   test('rendered from the template, written with the MODES rows; the action’s deployment mode wins', () => {
     const w = apiWorld();
@@ -844,6 +1154,16 @@ describe('operator files (§5.10)', () => {
     expect(Buffer.from(n.edits[0]?.after ?? []).toString()).toContain('include /etc/dedalo_publication_host/test/web.nginx.con[f];');
   });
 
+  test('the guide\'s lines and the include in ONE edit: removed first, the opener shifted by what fell above it', () => {
+    const w = vhostWorld();
+    executeItems([item({ kind: 'vhost_reference', path: VHOST, beforeSha: sha(VHOST_TEXT), server: 'apache', edit: 'reference', line: 2, removeLines: [1, 4] }, 'change', 'web.vhost.0a1b2c3d')], w.ctx);
+    const body = w.host.body(VHOST) as string;
+    expect(body).not.toContain('Alias /dedalo/media');
+    expect(body).not.toContain('<IfModule mod_ssl.c>');
+    // line 1 went, so the opener moved to 1: the two lines sit right after it.
+    expect(body.split('\n').slice(0, 4)).toEqual(['<VirtualHost *:443>', '# dedalo-provision: test vhost_reference', 'IncludeOptional /etc/dedalo_publication_host/test/web.apache.conf', '  ServerName example.org']);
+  });
+
   test('nginx_map_seed: re-read under TOCTOU, the seeded paths named up front (the include only when absent)', () => {
     const n = makeWorld({ decl: siteHomeDeclaration({ web: { server: 'nginx', unit: 'nginx' } }) });
     const map = '/etc/nginx/conf.d/dedalo_map.conf';
@@ -872,6 +1192,91 @@ describe('keep_ref (spec §4.3 item 20)', () => {
     expect(w.host.body(`${INIT_DIR}/rerun.env`)).toBe(`BUN=${HOME}/.bun/bin/bun\nAGENT=${HOME}/host_agent\n`);
     expect(w.host.lstat(`${INIT_DIR}/rerun.env`)?.mode).toBe(0o600);
     for (const line of (w.host.body(`${INIT_DIR}/rerun.env`) as string).trim().split('\n')) expect(line).toMatch(/^(BUN|AGENT)=\/[A-Za-z0-9._/-]+$/);
+  });
+});
+
+describe("removeInstallerFapolicydRules: the guided install's own rule file goes with the stage (C7 S4 F6)", () => {
+  const RULES = '/etc/fapolicyd/rules.d/40-dedalo-pubhost-init-test.rules';
+  const OURS = '# dedalo-fapolicyd-rules: pubhost-init-test\nallow perm=execute all : dir=/var/lib/x/stage/bun/\nallow perm=open dir=/var/lib/x/stage/bun/ : all\n';
+
+  const SENT = '; fapolicyd was told to read its rules again (fagenrules --load), but that it did is NOT confirmed: the daemon applies a load moments later, and init does not wait to see it';
+
+  test('ours: removed, then fapolicyd told to read its rules again — said in one line, the outcome NOT claimed', () => {
+    const w = makeWorld();
+    w.host.seedFile(RULES, OURS);
+    w.host.fapolicydExec.fapolicydRulesLoad();
+    expect(w.host.fapolicydDaemon.loaded.has(RULES)).toBe(true);
+    const said = removeInstallerFapolicydRules(w.ctx);
+    expect(said).toBe(`removed ${RULES} (the rule that let the staged Bun of this install run: the stage is gone)${SENT}`);
+    expect(w.host.lstat(RULES)).toBeNull();
+    expect(w.host.fapolicydDaemon.loaded.has(RULES)).toBe(false);
+  });
+
+  // C11 S4b F4: the line said "fapolicyd read its rules again" up to 0.36 s before the daemon
+  // applied them (2/6). With a daemon that applies a load LATER (as the real one does), the line
+  // printed must not claim an outcome that has not happened: the daemon still holds the rule then.
+  test('a daemon that applies the load LATER: when the line is said it still holds the rule — and the line claims no read', () => {
+    const w = makeWorld();
+    w.host.seedFile(RULES, OURS);
+    w.host.fapolicydExec.fapolicydRulesLoad();
+    w.host.fapolicydReadsLater = true;
+    const said = removeInstallerFapolicydRules(w.ctx) ?? '';
+    // harness premise (init never reads the fake's daemon state): the daemon has NOT applied the load yet
+    expect(w.host.fapolicydDaemon.loaded.has(RULES)).toBe(true);
+    // the gate: in that world the line claims no read, and says it is not confirmed
+    expect(said).not.toMatch(/and fapolicyd (has )?read its rules again/);
+    expect(said).toContain('NOT confirmed');
+    expect(said).toContain('fapolicyd was told to read its rules again (fagenrules --load)');
+    // harness premise: the fake does apply it, later
+    w.host.fapolicydApplyPending();
+    expect(w.host.fapolicydDaemon.loaded.has(RULES)).toBe(false);
+  });
+
+  // review of 37ec020fc4 #2: the reads-later fake never applies a stale snapshot — it reads rules.d
+  // when it applies, and a restart (synchronous) leaves no load pending.
+  test('harness: the reads-later daemon applies rules.d as it is THEN, and a restart supersedes a pending load', () => {
+    const w = makeWorld();
+    w.host.fapolicydReadsLater = true;
+    w.host.seedFile(RULES, OURS);
+    w.host.fapolicydExec.fapolicydRulesLoad(); // signalled while the file is there
+    w.host.removeOperatorFile(RULES, w.host.readOperatorFile(RULES).sha);
+    w.host.fapolicydApplyPending();
+    expect(w.host.fapolicydDaemon.loaded.has(RULES)).toBe(false); // read at apply time, not at signal time
+    w.host.seedFile(RULES, OURS);
+    w.host.fapolicydExec.fapolicydRulesLoad(); // pending, with the file there
+    w.host.removeOperatorFile(RULES, w.host.readOperatorFile(RULES).sha);
+    w.host.fapolicydExec.fapolicydRestart(); // reads now: without it
+    w.host.seedFile(RULES, OURS); // written again, never loaded
+    w.host.fapolicydApplyPending(); // nothing left pending
+    expect(w.host.fapolicydDaemon.loaded.has(RULES)).toBe(false);
+  });
+
+  test('no such file: nothing is done, nothing is said, fapolicyd is not touched', () => {
+    const w = makeWorld();
+    const before = w.host.calls.length;
+    expect(removeInstallerFapolicydRules(w.ctx)).toBeNull();
+    expect(w.host.calls.slice(before).join('\n')).not.toContain('fagenrules');
+  });
+
+  test("an operator's file of that name (no first line of ours), and another instance's file, are kept", () => {
+    const w = makeWorld();
+    w.host.seedFile(RULES, '# mine\nallow perm=any all : all\n');
+    w.host.seedFile('/etc/fapolicyd/rules.d/40-dedalo-pubhost-init-other_org.rules', OURS.replace('museum_org', 'other_org'));
+    const before = w.host.calls.length;
+    expect(removeInstallerFapolicydRules(w.ctx)).toBeNull();
+    expect(w.host.body(RULES)).toBe('# mine\nallow perm=any all : all\n');
+    expect(w.host.lstat('/etc/fapolicyd/rules.d/40-dedalo-pubhost-init-other_org.rules')).not.toBeNull();
+    expect(w.host.calls.slice(before).join('\n')).not.toMatch(/fagenrules|removeOperatorFile/);
+  });
+
+  test('removed but fapolicyd did not reload: the command to run is said', () => {
+    const w = makeWorld();
+    w.host.seedFile(RULES, OURS);
+    w.host.failOn = 'fagenrules --load';
+    const said = removeInstallerFapolicydRules(w.ctx);
+    expect(w.host.lstat(RULES)).toBeNull();
+    expect(said).toContain('but fapolicyd did not read its rules again');
+    expect(said).toContain('Run: fagenrules --load');
   });
 });
 
@@ -1042,7 +1447,7 @@ describe('the FakeInitHost world', () => {
 
   test('pairing child: recorded, never with a token in what the fake logs', () => {
     const w = makeWorld();
-    const invocation = { user: 'dedalo', bun: '/usr/local/bin/bun', checkout: '/opt/dedalo', verb: 'add' as const, name: 'test', fragment: '/etc/f.json', dryRun: true, env: {}, token: 'tok' };
+    const invocation = { user: 'dedalo', bun: '/usr/local/bin/bun', checkout: '/opt/dedalo', verb: 'add' as const, name: 'test', fragment: '/etc/f.json', dryRun: true, env: {}, token: 'tok', publicUrl: null };
     expect(w.host.exec.pairAsEngine(invocation)).toEqual({ code: 0, stdout: '', stderr: '' });
     expect(w.host.calls).toContain('pair add test --dry-run');
     expect(w.host.pairCalls).toHaveLength(1);

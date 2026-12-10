@@ -6,8 +6,10 @@
  *
  * File input is a `source` union:
  *   {kind:'path',   path}            — stdio/local agents; the path must
- *     resolve INSIDE DEDALO_MCP_MEDIA_IMPORT_DIR (realpath-checked, symlink
- *     escapes rejected); unset dir ⇒ the path source is DISABLED (fail-closed).
+ *     resolve INSIDE DEDALO_MCP_MEDIA_IMPORT_DIR (lexically first, then
+ *     realpath-checked, symlink escapes rejected; every unreadable path is ONE
+ *     undifferentiated refusal, no path echo — RCD-31); unset dir ⇒ the path
+ *     source is DISABLED (fail-closed).
  *   {kind:'base64', data, filename}  — in-app/remote agents; capped at
  *     DEDALO_MCP_MEDIA_MAX_BYTES (default 10 MB) BEFORE decode.
  *
@@ -17,7 +19,7 @@
  * payload dies in staging.
  */
 
-import { realpathSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import { isAbsolute, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { config } from '../../../config/config.ts';
@@ -34,6 +36,7 @@ import {
 } from '../../../core/ontology/resolver.ts';
 import { assertValidTipo } from '../../../core/search/identifier_gate.ts';
 import type { Principal } from '../../../core/security/permissions.ts';
+import { currentRequestContext } from '../../../core/security/request_context.ts';
 import { defineTool, type ToolSpec } from '../tool_spec.ts';
 import { resolveFieldReference } from './discovery.ts';
 
@@ -42,6 +45,70 @@ const DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
 export type MediaSource =
 	| { kind: 'path'; path: string }
 	| { kind: 'base64'; data: string; filename: string };
+
+/**
+ * The ONE refusal of every path that is not a readable regular file inside the
+ * import dir (RCD-31). A missing file, a `..` traversal, a symlink escape, a
+ * directory and an outside file that EXISTS all answer these same bytes, and
+ * the sentence never echoes the path: a caller of the tool (the HTTP bridge
+ * included) cannot use it to learn what exists on the server's filesystem.
+ * `resource.not_found`, because from the caller's side that is the one true
+ * statement: there is no readable file of that name in the drop-box.
+ */
+function unreadableImportPath(): DedaloError {
+	return new DedaloError('resource.not_found', {
+		publicMessage:
+			'media source.path is not a readable file inside the media import directory (DEDALO_MCP_MEDIA_IMPORT_DIR).',
+	});
+}
+
+/** `candidate` is `root` or lies beneath it (both already normalized). */
+function isWithin(root: string, candidate: string): boolean {
+	return candidate === root || candidate.startsWith(root.endsWith(sep) ? root : root + sep);
+}
+
+/**
+ * Resolve `requested` to the real path of a regular file contained in
+ * `importDir`, or throw {@link unreadableImportPath}.
+ *
+ * LEXICAL containment FIRST: a path that does not even name a location under
+ * the import dir is refused before any filesystem call, so nothing outside the
+ * drop-box is ever stat'ed on a caller's behalf. Only then are BOTH sides
+ * realpath'ed — a symlink inside the dir pointing outside must not escape —
+ * and the target must be a regular file. Every failure is the same refusal.
+ */
+function containedImportFile(importDir: string, requested: string): string {
+	if (!isWithin(resolve(importDir), resolve(requested))) throw unreadableImportPath();
+	try {
+		const realRoot = realpathSync(resolve(importDir));
+		const realFile = realpathSync(resolve(requested));
+		if (isWithin(realRoot, realFile) && statSync(realFile).isFile()) return realFile;
+	} catch {
+		// missing / unreadable: the same refusal, below
+	}
+	throw unreadableImportPath();
+}
+
+/**
+ * The media import drop-box, or a refusal. THE DROP-BOX IS THE STAND-ALONE
+ * SERVER'S (RCX-032): the key lives in the shared .env, so the web process sees
+ * it too — the in-app assistant, its mcp_proxy bridge and agent_apply must not
+ * read the operator's staged files. Only a request the stdio server put in
+ * context may; every other door is refused exactly like an unset directory (no
+ * name oracle).
+ */
+function stdioImportDir(): string {
+	const importDir =
+		currentRequestContext()?.surface === 'mcp_stdio'
+			? (readEnv('DEDALO_MCP_MEDIA_IMPORT_DIR') ?? '')
+			: '';
+	if (importDir.trim() === '') {
+		throw new DedaloError('mcp.media_path_disabled', {
+			publicMessage: 'File-path media sources are disabled on this deployment.',
+		});
+	}
+	return importDir;
+}
 
 /** Gate + load the bytes of a media source (fail-closed on every branch). */
 export async function loadMediaSource(
@@ -54,34 +121,13 @@ export async function loadMediaSource(
 	const maxBytes = Number.isFinite(parsedCap) && parsedCap > 0 ? parsedCap : DEFAULT_MAX_BYTES;
 
 	if (source.kind === 'path') {
-		const importDir = readEnv('DEDALO_MCP_MEDIA_IMPORT_DIR');
-		if (importDir === undefined || importDir.trim() === '') {
-			throw new DedaloError('mcp.media_path_disabled', {
-				publicMessage: 'File-path media sources are disabled on this deployment.',
-			});
-		}
+		const importDir = stdioImportDir();
 		if (!isAbsolute(source.path)) {
 			throw new DedaloError('request.invalid', {
 				publicMessage: 'media source.path must be absolute.',
 			});
 		}
-		// Realpath BOTH sides: a symlink inside the import dir pointing outside
-		// must not escape; a `..` traversal must not either.
-		let realRoot: string;
-		let realFile: string;
-		try {
-			realRoot = realpathSync(resolve(importDir));
-			realFile = realpathSync(resolve(source.path));
-		} catch {
-			throw new DedaloError('resource.not_found', {
-				publicMessage: `media source.path does not exist: ${source.path}`,
-			});
-		}
-		if (realFile !== realRoot && !realFile.startsWith(realRoot + sep)) {
-			throw new DedaloError('request.invalid', {
-				publicMessage: 'media source.path escapes DEDALO_MCP_MEDIA_IMPORT_DIR.',
-			});
-		}
+		const realFile = containedImportFile(importDir, source.path);
 		const file = Bun.file(realFile);
 		if (file.size > maxBytes) {
 			throw new DedaloError('mcp.media_too_large', {
@@ -223,15 +269,19 @@ export async function uploadMedia(
 	});
 	// Ingest + persist + the av transcode through THE ingest door, which releases
 	// the av build claim whatever throws (ingest_and_persist.ts).
-	const result = await ingestAndPersist({
-		spec,
-		identity,
-		pathOpts,
-		userId: principal.userId,
-		keyDir,
-		tmpName,
-		extension,
-	});
+	const result = await ingestAndPersist(
+		{
+			spec,
+			identity,
+			pathOpts,
+			userId: principal.userId,
+			keyDir,
+			tmpName,
+			extension,
+		},
+		// a single upload is no run: its write-back is an ordinary visible TM row
+		{ bulkProcessId: null },
+	);
 	const jobId = result.transcodeJobId;
 	return {
 		section_tipo: sectionTipo,

@@ -14,7 +14,7 @@ Key behaviours to know:
 
 - **The filename can drive everything.** `get_file_data()` parses each name with one regex into `{section_id, base_name, letter, extension}`. Supported shapes: `73-my image-A.tiff`, `73-A.tiff`, `73.jpg`, `73-my image.tif`, `My image-A.tiff`, `My image.tiff`. The leading digits are the source `section_id` (empty when the name is non-numeric); the trailing `-A`/`-B` letter selects a target field/slot.
 - **The destination is described by a `ddo_map`**, declared in the *target element's* ontology `properties.tool_config.tool_import_files`. Each map entry has a `role` (`target_component`, `target_filename`, `target_date`, `input_component`, `component_option`) that tells the tool what to do with that component.
-- **Existing data is never overwritten.** `target_filename` and `target_date` are only written when the component is empty.
+- **Existing data is never overwritten.** `target_filename` and `target_date` are only written when the component is empty. The emptiness is judged on the destination row under its row lock, in the same transaction as the save (`readMatrixKeyForUpdate`), so a value someone saves while the import runs is waited for and kept.
 - **Date extraction is per media type.** Images use ImageMagick EXIF, AV uses FFmpeg, PDF uses `pdfinfo` (`-rawdates` → CreationDate). A model the tool does not recognise yields no date (logged, not fatal).
 
 ## How it works
@@ -25,7 +25,7 @@ Key behaviours to know:
 
 `import_files` flow, per uploaded file:
 
-1. **Gate & resolve config.** Declaratively gated `permission: 'targets', minLevel: 2` over every write target the request names — the caller pair `(section_tipo, tipo)`, every `tool_config.ddo_map` entry with a writing role (`target_component`, `target_filename`, `target_date`, `input_component`, `component_option`; `'self'` = the caller section), a `component_option`'s `target_section_tipo`, and any pre-matched `files_data[].section_id`. A portal whose target section resolves from the ontology at run time is re-authorized in the handler before the record is created — and so is **every record the run binds while it runs**: the filename-prefixed record of `enumerate` mode, each matcher hit of the `match` modes, the resolved caller record before the portal link, and the destination of every `ddo_map` role write, each proven with the save door's record-scope rule (`assertRecordWriteTarget`: a positive id inside the caller's projects; global admins unscoped) before the first write into it. A record created by the run itself is admitted as a create is. A per-file refusal reads `<section>/<id> is outside the caller's scope`, and the file is not imported. It reads `import_mode` (`section` | `section_resource` | `default`), `import_file_name_mode`, and the `ddo_map` from `tool_config`, and finds the single `target_component` entry (the media component being filled). Missing `section_tipo`/`tipo` or a missing `target_component` role fail closed.
+1. **Gate & resolve config.** Declaratively gated `permission: 'targets', minLevel: 2` over every write target the request names — the caller pair `(section_tipo, tipo)`, every `tool_config.ddo_map` entry with a writing role (`target_component`, `target_filename`, `target_date`, `input_component`, `component_option`; `'self'` = the caller section), a `component_option`'s `target_section_tipo`, and any pre-matched `files_data[].section_id`. A portal whose target section resolves from the ontology at run time is re-authorized in the handler before the record is created — and so is **every record the run binds while it runs**: the filename-prefixed record of `enumerate` mode, each matcher hit of the `match` modes, the resolved caller record before the portal link, and the destination of every `ddo_map` role write, each proven with the save door's record-scope rule (`assertRecordWriteTarget`: a positive id inside the caller's projects; global admins unscoped) before the first write into it. A record created by the run itself is admitted as a create is. A per-file refusal reads `<section>/<id> is outside the caller's scope`, and the file is not imported. It reads `import_mode` (`section` | `section_resource` | `default`), `import_file_name_mode`, and the `ddo_map` from `tool_config`, and finds the single `target_component` entry (the media component being filled). Missing `section_tipo`/`tipo` or a missing `target_component` role fail closed. Then **the membership law** (`import_files_members.ts`): every field the run writes must be a field of the section of the record it lands in. The pairs the request names whose section is known before any record exists — the role writes, the `component_option` portal on the caller (checked in `section` mode only, the one mode that writes it), the portals a selected file processor names on the caller (`crop_50`'s `custom_arguments`), and the media component in the caller section (no `ddo_map`, `section_resource`), in the `target_component`'s section (match modes) or in each portal's target section (`section` mode, and each file processor's portal) — are checked first: one foreign field refuses the whole request (`request.invalid_data`, `Import refused: '<tipo>' is not a component of section '<section>' — nothing was written`) before any record is created. The pairs bound at run time (the `default`-mode portal's target, every role write and ingest) are checked again right before their write, as a per-file error.
 2. **Confine the file.** The client-supplied `key_dir` is sanitized; the per-file name (url-decoded) is confined under the user's upload temp dir before any filesystem access — the same confinement discipline the tool loader/paths module uses internally. Missing files are reported and skipped, not fatal.
 3. **Pick / create the destination record**, driven by `import_mode` + `import_file_name_mode`:
    - `match` / `match_freename` — do **not** create records; they *find* existing media records by filename (via `basenamesMatch`, `src/core/tools/import_files_match.ts`) and re-attach the file, copying it once per extra match. Incompatible with record creation.
@@ -136,15 +136,17 @@ const rqo = {
 }
 ```
 
-The server replies (CLI-backed; final response after the batch):
+The server replies at once with the background job handle, and the stream's final frame carries the run's envelope (per-file failures are payload in `data.errors`; the batch never aborts on one file):
 
 ```json
 {
-  "result": true,
-  "msg": "Import files done successfully. Imported: 1 of 1",
-  "errors": [],
-  "time": "0.9 s",
-  "memory": "…"
+  "ok": true,
+  "request_id": "…",
+  "data": {
+    "summary": "OK. Imported 1 of 1 (… mode).",
+    "errors": [],
+    "imported": 1
+  }
 }
 ```
 

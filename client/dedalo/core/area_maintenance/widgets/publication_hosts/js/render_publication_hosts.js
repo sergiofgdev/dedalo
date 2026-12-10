@@ -8,12 +8,14 @@ import {
 	response_extension,
 } from '../../../../common/js/api_error.js';
 import { handle_api_error } from '../../../../common/js/error_dispatch.js';
-import { error_text } from '../../../../common/js/render_api_error.js';
+import { error_lines, error_text } from '../../../../common/js/render_api_error.js';
 // imports
 import { ui } from '../../../../common/js/ui.js';
 import { check_row, fact_row, section } from '../../update_code/js/render_update_status.js';
 import { has_media_copy } from './media_copy_view.js';
-import { probe_facts } from './probe_view.js';
+import { media_probe_lines, probe_facts } from './probe_view.js';
+import { render_public_api } from './public_api_view.js';
+import { follow_push } from './push_wait.js';
 import { render_api_lockstep, render_runtime_invalid } from './render_api_lockstep.js';
 import { render_new_host } from './render_new_host.js';
 
@@ -37,7 +39,8 @@ import { render_new_host } from './render_new_host.js';
  *   }
  *   HostPanelRow carries `qualities` and `probe` (non-secret registry fields)
  *   for the edit form, and `public_probe` (phase 6: the last public-URL probe
- *   verdict, beside its `public_gate` check).
+ *   verdict, beside its `public_gate` check). `public_api` (any admin): every
+ *   public address init fetched for the host (public_api_view.js).
  *   `bun` is {expected, reported}: the work system's pinned Bun beside the
  *   host's running Bun (both fact rows); the `bun_version` check judges them.
  *   `nginx_map` is the host-wide nginx media map (provision init §13.4):
@@ -98,6 +101,13 @@ render_publication_hosts.prototype.list = async function (options) {
  * @param {Object} self
  * @returns {HTMLElement}
  */
+/**
+ * What stands for the pair command when the server sent none (only the root user of Dédalo is
+ * given it: it names paths of the server). Never a line to paste.
+ */
+const NO_PAIR_COMMAND =
+	'the dedalo:pair-publication-host command (the root user of Dédalo sees it here in full)';
+
 const get_content_data = function (self) {
 	const value = self.value || {};
 
@@ -109,6 +119,11 @@ const get_content_data = function (self) {
 	// a failed read: busy (a held lock) is transient; anything else names its
 	// error. Neither is "the registry is invalid".
 	const read_error = self.read_error || null;
+	// not read yet (the shell render before load(): its spinner lands here) —
+	// never the loud "registry invalid" state for a value nobody has read
+	if (self.value === undefined && !read_error) {
+		return content_data;
+	}
 	const registry = value.registry || {};
 	if (is_busy(read_error, registry)) {
 		render_registry_busy(self, content_data);
@@ -138,9 +153,15 @@ const get_content_data = function (self) {
 		ui.create_dom_element({
 			element_type: 'div',
 			class_name: 'dd_note no_hosts',
-			text_content:
+			// The way a host is paired is the draft's install (C6 RHEL 10 F11: the note said
+			// "pair one with <command>" — a command with no arguments — beside a draft that pairs
+			// itself). ${command}: only for an agent installed by hand, the pair command with this
+			// server's own account, Bun and checkout (value.pair_command, root only) — never a
+			// placeholder the shell would misread; run as it is, it prints its usage.
+			text_content: (
 				get_label.publication_hosts_none ||
-				'No publication host is paired. Pair one on this server with sudo -u <engine user> bun run dedalo:pair-publication-host.',
+				'No publication host is paired. Press “New publication host”: the install it prepares pairs the host by itself. An agent installed by hand is paired with ${command} (run as it is, it lists the arguments it needs).'
+			).replace('${command}', value.pair_command || NO_PAIR_COMMAND),
 			parent: content_data,
 		});
 	}
@@ -344,6 +365,9 @@ const render_host = function (self, host, is_root, body_response, parent) {
 		fact_row(facts, get_label[label_key] || fallback, value, false);
 	}
 
+	// every public address init fetched for this host (clarity plan P4: never guess a path)
+	render_public_api(card, host.public_api);
+
 	if (is_root) {
 		render_actions(self, host, card, body_response);
 		render_edit_form(self, host, card, body_response);
@@ -464,6 +488,14 @@ const render_actions = function (self, host, card, body_response) {
 			action: 'probe',
 			options: { name: host.name },
 			confirm_text: null, // read-only on the agent
+			// the server's sentence, then the facts in words (C10 S3 #5: never the raw JSON)
+			result_text: (api_response) =>
+				[
+					String(response_extension(api_response, 'msg') || ''),
+					...media_probe_lines(response_data(api_response)?.probe, get_label),
+				]
+					.filter((line) => line !== '')
+					.join('\n'),
 			reload: false,
 		});
 	});
@@ -608,7 +640,9 @@ const render_rollback = function (self, host, parent, body_response, agent_block
  * RENDER_EDIT_FORM
  * The fields the panel may edit (E4): public URL, public qualities, probe
  * files, prefilled from the row's `public_url`, `qualities` and `probe`. Never
- * the address, the instance or any secret.
+ * the address, the instance or any secret. A host with no public URL yet is
+ * prefilled with the origin of the draft paired to it (proposed_public_url —
+ * the value a pairing from the panel stores: pair_flow.ts publicUrlFromDrafts).
  */
 const render_edit_form = function (self, host, card, body_response) {
 	const details = ui.create_dom_element({
@@ -628,34 +662,64 @@ const render_edit_form = function (self, host, card, body_response) {
 	});
 
 	const probe = host.probe || {};
+	const proposed_url = proposed_public_url(host, self.value?.drafts);
 	const inputs = {
 		public_url: propose_https(
 			field(
 				fields,
 				'public_url',
 				get_label.publication_hosts_public_url || 'Public URL',
-				host.public_url,
+				proposed_url ?? host.public_url,
 			),
 		),
+		// each of these three says, under it, what it is for (C7/C8: four bare labels, and a
+		// fresh host has nothing published to copy a probe file from)
 		qualities: field(
 			fields,
 			'qualities',
 			get_label.publication_hosts_qualities || 'Public qualities',
 			Array.isArray(host.qualities) ? host.qualities.join(', ') : '',
+			get_label.publication_hosts_qualities_help ||
+				'The media quality folders this website may serve (for example image/1.5MB), separated by commas. Empty: the ones this Dédalo declares public. The original files are never served.',
 		),
 		probe_published: field(
 			fields,
 			'probe_published',
 			get_label.publication_hosts_probe_published || 'Probe file (published)',
 			probe.published,
+			get_label.publication_hosts_probe_published_help ||
+				'Optional. A media file of a published record, as its path under a public quality (for example image/1.5MB/0/<file>.jpg). Probe public gate fetches it through the public URL: the web server must serve it.',
 		),
 		probe_unpublished: field(
 			fields,
 			'probe_unpublished',
 			get_label.publication_hosts_probe_unpublished || 'Probe file (unpublished)',
 			probe.unpublished,
+			get_label.publication_hosts_probe_unpublished_help ||
+				'Optional. A media file of a record that is not published. Probe public gate fetches it too: the web server must refuse it (404). Propose probe files finds one of each.',
 		),
 	};
+
+	// fills the two probe fields from a bounded look at the media tree; nothing is stored until Save
+	const button_propose = action_button(
+		fields,
+		'button_propose_probe',
+		get_label.publication_hosts_propose_probe || 'Propose probe files',
+		false,
+	);
+	button_propose.addEventListener('click', async (e) => {
+		e.stopPropagation();
+		await run_action(self, {
+			button: button_propose,
+			body_response: body_response,
+			action: 'propose_probe',
+			options: { name: host.name },
+			confirm_text: null,
+			result_text: (api_response) => String(response_extension(api_response, 'msg') || ''),
+			on_success: (api_response) => fill_probe_proposal(inputs, response_data(api_response)),
+			reload: false,
+		});
+	});
 
 	const button_save = action_button(
 		fields,
@@ -685,6 +749,21 @@ const render_edit_form = function (self, host, card, body_response) {
 }; //end render_edit_form
 
 /**
+ * FILL_PROBE_PROPOSAL
+ * Pure on its inputs: a proposed file goes into its field; a side the look did
+ * not find leaves what the operator has there.
+ * @param {{probe_published: HTMLInputElement, probe_unpublished: HTMLInputElement}} inputs
+ * @param {{published?: string|null, unpublished?: string|null}|null|undefined} proposal
+ * @returns {void}
+ */
+export const fill_probe_proposal = function (inputs, proposal) {
+	if (typeof proposal?.published === 'string') inputs.probe_published.value = proposal.published;
+	if (typeof proposal?.unpublished === 'string') {
+		inputs.probe_unpublished.value = proposal.unpublished;
+	}
+}; //end fill_probe_proposal
+
+/**
  * The scheme the panel proposes for a public URL: https (§7). http is still
  * accepted (an http-only intranet); the server's save sentence then carries a
  * notice.
@@ -706,20 +785,52 @@ const propose_https = function (input) {
 			input.value = PROPOSED_SCHEME;
 		}
 	});
+	// on blur the field shows what Save sends: a pasted full URL after the proposed
+	// scheme is no longer doubled, a bare origin loses its trailing slash
 	input.addEventListener('blur', () => {
-		if (input.value.trim() === PROPOSED_SCHEME) {
-			input.value = '';
-		}
+		input.value = public_url_value(input.value.trim()) ?? '';
 	});
 
 	return input;
 }; //end propose_https
 
 /**
+ * PROPOSED_PUBLIC_URL
+ * Pure: the public URL the edit form proposes for a host that has none — the
+ * https origin of the site domain of the draft paired to it (the drafts' own
+ * `paired_as`, judged by the server). null when the host has one, or no draft
+ * is paired to it (non-root: no drafts at all).
+ * @param {Object} host - HostPanelRow
+ * @param {Array|null|undefined} drafts - the widget value's drafts
+ * @returns {string|null}
+ */
+export const proposed_public_url = function (host, drafts) {
+	if (host?.public_url) {
+		return null;
+	}
+	const paired = (Array.isArray(drafts) ? drafts : []).find(
+		(row) => row && row.paired_as === host?.name,
+	);
+	const domain = paired?.draft?.site?.domain;
+	if (typeof domain !== 'string' || domain === '') {
+		return null;
+	}
+	try {
+		return new URL(PROPOSED_SCHEME + domain).origin;
+	} catch {
+		return null;
+	}
+}; //end proposed_public_url
+
+/**
  * PUBLIC_URL_VALUE
  * Pure: the public URL as set_host_fields sends it. Blank (or the bare proposed
  * scheme) is null; a value typed without a scheme gets the proposed `https://`;
- * an explicit `http://` is sent as typed (the server accepts it with a notice).
+ * a full URL pasted after the proposed scheme (`https://https://…`, C5 F5) is
+ * the pasted URL; an explicit `http://` is kept (the server accepts it with a
+ * notice). A bare http(s) origin is sent as its origin (`https://x.org/` →
+ * `https://x.org`); anything else is sent as typed, and the server's refusal
+ * names what is wrong — nothing is silently cut off.
  * @param {string} raw - the trimmed field text
  * @returns {string|null}
  */
@@ -727,7 +838,27 @@ export const public_url_value = function (raw) {
 	if (raw === '' || raw === PROPOSED_SCHEME) {
 		return null;
 	}
-	return /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : PROPOSED_SCHEME + raw;
+	const has_scheme = (text) => /^[a-z][a-z0-9+.-]*:\/\//i.test(text);
+	let text = raw;
+	while (/^https?:\/\//i.test(text) && has_scheme(text.replace(/^https?:\/\//i, ''))) {
+		text = text.replace(/^https?:\/\//i, '');
+	}
+	const typed = has_scheme(text) ? text : PROPOSED_SCHEME + text;
+	try {
+		const url = new URL(typed);
+		const bare_origin =
+			(url.protocol === 'https:' || url.protocol === 'http:') &&
+			url.username === '' &&
+			url.password === '' &&
+			(url.pathname === '/' || url.pathname === '') &&
+			url.search === '' &&
+			url.hash === '' &&
+			!typed.endsWith('?') &&
+			!typed.endsWith('#');
+		return bare_origin ? url.origin : typed;
+	} catch {
+		return typed;
+	}
 }; //end public_url_value
 
 /**
@@ -735,7 +866,7 @@ export const public_url_value = function (raw) {
  * A labelled text input (the label wraps the input: named by construction).
  * @returns {HTMLInputElement}
  */
-const field = function (parent, name, label_text, value) {
+const field = function (parent, name, label_text, value, help_text) {
 	const label_node = ui.create_dom_element({
 		element_type: 'label',
 		class_name: 'host_field',
@@ -754,6 +885,15 @@ const field = function (parent, name, label_text, value) {
 		parent: label_node,
 	});
 	input.value = value === null || value === undefined ? '' : String(value);
+	// what the field is for, under it (the draft form's own class: render_new_host.js labelled)
+	if (help_text) {
+		ui.create_dom_element({
+			element_type: 'span',
+			class_name: 'host_field_label host_field_help',
+			text_content: help_text,
+			parent: label_node,
+		});
+	}
 
 	return input;
 }; //end field
@@ -786,28 +926,66 @@ export const read_host_fields = function (name, inputs) {
 }; //end read_host_fields
 
 /**
+ * PUSH_SUBJECT
+ * Pure: what the push confirm names — by kind, so root agrees to an unreleased build
+ * knowingly (its id exists only once a round has censused the tree).
+ * @param {Object} panel - {release_kind, engine_release}
+ * @returns {string}
+ */
+export const push_subject = function (panel) {
+	if (panel.release_kind === 'unreleased') {
+		return `an UNRELEASED BUILD of this work system's own tree${panel.engine_release ? ` (last built: ${panel.engine_release})` : ''}`;
+	}
+	return panel.engine_release || 'the verified release of this tree';
+}; //end push_subject
+
+/**
  * PUSH_APIS
  * Root: push the installed tree's verified Publication API releases (v2, then v1)
  * to every paired host — confirm-gated (it installs code on public machines), one
  * request, the server's sentence shown (it names a refusal or each failed host and
  * API), then the value reloads so every row shows its new last push. A round that
  * outlives the server's bounded wait answers `running` (its sentence says so) and
- * finishes detached; a later reload shows its outcome.
+ * finishes detached; the panel waits for it (push_wait.js) and shows its outcome.
  * @returns {Promise<boolean>}
  */
 const push_apis = function (self, panel, button, body_response) {
-	const release = panel.engine_release || 'the verified release of this tree';
+	const release = push_subject(panel);
+	const heading = 'Publication APIs · push_apis\n';
 	return run_action(self, {
 		button: button,
 		body_response: body_response,
 		action: 'push_apis',
 		options: {},
-		heading: 'Publication APIs · push_apis\n',
+		heading: heading,
 		result_text: (api_response) => String(response_extension(api_response, 'msg') || ''),
 		confirm_text: `${get_label.sure || 'Are you sure?'}\nPush Publication API ${release} (v2, then v1) to every paired host`,
+		// a round that outlived the bounded answer: wait for it and show its outcome in
+		// place (push_wait.js), then reload — never "reload this panel" left to the operator
+		on_success: async (api_response) => {
+			if (response_extension(api_response, 'running') !== true) return;
+			const started = String(response_extension(api_response, 'msg') || '');
+			const show = (text) => {
+				self.last_outcome = `${heading}${started}\n${text}`;
+				body_response.textContent = self.last_outcome;
+			};
+			show((await follow_push(self, null, show)).text);
+		},
 		reload: true,
 	});
 }; //end push_apis
+
+/**
+ * REFUSAL_TEXT
+ * Pure: what the console shows for a failed action — the translated headline
+ * and, when it says more, the server's own sentence (error_lines: a public
+ * refusal's publicMessage is the only actionable part).
+ * @param {ApiError|Object} api_error
+ * @returns {string}
+ */
+export const refusal_text = function (api_error) {
+	return error_lines(api_error).join('\n');
+}; //end refusal_text
 
 /**
  * RUN_ACTION
@@ -817,7 +995,8 @@ const push_apis = function (self, panel, button, body_response) {
  * @param {Object} self - the widget instance
  * `spec.heading` / `spec.result_text(api_response)` override the outcome's
  * first line and body (push_apis has no host name and shows the server sentence).
- * @param {{button, body_response, action, options, confirm_text, reload, heading?, result_text?}} spec
+ * `spec.on_success(api_response)` runs after the outcome is shown, before any reload.
+ * @param {{button, body_response, action, options, confirm_text, reload, heading?, result_text?, on_success?}} spec
  * @returns {Promise<boolean>} true on success
  */
 export const run_action = async function (self, spec) {
@@ -836,7 +1015,9 @@ export const run_action = async function (self, spec) {
 	try {
 		const api_response = await self.widget_request(spec.action, spec.options);
 		if (request_failed(api_response)) {
-			show(error_text(api_response.error));
+			// the label AND the server's sentence (C5 F5: a refusal showed only "The
+			// maintenance action was refused" while its reason reached the log only)
+			show(refusal_text(api_response.error));
 			await handle_api_error(api_response.error, { wrapper: spec.body_response });
 			return false;
 		}
@@ -845,6 +1026,9 @@ export const run_action = async function (self, spec) {
 				? spec.result_text(api_response)
 				: JSON.stringify(response_data(api_response) ?? null, null, 2),
 		);
+		if (typeof spec.on_success === 'function') {
+			await spec.on_success(api_response);
+		}
 		if (spec.reload === true) {
 			await self.reload();
 		}

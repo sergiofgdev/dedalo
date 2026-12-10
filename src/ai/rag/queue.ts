@@ -10,7 +10,10 @@
  * enqueue() is BEST-EFFORT (swallows every error). drain() is single-flighted
  * with a Postgres advisory lock and deletes only the row whose observed
  * enqueued_at is unchanged, so an edit landing mid-drain is preserved. Failed
- * records back off exponentially and are dropped after a capped attempt count.
+ * records back off exponentially; past the attempt cap a marker is PARKED —
+ * kept, retried at the backoff cap, counted by stats().parked and logged — and
+ * NEVER dropped (RCX-157: a dropped 'index' marker left the record's vectors
+ * stale forever with no trace; only a later save of the record re-queued it).
  *
  * No module-global mutable state: the matrix queryer is INJECTED.
  */
@@ -56,7 +59,7 @@ export interface RagIndexerLike {
 export interface DrainOptions {
 	/** Max markers to claim in one drain pass. Default 100. */
 	batch?: number;
-	/** Max attempts before a failing record is dropped. Default 5. */
+	/** Attempts after which a failing marker is PARKED (kept, never dropped). Default 5. */
 	maxAttempts?: number;
 }
 
@@ -65,6 +68,8 @@ export interface QueueStats {
 	ready: number;
 	blocked: number;
 	failed: number;
+	/** Markers past the attempt cap: still queued, retried at the backoff cap. */
+	parked: number;
 	oldestAgeSec: number | null;
 }
 
@@ -72,7 +77,8 @@ export interface QueueStats {
 export interface DrainResult {
 	processed: number;
 	failed: number;
-	droppedAfterMaxAttempts: number;
+	/** Markers that reached the attempt cap in this pass (kept, never dropped). */
+	parked: number;
 	/** false when another worker held the advisory lock (this pass was a no-op). */
 	ranSingleFlight: boolean;
 }
@@ -118,7 +124,8 @@ export class RagQueue {
 	 * advisory lock. On success deletes the marker only if its observed enqueued_at
 	 * is unchanged (an edit that re-enqueued mid-drain survives). On a retryable
 	 * failure applies exponential backoff (2^attempt minutes, capped) and bumps
-	 * attempts; drops the row after maxAttempts so it can't loop forever.
+	 * attempts; past maxAttempts the row is PARKED at the backoff cap — retried
+	 * slowly, visible in stats(), never dropped.
 	 */
 	async drain(opts: DrainOptions = {}): Promise<DrainResult> {
 		const batch = Math.max(1, opts.batch ?? DEFAULT_BATCH);
@@ -126,7 +133,7 @@ export class RagQueue {
 		const result: DrainResult = {
 			processed: 0,
 			failed: 0,
-			droppedAfterMaxAttempts: 0,
+			parked: 0,
 			ranSingleFlight: false,
 		};
 
@@ -144,12 +151,16 @@ export class RagQueue {
 
 			try {
 				const rows = await db.query<RawQueueRow>(
+					// Fresh work FIRST: a parked marker (past the cap, retried at the backoff
+					// cap) is claimed only when the batch has room left — otherwise a
+					// collection's permanently failing records would hold the head of
+					// the queue and starve every new edit behind them.
 					`SELECT section_tipo, section_id, op, attempts, enqueued_at::text AS enqueued_at
 						FROM rag_index_queue
 						WHERE next_attempt_at <= now()
-						ORDER BY enqueued_at ASC
+						ORDER BY (attempts >= $2) ASC, enqueued_at ASC
 						LIMIT $1`,
-					[batch],
+					[batch, maxAttempts],
 				);
 
 				for (const r of rows) {
@@ -181,30 +192,8 @@ export class RagQueue {
 						result.processed++;
 					} else {
 						result.failed++;
-						if (attempts + 1 >= maxAttempts) {
-							await db.query(
-								`DELETE FROM rag_index_queue
-									WHERE section_tipo=$1 AND section_id=$2 AND enqueued_at=$3::timestamptz`,
-								[locator.sectionTipo, locator.sectionId, observedTs],
-							);
-							result.droppedAfterMaxAttempts++;
-						} else {
-							const backoffMin = Math.min(BACKOFF_CAP_MIN, 2 ** (attempts + 1));
-							await db.query(
-								`UPDATE rag_index_queue
-									SET attempts = attempts + 1,
-											last_error = $4,
-											next_attempt_at = now() + ($5 || ' minutes')::interval
-									WHERE section_tipo=$1 AND section_id=$2 AND enqueued_at=$3::timestamptz`,
-								[
-									locator.sectionTipo,
-									locator.sectionId,
-									observedTs,
-									`indexer returned false (op=${op})`,
-									String(backoffMin),
-								],
-							);
-						}
+						const marker = { locator, op, attempts, observedTs };
+						if (await parkOrBackOff(db, marker, maxAttempts)) result.parked++;
 					}
 				}
 			} finally {
@@ -221,15 +210,17 @@ export class RagQueue {
 	 * Operational snapshot for monitoring — queue depth, ready/blocked counts, failed
 	 * (attempts>0), oldest pending age. Cheap; safe to expose via an API.
 	 */
-	async stats(): Promise<QueueStats> {
+	async stats(maxAttempts: number = DEFAULT_MAX_ATTEMPTS): Promise<QueueStats> {
 		const rows = await this.db.query<RawStatsRow>(
 			`SELECT
 					count(*) AS pending,
 					count(*) FILTER (WHERE next_attempt_at <= now()) AS ready,
 					count(*) FILTER (WHERE next_attempt_at > now()) AS blocked,
 					count(*) FILTER (WHERE attempts > 0) AS failed,
+					count(*) FILTER (WHERE attempts >= $1) AS parked,
 					EXTRACT(EPOCH FROM (now() - min(enqueued_at)))::int AS oldest_age_sec
 				FROM rag_index_queue`,
+			[Math.max(1, maxAttempts)],
 		);
 		const row = rows[0];
 		return {
@@ -237,6 +228,7 @@ export class RagQueue {
 			ready: Number(row?.ready ?? 0),
 			blocked: Number(row?.blocked ?? 0),
 			failed: Number(row?.failed ?? 0),
+			parked: Number(row?.parked ?? 0),
 			oldestAgeSec:
 				row?.oldest_age_sec === null || row?.oldest_age_sec === undefined
 					? null
@@ -265,6 +257,51 @@ export class RagQueue {
 	}
 }
 
+/** One failed marker as the drain observed it. */
+interface FailedMarker {
+	locator: RecordLocator;
+	op: RagQueueOp;
+	attempts: number;
+	observedTs: string;
+}
+
+/**
+ * Record a failed attempt: back off (2^attempts minutes, capped), or — at the
+ * attempt cap — PARK the marker at the cap: kept, retried slowly, logged,
+ * never dropped (RCX-157). Returns whether it parked.
+ */
+async function parkOrBackOff(
+	db: MatrixQueryer,
+	marker: FailedMarker,
+	maxAttempts: number,
+): Promise<boolean> {
+	const { locator, op, attempts, observedTs } = marker;
+	const parked = attempts + 1 >= maxAttempts;
+	// Logged ONCE, on the transition into parked; after that stats().parked
+	// carries it (a per-retry line every 30 min per marker is noise, not signal).
+	if (attempts + 1 === maxAttempts) {
+		console.error(
+			`[rag] queue: ${op} ${locator.sectionTipo}/${locator.sectionId} failed ${attempts + 1} times — parked (retried every ${BACKOFF_CAP_MIN} min after fresh work, never dropped)`,
+		);
+	}
+	const backoffMin = parked ? BACKOFF_CAP_MIN : Math.min(BACKOFF_CAP_MIN, 2 ** (attempts + 1));
+	await db.query(
+		`UPDATE rag_index_queue
+			SET attempts = attempts + 1,
+					last_error = $4,
+					next_attempt_at = now() + ($5 || ' minutes')::interval
+			WHERE section_tipo=$1 AND section_id=$2 AND enqueued_at=$3::timestamptz`,
+		[
+			locator.sectionTipo,
+			locator.sectionId,
+			observedTs,
+			`indexer returned false (op=${op})`,
+			String(backoffMin),
+		],
+	);
+	return parked;
+}
+
 interface RawQueueRow {
 	section_tipo: string;
 	/** rag_index_queue.section_id is `integer` (QUEUE_DDL below) — the address
@@ -280,6 +317,7 @@ interface RawStatsRow {
 	ready: number | string;
 	blocked: number | string;
 	failed: number | string;
+	parked: number | string;
 	oldest_age_sec: number | string | null;
 }
 

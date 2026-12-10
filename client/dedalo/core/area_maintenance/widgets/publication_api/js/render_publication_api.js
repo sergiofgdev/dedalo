@@ -25,12 +25,10 @@
 *      present (off-server publication endpoints) and falls back to the default
 *      `DEDALO_ROOT_WEB`-relative path `publication/server_api/v1/docu/ui/`.
 *
-*   2. A `<pre>` block with a pretty-printed JSON dump of the full `value`
-*      object (the diffusion configuration snapshot populated by the server in
-*      `class.area_maintenance.php`). This lets admins verify live runtime
-*      values such as `dedalo_diffusion_domain`, `dedalo_diffusion_langs`,
-*      `dedalo_diffusion_resolve_levels`, and the `diffusion_map` network probe
-*      results without leaving the maintenance area.
+*   2. The configuration facts in words (render_publication_api_facts): the
+*      diffusion domain, the publication languages, the resolve levels, the
+*      API v1 databases (names only, never their access codes) and how many
+*      sections the ontology publishes. Never a raw JSON dump of `value`.
 *
 * Widget data flow:
 *   widget_common.load() → `self.value` is populated with a diffusion config
@@ -49,7 +47,16 @@
 *     code    : string,  // authentication token for the publication API
 *     api_ui  : string|null // optional override URL for the Swagger UI; null → use default
 *   }>,
-*   publication_api_v2_url : string|null, // DEDALO_PUBLICATION_API_V2_URL (BASE_PATH included); null → no v2 button
+*   publication_api_docs : Array<{   // one entry per PAIRED publication host (registry)
+*     name        : string,       // registry name of the host
+*     public_url  : string|null,  // the host's public origin; null → no button
+*     v2_docs_url : string|null,  // <origin><v2 path>/docs
+*     v1_docs_url : string|null,  // <origin><v1 path>/docu/ui/; null → the host serves no v1 (or unknown)
+*     paths_from  : 'draft'|'default' // API paths derived from the paired panel draft, or the agent defaults
+*   }>,
+*   publication_api_docs_problem : {store:'registry'|'drafts', reason:string}|null, // unreadable store
+*   publication_api_v2_url : string|null, // DEDALO_PUBLICATION_API_V2_URL override (absolute http(s)); null → no override button
+*   (WC-2026-11-28-publication-api-docs-from-pairing)
 *   diffusion_map: Object  // result of diffusion_utils::get_diffusion_map() with connection status
 * }
 *
@@ -112,21 +119,155 @@ render_publication_api.prototype.list = async function(options) {
 
 
 /**
+* RENDER_PUBLICATION_API_DOCS
+* Appends the API docs launchers to `parent`: one v2 (and, when served, one v1) button per
+* paired publication host (`value.publication_api_docs`), the DEDALO_PUBLICATION_API_V2_URL
+* override button (`value.publication_api_v2_url`), and a note when a store could not be read
+* (`value.publication_api_docs_problem`). Every label is text, never HTML.
+* @param {Object} value - the widget value
+* @param {HTMLElement} parent
+* @returns {HTMLElement[]} the created buttons, in order
+*/
+export const render_publication_api_docs = function(value, parent) {
+
+	const buttons = []
+	const add_button = (text, url) => {
+		const button = ui.create_dom_element({
+			element_type	: 'button',
+			class_name		: 'light',
+			text_content	: text,
+			parent			: parent
+		})
+		button.dataset.url = url
+		button.addEventListener('click', (e) => {
+			e.stopPropagation()
+			window.open(url)
+		})
+		buttons.push(button)
+	}
+
+	const docs = Array.isArray(value.publication_api_docs) ? value.publication_api_docs : []
+	for (const host of docs) {
+		if (!host) {
+			continue
+		}
+		if (!host.v2_docs_url) {
+			// Paired, but no public address recorded: say so, never a silent gap.
+			ui.create_dom_element({
+				element_type	: 'div',
+				class_name		: 'warning',
+				text_content	: `API docs of ${host.name}: no public address is recorded for this host. Set it in Publication hosts.`,
+				parent			: parent
+			})
+			continue
+		}
+		const assumed = host.paths_from === 'default' ? ' (default path)' : ''
+		add_button(`Open API v2 docs ${host.name} ${host.public_url}${assumed}`, host.v2_docs_url)
+		if (host.v1_docs_url) {
+			const lang = (typeof page_globals!=='undefined' && page_globals.dedalo_application_lang)
+				? '?' + object_to_url_vars({lang : page_globals.dedalo_application_lang})
+				: ''
+			add_button(`Open API v1 docs ${host.name} ${host.public_url}`, host.v1_docs_url + lang)
+		}
+	}
+
+	if (value.publication_api_v2_url) {
+		add_button(
+			`Open API v2 docs ${value.publication_api_v2_url}`,
+			value.publication_api_v2_url + '/docs'
+		)
+	}
+
+	const problem = value.publication_api_docs_problem
+	if (problem && problem.store) {
+		ui.create_dom_element({
+			element_type	: 'div',
+			class_name		: 'error',
+			text_content	: `Publication hosts ${problem.store} could not be read (${problem.reason}): API docs buttons may be missing or use default paths.`,
+			parent			: parent
+		})
+	}
+
+	return buttons
+}//end render_publication_api_docs
+
+
+
+/**
+* RENDER_PUBLICATION_API_FACTS
+* Appends what THIS WORK SYSTEM publishes with (said so above the list: never a publication host's
+* facts), one labelled row per fact in the maintenance kit's key/value readout (`.dd_readout` >
+* `.dd_row` > `.dd_k` + `.dd_v`, as every other widget: C11 S4 F6, the bare <dl> rendered as
+* run-together small lines), to `parent`: the diffusion
+* domain, the publication languages, the resolve levels, the API v1 databases (by name: an access
+* code is never shown) and the number of sections the ontology publishes. An unset value is said
+* as such ("not set"), never left blank. Every value is text, never HTML.
+* @param {Object} value - the widget value
+* @param {HTMLElement} parent
+* @returns {HTMLElement} the facts list
+*/
+export const render_publication_api_facts = function(value, parent) {
+
+	// WHOSE facts (C10 S1 F5): these are THIS work system's publication settings, read from its own
+	// configuration — never a publication host's. "API v1 databases: none" beside a paired host whose
+	// v1 reads a database read as a fact of that host; each host's APIs, releases and databases are
+	// in Maintenance › Publication › Publication hosts.
+	ui.create_dom_element({
+		element_type	: 'div',
+		class_name		: 'dd_note publication_api_facts_scope',
+		text_content	: 'This work system\'s publication settings. Each publication host\'s APIs, releases and databases: Maintenance › Publication › Publication hosts.',
+		parent			: parent
+	})
+
+	const list = ui.create_dom_element({
+		element_type	: 'div',
+		class_name		: 'dd_readout publication_api_facts',
+		parent			: parent
+	})
+	const fact = (label, text) => {
+		const row = ui.create_dom_element({ element_type : 'div', class_name : 'dd_row', parent : list })
+		ui.create_dom_element({ element_type : 'span', class_name : 'dd_k', text_content : label, parent : row })
+		ui.create_dom_element({ element_type : 'span', class_name : 'dd_v', text_content : text, parent : row })
+	}
+	const listed = (items) => items.length > 0 ? items.join(', ') : 'none'
+
+	const domain = value.dedalo_diffusion_domain
+	fact('Diffusion domain', domain ? String(domain) : 'not set')
+
+	const langs = Array.isArray(value.dedalo_diffusion_langs) ? value.dedalo_diffusion_langs.map(String) : []
+	fact('Publication languages', listed(langs))
+
+	const levels = value.dedalo_diffusion_resolve_levels
+	fact('Resolve levels', (levels === null || levels === undefined) ? 'not set (the default applies)' : String(levels))
+
+	const users = Array.isArray(value.api_web_user_code_multiple) ? value.api_web_user_code_multiple : []
+	const v1_databases = users.filter(Boolean).map(user => String(user.db_name))
+	fact('API v1 databases of this work system', v1_databases.length > 0 ? v1_databases.join(', ') : 'none on this work system')
+
+	const sections = value.diffusion_map && Array.isArray(value.diffusion_map.sections)
+		? value.diffusion_map.sections.length
+		: 0
+	fact('Sections the ontology publishes', String(sections))
+
+	return list
+}//end render_publication_api_facts
+
+
+
+/**
 * GET_CONTENT_DATA_EDIT
 * Builds the inner content DOM for the publication_api widget.
 *
 * Produces a <div> containing:
-*   - One "Open API v2 docs" button when `self.value.publication_api_v2_url`
-*     is set, opening `<url>/docs` (the v2 API's own Swagger UI / Scalar page).
+*   - The API docs launchers (render_publication_api_docs): per paired
+*     publication host, "Open API v2 docs" (+ v1 when served), plus the
+*     DEDALO_PUBLICATION_API_V2_URL override button.
 *   - One "Open Swagger UI <db_name>" button for each entry in
 *     `self.value.api_web_user_code_multiple`. Clicking a button builds a
 *     query-string from the entry's `code`, `db_name`, and the current
 *     application language (`page_globals.dedalo_application_lang`), then
 *     opens the resulting Swagger UI URL in a new browser tab.
-*   - A <pre> block rendering a full JSON dump of `self.value`, allowing
-*     admins to inspect the complete diffusion configuration snapshot that
-*     the server computed for this maintenance session (domain, langs,
-*     resolve levels, diffusion map with live connection status).
+*   - The configuration facts in words (render_publication_api_facts).
 *   - An empty `body_response` <div> appended after the dump. It exists as
 *     a placeholder that callers or future code may use to display async
 *     feedback; it is not populated by this render path.
@@ -146,7 +287,7 @@ render_publication_api.prototype.list = async function(options) {
 *   reads `self.value` (an object) and `self.value.api_web_user_code_multiple`
 *   (an Array of API user entries). Both default to empty safely.
 * @returns {Promise<HTMLElement>} content_data - A <div> containing the per-
-*   database Swagger buttons, the config JSON dump, and the body_response
+*   database Swagger buttons, the configuration facts, and the body_response
 *   placeholder; intended to be passed to `ui.widget.build_wrapper_edit`.
 */
 const get_content_data_edit = async function(self) {
@@ -161,20 +302,11 @@ const get_content_data_edit = async function(self) {
 			class_name	 : 'content_data'
 		})
 
-	// publication_api_v2_url
-	// The v2 API serves its own docs page (Swagger UI / Scalar) at <BASE_PATH>/docs.
-		if (value.publication_api_v2_url) {
-			const button_v2 = ui.create_dom_element({
-				element_type	: 'button',
-				class_name		: 'light',
-				text_content	: 'Open API v2 docs',
-				parent			: content_data
-			})
-			button_v2.addEventListener('click', (e) => {
-				e.stopPropagation()
-				window.open(value.publication_api_v2_url + '/docs')
-			})
-		}
+	// publication_api_docs
+	// One "Open API v2 docs" button per PAIRED publication host, built server-side from the
+	// host's public origin + its v2 mount path (the v2 API serves its own Swagger UI / Scalar
+	// page at <BASE_PATH>/docs), plus "Open API v1 docs" when that host serves v1.
+		render_publication_api_docs(value, content_data)
 
 	// api_web_user_code_multiple iterate
 	// Each entry represents one configured publication database endpoint; we
@@ -227,16 +359,10 @@ const get_content_data_edit = async function(self) {
 				button_open.addEventListener('click', click_handler)
 		}
 
-	// diffusion_values (from config file)
-	// Pretty-print the full value object so admins can verify all diffusion
-	// constants (domain, langs, resolve levels, diffusion_map connection probe)
-	// that were active when area_maintenance rendered this widget.
-		ui.create_dom_element({
-			element_type	: 'pre',
-			class_name		: '',
-			text_content	: JSON.stringify(value, null, 2),
-			parent			: content_data
-		})
+	// configuration facts
+	// What the publication runs with, in words — never a raw JSON dump of the value (C8 F6 / C9 F8:
+	// the panel printed the whole object under the buttons, API access codes included).
+		render_publication_api_facts(value, content_data)
 
 	// body_response
 	// Empty placeholder <div> reserved for async feedback or future UI additions.

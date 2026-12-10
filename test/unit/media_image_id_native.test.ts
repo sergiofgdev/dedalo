@@ -25,7 +25,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { mediaTypeOf } from '../../src/core/concepts/media.ts';
 import { type MatrixRecord, readMatrixRecord } from '../../src/core/db/matrix.ts';
@@ -43,6 +43,8 @@ import { stagingDir } from '../../src/core/media/ingest/add_file.ts';
 import { processUploadedFile } from '../../src/core/media/ingest/process_uploaded_file.ts';
 import {
 	completeMediaPathOptions,
+	flatItemsValue,
+	normalizeAdditionalPath,
 	resolveFileIdOverride,
 	resolveMediaPathOptions,
 } from '../../src/core/media/ontology_path.ts';
@@ -50,11 +52,19 @@ import {
 	assertMediaFileStem,
 	buildMediaIdentifier,
 	buildMediaLocation,
+	buildStoredStemLocation,
+	isMediaFileStemName,
+	isStoredStemSegment,
 	type MediaIdentity,
 	type MediaPathOptions,
+	mediaUrlOf,
 } from '../../src/core/media/path.ts';
 import { regenerateMediaDerivatives, rescanMediaItems } from '../../src/core/media/repair.ts';
-import { svgOverlayLocation } from '../../src/core/media/svg_overlay.ts';
+import {
+	buildDefaultSvgString,
+	defaultRasterUrl,
+	svgOverlayLocation,
+} from '../../src/core/media/svg_overlay.ts';
 import { resolveMediaToolContext } from '../../src/core/media/tool_support.ts';
 import { getMatrixTableFromTipo } from '../../src/core/ontology/resolver.ts';
 import { EmissionContext } from '../../src/core/resolve/component_data.ts';
@@ -162,6 +172,12 @@ async function readRecord(sectionId: number): Promise<MatrixRecord> {
 	const record = await readMatrixRecord(table, SECTION, sectionId);
 	if (record === null) throw new Error(`record ${SECTION}/${sectionId} missing`);
 	return record;
+}
+
+/** The sibling's STORED value, read raw (the record form would re-assert a refused stem). */
+async function readStoredStem(sectionId: number): Promise<string> {
+	const strings = (await readRecord(sectionId)).columns.string as Record<string, unknown> | null;
+	return flatItemsValue(strings?.[STEM_SIBLING]).trim();
 }
 
 function identityOf(sectionId: number, componentTipo = IMAGE): MediaIdentity {
@@ -379,6 +395,7 @@ describe('L6 emit: the edit view finds the <stem>.svg envelope (base_svg_url)', 
 				callerTipo: SECTION,
 				emission,
 				door: 'read',
+				principal: undefined,
 			});
 			const url = (emission.items[0] as { base_svg_url?: unknown }).base_svg_url;
 			expect(typeof url).toBe('string');
@@ -656,6 +673,129 @@ describe('L13 the sibling is LOCKED while managed files exist under its stem (OD
 		}
 	}, 60_000);
 
+	test('a LEGACY stem the law now refuses (& # ? %, RCD-17) still LOCKS the files under it; the remedy is renaming them on disk (RCD-17 residual)', async () => {
+		// The save admits any value (the law is at the media doors), so a pre-RCD-17
+		// stem is stored the way it was then. Its master sits on disk under that
+		// name; the record-form builder refuses the name, so the path is spelled
+		// from a VALID stem's location with the last segment swapped.
+		for (const char of ['&', '#', '?', '%']) {
+			const sectionId = await scratchRecord();
+			const legacy = `R${char}D_${sectionId}`;
+			await setValue(sectionId, STEM_SIBLING, legacy);
+			const valid = stemFor(sectionId);
+			// Section-scoped (the record form re-asserts the legacy stem); the
+			// numeric bucket needs no record.
+			const resolved = {
+				...(await resolveMediaPathOptions(IMAGE, SECTION)),
+				fileIdOverride: valid,
+			};
+			const validFile = buildMediaLocation(
+				image,
+				identityOf(sectionId),
+				'original',
+				'jpg',
+				resolved,
+			);
+			const legacyRelative = validFile.relativePath.replace(`/${valid}.jpg`, `/${legacy}.jpg`);
+			const legacyAbsolute = validFile.absolutePath.replace(`/${valid}.jpg`, `/${legacy}.jpg`);
+			expect(legacyRelative.endsWith(`/${legacy}.jpg`)).toBe(true);
+			for (const path of [legacyAbsolute, validFile.absolutePath]) {
+				if (existsSync(path)) throw new Error(`refusing to adopt an existing file: ${path}`);
+			}
+			mkdirSync(dirname(legacyAbsolute), { recursive: true });
+			writeFileSync(legacyAbsolute, 'not-a-jpeg: the lock asks only whether the file exists');
+			try {
+				// Before: filesUnderStem answered [] for any value failing the stem
+				// law, the rename saved and the master was orphaned under the old name.
+				const refusal = await setValue(sectionId, STEM_SIBLING, valid).then(
+					() => null,
+					(error: unknown) =>
+						error as { code?: string; message?: string; details?: Record<string, unknown> },
+				);
+				expect(refusal?.code).toBe('media.stem_locked');
+				expect(String(refusal?.details?.files)).toContain(legacyRelative);
+				expect(String(refusal?.message)).toContain('rename those files');
+				expect(await readStoredStem(sectionId)).toBe(legacy);
+				expect(existsSync(legacyAbsolute)).toBe(true);
+				// The remedy the sentence names: rename the files on disk, then set it.
+				renameSync(legacyAbsolute, validFile.absolutePath);
+				await setValue(sectionId, STEM_SIBLING, valid);
+				expect(await resolveFileIdOverride(IMAGE, SECTION, sectionId)).toBe(valid);
+				expect(existsSync(validFile.absolutePath)).toBe(true);
+			} finally {
+				rmSync(legacyAbsolute, { force: true });
+				rmSync(validFile.absolutePath, { force: true });
+			}
+		}
+	}, 60_000);
+
+	test("a stored stem that names ANOTHER record's file, or is no path segment, is judged by the files alone: none → it renames", async () => {
+		// 'x_test3_5' parses as test3/5's file (the media-protection grammar): the
+		// record form refuses it, but the lock asks only whether files exist under
+		// it. A value that is no single path segment ('..', 'a/b') can name no file.
+		for (const stored of ['x_test3_5', '..', 'a/b']) {
+			const sectionId = await scratchRecord();
+			await setValue(sectionId, STEM_SIBLING, stored);
+			expect(await readStoredStem(sectionId)).toBe(stored);
+			await setValue(sectionId, STEM_SIBLING, stemFor(sectionId));
+			expect(await resolveFileIdOverride(IMAGE, SECTION, sectionId)).toBe(stemFor(sectionId));
+		}
+	}, 60_000);
+
+	test("a stored stem naming ANOTHER record whose files those ARE (its own address) does not lock: the files stay that record's; when that record no longer names them, the lock holds (RCD-17 residual)", async () => {
+		// Record A uploaded with an empty sibling: its file sits under its own
+		// identifier. Record B stores A's identifier (written before the grammar
+		// rule). Same bucket, so B's lock probe reaches A's file.
+		let a = await scratchRecord();
+		let b = await scratchRecord();
+		while (bucketOf(a) !== bucketOf(b)) {
+			a = b;
+			b = await scratchRecord();
+		}
+		const aResolved = await resolveMediaPathOptions(IMAGE, SECTION, a);
+		expect(aResolved.fileIdOverride).toBeNull();
+		const aFile = buildMediaLocation(image, identityOf(a), 'original', 'jpg', aResolved);
+		const aStem = buildMediaIdentifier(identityOf(a));
+		expect(aFile.relativePath.endsWith(`/${aStem}.jpg`)).toBe(true);
+		if (existsSync(aFile.absolutePath)) {
+			throw new Error(`refusing to adopt an existing file: ${aFile.absolutePath}`);
+		}
+		mkdirSync(dirname(aFile.absolutePath), { recursive: true });
+		writeFileSync(aFile.absolutePath, 'not-a-jpeg: the lock asks only whether the file exists');
+		try {
+			await setValue(b, STEM_SIBLING, aStem);
+			expect(await readStoredStem(b)).toBe(aStem);
+			// Before: media.stem_locked naming A's file, remedy "rename those files"
+			// — following it would break A's media; B locked while A has media.
+			await setValue(b, STEM_SIBLING, stemFor(b));
+			expect(await resolveFileIdOverride(IMAGE, SECTION, b)).toBe(stemFor(b));
+			expect(existsSync(aFile.absolutePath)).toBe(true);
+			// Control: A names its files by its own stem now, so the file under A's
+			// identifier is no longer A's: B's stored value locks it again.
+			await setValue(b, STEM_SIBLING, aStem);
+			// A's own lock refuses the set while the file sits under its identifier:
+			// moved aside for A's set, then put back.
+			renameSync(aFile.absolutePath, `${aFile.absolutePath}.aside`);
+			try {
+				await setValue(a, STEM_SIBLING, stemFor(a));
+			} finally {
+				renameSync(`${aFile.absolutePath}.aside`, aFile.absolutePath);
+			}
+			expect(await resolveFileIdOverride(IMAGE, SECTION, a)).toBe(stemFor(a));
+			const refusal = await setValue(b, STEM_SIBLING, stemFor(b)).then(
+				() => null,
+				(error: unknown) =>
+					error as { code?: string; message?: string; details?: Record<string, unknown> },
+			);
+			expect(refusal?.code).toBe('media.stem_locked');
+			expect(String(refusal?.details?.files)).toContain(aFile.relativePath);
+			expect(await readStoredStem(b)).toBe(aStem);
+		} finally {
+			rmSync(aFile.absolutePath, { force: true });
+			rmSync(`${aFile.absolutePath}.aside`, { force: true });
+		}
+	}, 60_000);
+
 	test('a record with NO files under its stem renames freely (the lock is the files, not the value)', async () => {
 		const { sectionId, stem } = await stemRecord();
 		await setValue(sectionId, STEM_SIBLING, `${stem}_b`);
@@ -678,8 +818,24 @@ describe('L9 refusals: a stem that is no file name, or names another record, is 
 		expect(assertMediaFileStem(`scan_${SECTION}_7`, own)).toBe(`scan_${SECTION}_7`);
 	});
 
+	test('the stem LOCK spells a refused STORED stem as one path segment, never as a folder (RCD-17 residual)', () => {
+		const own = identityOf(7);
+		const opts = { maxItemsFolder: 1000, initialMediaPath: '', mediaRoot: ROOT };
+		for (const legacy of ['R&D_1', 'inv#3', 'a?b', '50%_off', 'x"y', 'a\\b', 'x_zzother1_7']) {
+			expect(isStoredStemSegment(legacy)).toBe(true);
+			const location = buildStoredStemLocation(image, own, legacy, 'original', 'jpg', opts);
+			expect(location.relativePath).toBe(`${image.folder}/original/0/${legacy}.jpg`);
+		}
+		for (const bad of ['', '.', '..', 'a/b', '/x', 'a\0b']) {
+			expect(isStoredStemSegment(bad)).toBe(false);
+			expect(() => buildStoredStemLocation(image, own, bad, 'original', 'jpg', opts)).toThrow(
+				/no single path segment/,
+			);
+		}
+	});
+
 	test('a refused stem stops the upload before anything is written', async () => {
-		for (const bad of ['a/b', '..', 'x"y']) {
+		for (const bad of ['a/b', '..', 'x"y', 'R&D_1', 'inv#3']) {
 			const sectionId = await scratchRecord();
 			await setValue(sectionId, STEM_SIBLING, bad);
 			await expect(resolveFileIdOverride(IMAGE, SECTION, sectionId)).rejects.toThrow(
@@ -778,5 +934,124 @@ describe('L11 camera / inventory names are stems: only a TIPO-shaped token names
 			section_id: sectionId,
 		});
 		expect(ctx.pathOpts.fileIdOverride).toBe('IMG_20230512_142233');
+	});
+});
+
+/**
+ * RCD-17 — every stem the law ADMITS must survive the two places it is spelled
+ * raw: the media URL (mediaUrlOf / defaultRasterUrl concatenate, the client does
+ * too) and the SVG envelope's xlink:href attribute. Measured as an OUTCOME over
+ * every printable ASCII character, not as a list of spellings: an admitted stem
+ * whose URL parses to another path (`%`), loses its tail to a fragment (`#`) or
+ * a query (`?`), or whose envelope is not well-formed XML (`&`), is a red.
+ */
+describe('L14 an admitted stem is URL- and XML-safe where it is spelled raw (RCD-17)', () => {
+	const own = identityOf(7);
+	// The module-level spec (narrowed at load): a describe-local null check does
+	// not narrow inside the helper functions below.
+	const spec = image;
+	const pathOpts: MediaPathOptions = {
+		initialMediaPath: '',
+		maxItemsFolder: 1000,
+		mediaRoot: ROOT,
+	};
+	const candidates: string[] = [];
+	for (let code = 0x20; code <= 0x7e; code++) candidates.push(`a${String.fromCharCode(code)}b`);
+
+	function urlDefect(stem: string): string | null {
+		return urlDefectOf({ ...pathOpts, fileIdOverride: stem });
+	}
+
+	function urlDefectOf(opts: MediaPathOptions): string | null {
+		for (const url of [
+			mediaUrlOf(buildMediaLocation(spec, own, spec.defaultQuality, 'jpg', opts).relativePath),
+			defaultRasterUrl(spec, own, opts),
+		]) {
+			const parsed = new URL(url, 'http://media.invalid');
+			if (parsed.search !== '' || parsed.hash !== '') return `${url} splits (query/fragment)`;
+			let decoded: string;
+			try {
+				decoded = decodeURIComponent(parsed.pathname);
+			} catch {
+				return `${url} does not decode`;
+			}
+			if (!decoded.endsWith(url)) return `${url} decodes to ${decoded}`;
+		}
+		return null;
+	}
+
+	function xmlDefect(stem: string): string | null {
+		return xmlDefectOf({ ...pathOpts, fileIdOverride: stem });
+	}
+
+	function xmlDefectOf(opts: MediaPathOptions): string | null {
+		const href = defaultRasterUrl(spec, own, opts);
+		const svg = buildDefaultSvgString(10, 10, href);
+		const attr = /xlink:href="([^"]*)"\/>/.exec(svg)?.[1];
+		if (attr !== href) return `href attribute torn: ${svg}`;
+		if (/[<&]/.test(attr)) return `href attribute not well-formed XML: ${attr}`;
+		return null;
+	}
+
+	test('every admitted printable-ASCII stem yields an unsplit URL and a well-formed envelope', () => {
+		const defects: string[] = [];
+		for (const stem of candidates) {
+			if (!isMediaFileStemName(stem)) continue;
+			expect(assertMediaFileStem(stem, own)).toBe(stem);
+			const why = urlDefect(stem) ?? xmlDefect(stem);
+			if (why !== null) defects.push(`'${stem}': ${why}`);
+		}
+		expect(defects).toEqual([]);
+	});
+
+	test('& # ? % are refused by the law, with the refusal naming them', () => {
+		for (const bad of ['R&D_1', 'inv#3', 'a?b', '50%_off', '%2e%2e']) {
+			expect(isMediaFileStemName(bad)).toBe(false);
+			expect(() => assertMediaFileStem(bad, own)).toThrow(/& # \? %/);
+		}
+	});
+
+	// RCD-17 review: the additional_path FOLDER is spelled raw in the same URLs and
+	// the same href, so its law must close the same sinks. Measured on the outcome
+	// (the URL and the envelope), never on the refused-set spelling.
+	test('every admitted printable-ASCII additional_path folder yields an unsplit URL and a well-formed envelope', () => {
+		const defects: string[] = [];
+		// Every ASCII code, controls included: a URL parser DROPS a tab or newline.
+		const folders: string[] = [];
+		for (let code = 0x00; code <= 0x7f; code++) folders.push(`a${String.fromCharCode(code)}b`);
+		for (const raw of folders) {
+			let folder: string;
+			try {
+				folder = normalizeAdditionalPath(raw);
+			} catch {
+				continue;
+			}
+			const opts = { ...pathOpts, additionalPathOverride: folder };
+			const why = urlDefectOf(opts) ?? xmlDefectOf(opts);
+			if (why !== null) defects.push(`'${raw}': ${why}`);
+		}
+		expect(defects).toEqual([]);
+	});
+
+	test('& # ? % in an additional_path folder are refused, with the refusal naming them', () => {
+		for (const bad of ['R&D', 'box#2', 'q?x', '50%', 'oh/%2e%2e']) {
+			expect(() => normalizeAdditionalPath(bad)).toThrow(/& # \? %/);
+		}
+	});
+
+	test('the law still admits the ordinary inventory spellings', () => {
+		for (const name of [
+			'R-D_1',
+			'inv 3',
+			"o'brien",
+			'coin(2)',
+			'a+b',
+			'a;b',
+			'a=b',
+			'a,b',
+			'año_1',
+		]) {
+			expect(assertMediaFileStem(name, own)).toBe(name);
+		}
 	});
 });

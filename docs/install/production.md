@@ -113,7 +113,7 @@ How the two rules work is in [The web server site](reverse_proxy.md#how-the-medi
 
 ## Run the installer
 
-From the release of Dédalo ([Get Dédalo](index.md#get-dedalo)), as root:
+From the release of Dédalo ([Get Dédalo](index.md#get-dedalo)), as root. `install.sh` is a copy you downloaded, never the one inside the instance folder.
 
 ```shell
 sudo sh install.sh
@@ -232,12 +232,13 @@ By hand: [Install by hand › `host_runtime`](manual_install.md#manual-host_runt
 - **Bun** at the release's pin, **owned by root**, in `/opt/dedalo/bun/<pin>/`. It is taken only from a zip whose sha256 equals the release's committed `.bun-sha256` row — the bootstrap's verified cache. The unit runs it as the instance, but the instance can never replace what it runs. When another instance already runs the same pin, the binary there is byte-identical (`cmp`) and is not installed again.
 - **The release** extracted into `<dir>/dedalo` **by the service user** (from a root-owned hand-over directory under `/var/lib/dedalo-install/`), and its dependencies installed as the service user (`bun install --frozen-lockfile --production --ignore-scripts`). From a checkout, the release is its checked-out commit (`git -c safe.directory=<checkout> -c core.fsmonitor=false archive … HEAD`). The `safe.directory` exception applies to this one command and changes no `git` configuration. When `git` refuses, the step's message quotes its `fatal:` line.
 - **The root-run scripts** — backup, watchdog, rollback, alert and media-rule scripts, and the local-CA generator `dedalo-tls-rotate.sh` — copied root-owned (`0755`) to `/opt/dedalo/instances/<i>/bin/`, outside the code tree: a code update moves the whole tree aside, and the rollback has to work exactly when the tree is missing.
+- **fapolicyd** (RHEL), when its package is installed: before the first `bun install`, one rule file, `/etc/fapolicyd/rules.d/40-dedalo-instance-<i>.rules`, lets the Bun under `/opt/dedalo/bun/` run and open the install folder and `/srv/dedalo/<i>/`, then `fagenrules --load`. fapolicyd's default rules otherwise deny the service account Bun, its code and every package (*Operation not permitted*). The file names directories only and adds nothing to the trust database: trusting the tree file by file overflows it. A file of that name that does not start with `# dedalo-fapolicyd-rules:` is yours and stops the step. The bootstrap (`install.sh`) writes its own, `40-dedalo-installer.rules`, when run as root: it lets the installer's own Bun under `/var/lib/dedalo-install/` run for the length of that run, and it is not asked. `install.sh` removes it when the installer ends, however it ends, and says so on its last line. Each time, fapolicyd rereads its rules with `fagenrules --load` and keeps running; only where that does not work is it restarted instead, with a line saying why. While another `install.sh` run on the same server is still using it, the run that ends first leaves it in place and says so: the last run to end removes it; nothing that runs afterwards needs it, and the next `sh install.sh` writes it again. The file names each run's own folders (its checkout, its cache, the checkout owner's package cache), so a second `install.sh` from another checkout, cache or owner while the first is still running is refused (exit 3) instead of replacing the first run's folders; run it again when the first one has ended. Details: [the work system under fapolicyd](publication_host_rhel.md#the-work-system-under-fapolicyd). Keep fapolicyd's `allow_filesystem_mark = 0`: with `1` the web server is denied the `.js` files it serves.
 
 !!! danger "Never `bun upgrade` on a production server"
     The engine is coupled to version-specific runtime behaviour — JSONB parameter inference in `Bun.sql` above all — and a silent drift there is a data-corruption class, not a performance regression. The server echoes its runtime at boot and warns loudly when it does not match the pin. The rationale is in `engineering/PRODUCTION.md` §1.
 
-- **Verify:** `/opt/dedalo/bun/<pin>/bun --version` equals `sudo cat <dir>/dedalo/.bun-version` (the install folder is `0750`); `stat -c '%U %n' /opt/dedalo/bun/<pin>/bun` is `root`; `ls /opt/dedalo/instances/<i>/bin/`.
-- **Repair:** `--resume`. `--abort` removes the release and the scripts, and Bun only when no other instance uses that pin.
+- **Verify:** `/opt/dedalo/bun/<pin>/bun --version` equals `sudo -u <service user> cat <dir>/dedalo/.bun-version` (the install folder is `0750`; read it as its user — root never reads a file the service user controls); `stat -c '%U %n' /opt/dedalo/bun/<pin>/bun` is `root`; `ls /opt/dedalo/instances/<i>/bin/`.
+- **Repair:** `--resume`. `--abort` removes the release, the scripts and the fapolicyd rule file, and Bun only when no other instance uses that pin.
 
 ### `host_database` — the role and the database
 
@@ -272,7 +273,7 @@ Writes the shared template units from `deploy/systemd/` into `/etc/systemd/syste
 | Unit | What it does |
 | --- | --- |
 | `dedalo-ts@<i>.service` | the server: `RuntimeDirectory=dedalo-<i>`, `UMask=0007`, `Restart=always`, `SuccessExitStatus=75`, `RestartPreventExitStatus=78`, `Environment="DEDALO_SUPERVISED=true"` |
-| `dedalo-ts-watchdog@<i>.timer` + `.service` | every 30 s, `/health` over the socket; on failure it restarts the server, or rolls back a code update that has not been confirmed yet |
+| `dedalo-ts-watchdog@<i>.timer` + `.service` | every 30 s, `/health` over the socket; on failure it restarts the server, or rolls back a code update that has not been confirmed yet. A red `/health` that carries `"needs_human": true` (a failed boot migration, or a data version ahead of the code or never migrated) is neither restarted nor rolled back: a restart reads the same database |
 | `dedalo-ts-restart@<i>.service` | the restart helper the watchdog fires |
 | `dedalo-ts-rollback@<i>.service` | rolls a failed code update back to the previous tree; does nothing when no update is pending |
 | `dedalo-backup@<i>.service` + `.timer` | the nightly backup set, run as the instance |
@@ -322,7 +323,7 @@ Starts `dedalo-ts@<i>` and waits, with progress, for `/health` on the socket to 
     systemctl status dedalo-ts@<i> --no-pager      # active (running), not activating (auto-restart)
     sudo ls -l /run/dedalo-<i>/dedalo_ts.sock     # srw-rw-rw- <service user> <service group>
     ls -ld /run/dedalo-<i>                        # drwxr-x--- <service user> <service group> — what guards the socket
-    sudo curl --fail --unix-socket /run/dedalo-<i>/dedalo_ts.sock http://localhost/health
+    sudo -u <service user> curl --fail --unix-socket /run/dedalo-<i>/dedalo_ts.sock http://localhost/health
     # {"result":"ok","entity":"<entity>","db":"ok",…}
     ```
 
@@ -395,14 +396,14 @@ Checks from the host what an outside browser gets: `/health` answers `200` over 
 
 By hand: [Install by hand › `host_backup_verify`](manual_install.md#manual-host_backup_verify).
 
-Runs the backup set once (`systemctl start --wait dedalo-backup@<i>`) and verifies the **outcome**: a `LAST_OK` marker written by this run listing every expected store with exit `0`, no `BACKUP_FAILED` marker, and the unit's effective environment carrying the full expected store list. With `--backup-site-builder`, the root-run site-builder unit is run and verified the same way. Only then does it enable the nightly `dedalo-backup@<i>.timer`.
+Runs the backup set once (`systemctl start --wait dedalo-backup@<i>`) and verifies the **outcome**: a `LAST_OK` marker written by this run listing every expected store with exit `0`, no `BACKUP_FAILED` marker, and the unit's effective environment carrying the full expected store list. With `--backup-site-builder`, the root-run site-builder unit is run and verified the same way. That store keeps its own verdict, root-only, in `/var/lib/dedalo-install/backup/<i>/`, and a nightly failure raises its own alarm (`dedalo-backup-site-builder-alert@<i>`): the `BACKUP_FAILED` there names and quotes `dedalo-backup-site-builder@<i>`, and only a successful site-builder run removes it — the instance's own backup succeeding never does. Only then does it enable the nightly `dedalo-backup@<i>.timer`.
 
 - **Verify:** `systemctl list-timers 'dedalo-backup@*'`; `cat <backup dir>/state/LAST_OK`.
 - **Repair:** read `journalctl -u dedalo-backup@<i>`, fix the store that failed, then `--resume`. `--abort` disables the timer and keeps the backups.
 
 ## Done
 
-The Done screen shows the generated `DEDALO_SALT_STRING` **once** — keep it with your backups — and what comes next. A `--resume` that completes the install shows it too, when no earlier run did. Every run that completes the install, whichever run showed the salt, lists under *To do on this host* the command that reads it back: `sudo grep ^DEDALO_SALT_STRING= <install folder>/private/.env`. A run that stops after the engine steps generated the salt — a failure, or a Ctrl-C that leaves the full screen without its card — names the same command in its ✖ block. The instance is running under systemd and starts at boot; the watchdog and the nightly backup are armed.
+The Done screen shows the generated `DEDALO_SALT_STRING` **once** — keep it with your backups — and what comes next. A `--resume` that completes the install shows it too, when no earlier run did. Every run that completes the install, whichever run showed the salt, lists under *To do on this host* the command that reads it back: `sudo -u <service user> grep ^DEDALO_SALT_STRING= <install folder>/private/.env` (read as the service user, who owns the file: root runs nothing of the instance folder). A run that stops after the engine steps generated the salt — a failure, or a Ctrl-C that leaves the full screen without its card — names the same command in its ✖ block. The instance is running under systemd and starts at boot; the watchdog and the nightly backup are armed.
 
 With a **local CA**, the *To do on this host* list names the authority's file, `/opt/dedalo/instances/<i>/tls/dedalo-local-ca.pem`, and its SHA-256 fingerprint. Copy the file to each computer that uses Dédalo, check the fingerprint there, and trust it once:
 
@@ -432,16 +433,20 @@ journalctl -u dedalo-ts@<i> -f
 The installer wrote `<dir>/private/.env` (the keys are [listed in the reference](installer_reference.md#what-privateenv-does-and-does-not-get)). The instance is fully configured to boot; the operational tuning is yours. Edit the file as the instance user, then `systemctl restart dedalo-ts@<i>` — configuration is read once, at boot.
 
 !!! danger "`.env` is append-only, documented keys only"
-    Add a line for a new key, or change a value on its existing line — never a second line for a key that is already there, and never delete one. Every key is documented in the [configuration reference](../administration/configuration/index.md).
+    Add a line for a new key, or change a value on its existing line — never a second line for a key that is already there, and never delete one. Every key is documented in the [configuration reference](../administration/configuration/index.md). A comment goes on its own line: `KEY=value   # note` stops the boot, naming the line (quote the value if the `#` belongs to it).
 
 ```dotenv
 # --- Serving ---
-SERVER_IDLE_TIMEOUT_S=255        # runtime max; the web server's read timeout must be >= this
-TRUSTED_PROXY_HOPS=1             # count of proxies that append X-Forwarded-For
+# runtime max; the web server's read timeout must be >= this
+SERVER_IDLE_TIMEOUT_S=255
+# count of proxies that append X-Forwarded-For
+TRUSTED_PROXY_HOPS=1
 
 # --- Database pool (per process) ---
-DB_POOL_MAX=10                   # budget the SUM across processes against max_connections
-DB_STATEMENT_TIMEOUT_MS=60000    # the default — caps one runaway query (0 = off)
+# budget the SUM across processes against max_connections
+DB_POOL_MAX=10
+# the default — caps one runaway query (0 = off)
+DB_STATEMENT_TIMEOUT_MS=60000
 
 # --- Observability ---
 DEDALO_ACCESS_LOG=true
@@ -460,6 +465,8 @@ sudo /opt/dedalo/instances/<i>/bin/dedalo-media-rules.sh --source /srv/dedalo/<i
 ```
 
 A copy that fails the nginx configuration test is put back. Apache reads the generated `.htaccess` on every request and needs nothing.
+
+An update can change the rules too, and it rewrites only the engine's files. When the copies nginx serves are then older than the rules, the update's `host_units` check offers the instance's [`--refresh-units` command](multi_instance.md#re-rendering-the-units), which copies them and reloads nginx, and the media control panel shows *nginx served rules: Outdated*.
 
 ### Adding a domain ontology later
 
@@ -494,7 +501,7 @@ A missing or ungranted target database is a loud configuration error, not someth
 
 Walk the whole path once, in order. Each line is a real failure mode if it does not pass.
 
-- [ ] `sudo curl --fail --unix-socket /run/dedalo-<i>/dedalo_ts.sock http://localhost/health` → `200` with `"db":"ok"`.
+- [ ] `sudo -u <service user> curl --fail --unix-socket /run/dedalo-<i>/dedalo_ts.sock http://localhost/health` → `200` with `"db":"ok"`.
 - [ ] `curl --fail https://<address>/health` → the same `200`, **through the web server**.
 - [ ] `https://<address>/dedalo/core/page/` serves the login form over TLS.
 - [ ] Log in as the admin user. The menu renders.
@@ -523,9 +530,9 @@ These are the installed defaults. Check that nothing has changed them, because e
 
 ## What the installer does not do after the install
 
-The installer installs; it does not maintain. It refuses to run over a sealed instance, and `--abort` never takes apart an instance that has served. An instance counts as served once its unit has run: `host_first_boot` started it, or `--abort` measures that systemd ever ran the unit or that the engine answers on its socket. An interruption that stopped the start before the unit ran, even inside that step, is not a served instance. After that, `--abort` undoes only the host steps after `host_engine`, and `--resume` puts them back. Before that, `--abort` removes the instance completely, even when its engine install finished. Three things are therefore manual today, with no installer support:
+The installer installs; it does not maintain, with one exception. `--refresh-units` copies the root-run scripts again and re-renders an installed instance's systemd units, from a release archive verified as root ([Re-rendering the units](multi_instance.md#re-rendering-the-units)). It refuses to run over a sealed instance, and `--abort` never takes apart an instance that has served. An instance counts as served once its unit has run: `host_first_boot` started it, or `--abort` measures that systemd ever ran the unit or that the engine answers on its socket. An interruption that stopped the start before the unit ran, even inside that step, is not a served instance. After that, `--abort` undoes only the host steps after `host_engine`, and `--resume` puts them back. Before that, `--abort` removes the instance completely, even when its engine install finished. Two things are therefore manual today, with no installer support. A third needs one root command:
 
-- **The root-run scripts** in `/opt/dedalo/instances/<i>/bin/` are not refreshed by an in-app code update, which runs as the instance. When a release changes a script under `deploy/`, its release notes say so.
+- **The root-run scripts** in `/opt/dedalo/instances/<i>/bin/` are not refreshed by an in-app code update, which runs as the instance. When a release changes a script under `deploy/`, its release notes say so, and `--refresh-units` copies them again.
 - **A new Bun pin.** The code update panel refuses a release whose `.bun-version` differs from the running runtime, and the runtime is root-owned at `/opt/dedalo/bun/<pin>/`. The procedure is [Updating the Bun runtime](bun_runtime.md).
 - **Removing an instance that has served.** No command removes it. [Removing an instance](multi_instance.md#removing-an-instance) lists what to remove by hand.
 

@@ -87,6 +87,7 @@ import {
 	NOLAN,
 	restoreLane,
 } from '../../../src/core/relations/main_lanes.ts';
+import { assertRestoredParentLinksAllowed } from '../../../src/core/relations/parent_link_rule.ts';
 import {
 	isMetadataTwinned,
 	metadataPatchFromAuditValue,
@@ -102,7 +103,10 @@ import {
 	type RecordWriteTarget,
 } from '../../../src/core/section_record/index.ts';
 import type { Principal } from '../../../src/core/security/permissions.ts';
-import { authorizeRecordAccess } from '../../../src/core/security/write_door.ts';
+import {
+	authorizeRecordAccess,
+	isRecordDoorRefusal,
+} from '../../../src/core/security/write_door.ts';
 import type { BulkRevertInexactBasis } from './bulk_revert.ts';
 import { planLegacyKey } from './bulk_revert_legacy.ts';
 import {
@@ -118,6 +122,7 @@ import {
 	runOwnsRecordStamps,
 } from './bulk_revert_plan.ts';
 import { applyDataframeRestore } from './dataframe_restore.ts';
+import { assertRestoredKeysStored } from './restore_common.ts';
 
 const DATAFRAME_MODEL = 'component_dataframe';
 
@@ -305,7 +310,7 @@ export async function exactUnitProduces(
 	for (const key of unit.keys) {
 		const column = getColumnNameByModel(key.model);
 		if (column === null) return null;
-		const law = await keyLaneLaw(key);
+		const law = await recordedKeyLaneLaw(key);
 		const lane = key.lang === '' ? NOLAN : key.lang;
 		let earliest: unknown;
 		try {
@@ -426,7 +431,7 @@ function itemwise(region: unknown, stored: unknown): Map<unknown, unknown> | nul
  * not a value it writes.
  */
 async function gatedKeyValue(key: RevertKey, live: unknown, value: unknown): Promise<unknown> {
-	const law = await keyLaneLaw(key);
+	const law = await recordedKeyLaneLaw(key);
 	const lane = key.lang === '' ? NOLAN : key.lang;
 	if (sameCanonical(laneRegion(value, lane, law), laneRegion(live, lane, law))) return value;
 	return gatedLanes(key, value, [lane], law);
@@ -502,13 +507,15 @@ async function writeRevertedKey(
 	// THE VALUE GATES (see the header): the lane this key restores, as a save
 	// stores it — a refusal throws here and rolls the unit back.
 	const value = await gatedKeyValue(key, live, plan.value);
-	await persistRestoredKeys(
-		writeTarget,
-		// null REMOVES the key (updateMatrixKeysData), which is what an absent image restores.
-		[{ column: target.column, key: key.tipo, value: value === undefined ? null : value }],
-		stamp,
-		{ actor: context.userId },
-	);
+	// null REMOVES the key (updateMatrixKeysData), which is what an absent image restores.
+	const savePath = [
+		{ column: target.column, key: key.tipo, value: value === undefined ? null : value },
+	];
+	// THE PARENT-LINK RULE (relations/parent_link_rule.ts, RCD-21 sibling) — under the unit's lock.
+	await assertRestoredParentLinksAllowed(context, writeTarget, savePath);
+	// THE SECTION-MEMBERSHIP LAW (restore_common.ts, RCD-50 TM twin) — a refusal rolls the unit back.
+	await assertRestoredKeysStored(writeTarget, savePath);
+	await persistRestoredKeys(writeTarget, savePath, stamp, { actor: context.userId });
 	// Restored items carry explicit ids; raise the counter so a later insert
 	// cannot mint a duplicate (a duplicated main id breaks the id_key pairing).
 	await absorbComponentItemIds(
@@ -571,8 +578,15 @@ async function recordRevertHistory(
 	);
 }
 
-/** A key's lane law (main_lanes.ts laneLaw: the ontology flag counts for a sliced model only). */
-export async function keyLaneLaw(key: RevertKey): Promise<LaneLaw> {
+/**
+ * A revert key's RECORDED lane law — `key.sliced` is how its run's pairs were cut
+ * (bulk_revert_plan.ts rowIsSliced), so it is built from that answer with
+ * main_lanes.ts `laneLaw` (the ontology flag counts for a sliced key only), never
+ * re-derived from the live model (registry.ts `keyLaneLaw` is the LIVE law: a
+ * pre-lane pair of a translatable media key must stay whole). A recorded-law site
+ * of history_lane_law_census_tripwire.
+ */
+export async function recordedKeyLaneLaw(key: RevertKey): Promise<LaneLaw> {
 	return laneLaw(key.sliced, key.sliced && (await getTranslatableByTipo(key.tipo)));
 }
 
@@ -585,7 +599,7 @@ export async function laneIdentityOf(key: RevertKey): Promise<{
 }> {
 	return {
 		tipo: key.tipo,
-		...(await keyLaneLaw(key)),
+		...(await recordedKeyLaneLaw(key)),
 		lang: key.lang === '' || !key.sliced ? NOLAN : key.lang,
 	};
 }
@@ -644,14 +658,19 @@ export async function writeComposedUnit(
 		// THE VALUE GATES (see the header): the main's restored lanes and every
 		// slot, as a save stores them — a refusal throws and rolls the unit back.
 		const stored = await gatedComposedWrites(writes, history.valueLanes, scope);
+		// null REMOVES the key (updateMatrixKeysData), which is what an absent image restores.
+		const savePath = stored.map((write) => ({
+			column: write.column,
+			key: write.tipo,
+			value: write.after ?? null,
+		}));
+		// THE PARENT-LINK RULE (relations/parent_link_rule.ts, RCD-21 sibling) — under the unit's lock.
+		await assertRestoredParentLinksAllowed(context, target, savePath);
+		// THE SECTION-MEMBERSHIP LAW (restore_common.ts, RCD-50 TM twin) — every key the unit writes.
+		await assertRestoredKeysStored(target, savePath);
 		await persistRestoredKeys(
 			target,
-			// null REMOVES the key (updateMatrixKeysData), which is what an absent image restores.
-			stored.map((write) => ({
-				column: write.column,
-				key: write.tipo,
-				value: write.after ?? null,
-			})),
+			savePath,
 			runOwnsRecordStamps(context.keyAddresses, target.sectionTipo, target.sectionId)
 				? false
 				: { userId: context.userId },
@@ -689,7 +708,7 @@ async function gatedComposedWrites(
 	valueLanes: readonly string[],
 	scope: ComposedWriteScope,
 ): Promise<ComposedKeyWrite[]> {
-	const law = await keyLaneLaw(scope.key);
+	const law = await recordedKeyLaneLaw(scope.key);
 	const stored: ComposedKeyWrite[] = [];
 	for (const write of writes) {
 		stored.push({ ...write, after: await gatedComposedValue(write, valueLanes, scope.key, law) });
@@ -787,6 +806,10 @@ async function authorizeKeyWrite(
 				level: 2,
 				sectionFloor: 1,
 				door: 'tool_time_machine.bulk_revert_process',
+				// Step 4b is asked by the restore's own law (assertRestoredKeysStored,
+				// writeRevertedKey / writeComposedUnit): a removal / shrink of a foreign
+				// key is served, an alias resolved, a value under one `failed` + its code.
+				membership: 'caller',
 				// A FIXED dataframe slot (dd560) is judged against its main (T0-4): the
 				// key's main for a slot of it; a key that IS the slot (a slot-keyed
 				// history row) rewrites the whole slot — bound by every main.
@@ -795,10 +818,7 @@ async function authorizeKeyWrite(
 			},
 		);
 	} catch (error) {
-		if (
-			isDedaloError(error) &&
-			(error.code.startsWith('perm.') || error.code === 'request.invalid')
-		) {
+		if (isRecordDoorRefusal(error)) {
 			throw new RevertRefusal(
 				'out_of_scope',
 				reportKey,
@@ -825,7 +845,7 @@ async function revertKey(
 	if (record === null) return null;
 	const live = rawKeyValue(record, target, key.tipo);
 	const plan = key.exact
-		? await planExactKey(key, live, await keyLaneLaw(key))
+		? await planExactKey(key, live, await recordedKeyLaneLaw(key))
 		: await planLegacyKey(key, live, {
 				target,
 				recordCreatedDate: createdDateOf(record),

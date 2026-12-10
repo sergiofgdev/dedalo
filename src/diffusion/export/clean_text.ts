@@ -33,6 +33,7 @@
  */
 
 import { decodeLegacyClientEntities } from '../../core/resolve/html_text.ts';
+import { firstAtOrAfter, positionsOf } from '../../core/resolve/tr_mark_scan.ts';
 
 /** The leading paragraph opener (PCRE `/^<p>/`, no m flag). */
 const LEADING_P = /^<p>/;
@@ -41,7 +42,7 @@ const TRAILING_P = /<\/p>(?=\n?$)/;
 
 /**
  * EVERY in-text tag mark of the text_area grammar (tag_grammar.ts RE_TC,
- * RE_INDEX … RE_DRAW and the `svg` locator mark of dataMarkerPattern), as ONE
+ * RE_INDEX … RE_DRAW and the `svg` locator mark, tr_marks SVG_SHAPE), as ONE
  * global alternation over the FULL in-text form — state letter, numeric id, the
  * optional `-label` (up to 22 chars, no `-`) and the optional `-data:…:data`
  * payload (lazy to the FIRST `:data]`, newlines included: a draw's paper data
@@ -50,18 +51,89 @@ const TRAILING_P = /<\/p>(?=\n?$)/;
  * alternation names the eight types, so `[1]` / `[sic]` / a JSON array never
  * match.
  */
-const TAG_MARK =
-	/\[(?:TC_[0-9]{1,2}:[0-9]{1,2}:[0-9]{1,2}(?:\.[0-9]{1,3})?_TC|\/?index-[a-z]-[0-9]{1,6}(?:-[^-\]]{0,22})?(?:-data:[\s\S]*?:data)?|(?:geo|page|note|lang|draw|svg)-[a-z]-[0-9]{1,6}(?:-[^-\]]{0,22})?(?:-data:[\s\S]*?:data)?|person-[a-z]-[0-9]{0,6}-[^-\]]{0,22}(?:-data:[\s\S]*?:data)?)\]/g;
+//
+// LINEAR BY CONSTRUCTION (RCD-02, 2026-11-28). The grammar above was once ONE
+// regex whose lazy `-data:[\s\S]*?:data` payload made every unterminated
+// `[index-a-1-data:` opener scan to the end of the text: O(n²), a 1 MB stored
+// value froze the event loop for ~20 s per export. The matcher below gives the
+// SAME matches (gate: export_clean_text.test.ts differential fuzz against that
+// regex, kept there as the oracle) without a payload scan per opener: the HEAD
+// (type, state, id) is a bounded sticky regex, the label a bounded scan, and
+// the payload end is the first `:data]` at or after the payload start, found
+// by binary search over the closers collected in ONE pass — the closer
+// primitives of the shared linear mark scanner (core/resolve/tr_mark_scan.ts,
+// RCD-02b). Its payload is `[\s\S]` (crosses lines) and its label excludes
+// `]`, so it keeps its own head rather than a scanner shape.
+
+/** The bounded mark head: TC whole, or `type-state-id` (person: id may be empty). */
+const MARK_HEAD =
+	/\[(?:(TC_[0-9]{1,2}:[0-9]{1,2}:[0-9]{1,2}(?:\.[0-9]{1,3})?_TC)|(?:\/?index|geo|page|note|lang|draw|svg)-[a-z]-[0-9]{1,6}|(person)-[a-z]-[0-9]{0,6})/y;
+const LABEL_MAX = 22;
+const DATA_OPEN = '-data:';
+const DATA_CLOSE = ':data]';
+
+/** End (exclusive) of `-data:…:data]` or `]` at `at`, the regex's order: payload first. */
+function tailEnd(text: string, at: number, closers: readonly number[]): number {
+	if (text.startsWith(DATA_OPEN, at)) {
+		const closer = firstAtOrAfter(closers, at + DATA_OPEN.length);
+		if (closer !== -1) return closer + DATA_CLOSE.length;
+	}
+	return text[at] === ']' ? at + 1 : -1;
+}
+
+/** End of the greedy label run `-[^-\]]{0,22}` starting at `at` (text[at] === '-'). */
+function labelEnd(text: string, at: number): number {
+	let end = at + 1;
+	const limit = Math.min(text.length, end + LABEL_MAX);
+	while (end < limit && text[end] !== '-' && text[end] !== ']') end++;
+	return end;
+}
+
+/**
+ * End (exclusive) of the mark starting at `start`, or -1. Mirrors the regex's
+ * backtracking: the label greedy first (a SHORTER label is always followed by
+ * a label char, never by `-` or `]`, so it never matches), then — label
+ * optional except for person — no label.
+ */
+function markEnd(text: string, start: number, closers: readonly number[]): number {
+	MARK_HEAD.lastIndex = start;
+	const head = MARK_HEAD.exec(text);
+	if (head === null) return -1;
+	const afterHead = MARK_HEAD.lastIndex;
+	if (head[1] !== undefined) return text[afterHead] === ']' ? afterHead + 1 : -1;
+	if (text[afterHead] === '-') {
+		const withLabel = tailEnd(text, labelEnd(text, afterHead), closers);
+		if (withLabel !== -1) return withLabel;
+	}
+	if (head[2] !== undefined) return -1; // person: the label is required
+	return tailEnd(text, afterHead, closers);
+}
 
 /**
  * The text WITHOUT its tag marks (owner C43 2026-11-13). The mark is removed
  * and nothing else: the surrounding characters are kept as stored (two spaces
  * around a removed mark stay two spaces — the cleanup is not a re-flow).
- * Short-circuits on a text with no `[`.
+ * Short-circuits on a text with no `[`. Left-to-right, non-overlapping (the
+ * `g`-regex replace semantics).
  */
 export function stripTagMarks(value: string): string {
-	if (!value.includes('[')) return value;
-	return value.replace(TAG_MARK, '');
+	let open = value.indexOf('[');
+	if (open === -1) return value;
+	const closers = value.includes(DATA_CLOSE) ? positionsOf(value, DATA_CLOSE) : [];
+	const parts: string[] = [];
+	let kept = 0;
+	while (open !== -1) {
+		const end = markEnd(value, open, closers);
+		if (end === -1) {
+			open = value.indexOf('[', open + 1);
+			continue;
+		}
+		parts.push(value.slice(kept, open));
+		kept = end;
+		open = value.indexOf('[', end);
+	}
+	parts.push(value.slice(kept));
+	return parts.join('');
 }
 
 /**

@@ -11,6 +11,8 @@ import { handle_api_error } from '../../../../common/js/error_dispatch.js';
 import { error_text } from '../../../../common/js/render_api_error.js';
 import { ui } from '../../../../common/js/ui.js';
 import { fact_row, section } from '../../update_code/js/render_update_status.js';
+import { follow_push } from './push_wait.js';
+import { release_kind_text, release_text } from './render_api_lockstep.js';
 
 /**
  * RENDER_NEW_HOST
@@ -64,13 +66,17 @@ export const DRAFT_FORM_FIELDS = Object.freeze([
 	'v2.user',
 	'v2.unit',
 	'v2.port',
+	'databases.v2',
+	'databases.v1',
 ]);
 
 /**
  * READ_DRAFT_FORM
  * save_draft options from the form inputs (a map path → input): exactly the
  * draft keys the server reads — no engine_group on two machines, no listen
- * address on one, no v1 block on a v2-only draft, no media root for 'none'.
+ * address on one, no v1 block on a v2-only draft, no media root for 'none',
+ * and the database NAMES only when some are given (never an account or a
+ * password: the form has no field for one).
  * @param {Object<string, HTMLInputElement|HTMLSelectElement>} inputs
  * @returns {{name: string, draft: Object}}
  */
@@ -102,20 +108,52 @@ export const read_draft_form = function (inputs) {
 	if (home && draft.layout === 'home') draft.site.home = home;
 	if (!two) draft.engine_group = text('engine_group');
 	if (draft.apis === 'v1_and_v2') draft.v1 = { user: text('v1.user') };
+	// the databases the public APIs read: names only, left out when none is given
+	// (the guided install then asks for them)
+	const databases = {};
+	const v2_names = text('databases.v2')
+		.split(',')
+		.map((name) => name.trim())
+		.filter((name) => name.length > 0);
+	if (v2_names.length > 0) databases.v2 = v2_names;
+	const v1_name = text('databases.v1');
+	if (draft.apis === 'v1_and_v2' && v1_name) databases.v1 = v1_name;
+	if (databases.v2 || databases.v1) draft.databases = databases;
 
 	return { name: text('name'), draft: draft };
 }; //end read_draft_form
 
+/** The fields Propose sends (render_draft_form): its answer echoes them as the server read them. */
+const PROPOSAL_INPUTS = Object.freeze(['site.domain', 'listen.kind', 'listen.host', 'apis']);
+
 /**
  * FILL_DRAFT_FORM
  * The inputs from a proposal ({name, draft}) — the reverse of read_draft_form.
- * @returns {void}
+ * A proposal never overwrites the operator (C5 F2: a second Propose wiped every
+ * typed value, Site home included): a field is filled only while it is EMPTY or
+ * still holds what the panel itself put there (its value at creation, or the
+ * previous proposal's — kept in `data-proposed`). A field the operator changed
+ * is kept and named in the answer.
+ * @returns {string[]} the paths kept because the operator typed them
  */
 export const fill_draft_form = function (inputs, proposal) {
 	const draft = proposal.draft || {};
+	const kept = [];
 	const set = (path, value) => {
-		if (inputs[path])
-			inputs[path].value = value === undefined || value === null ? '' : String(value);
+		const input = inputs[path];
+		if (!input) return;
+		const next = value === undefined || value === null ? '' : String(value);
+		const current = String(input.value ?? '');
+		const panel_value = input.dataset.proposed ?? '';
+		// the proposal's own inputs (domain, topology, address, APIs) come back as the
+		// server read them: always shown so
+		if (!PROPOSAL_INPUTS.includes(path) && current !== '' && current !== panel_value) {
+			if (current !== next) kept.push(path);
+			return;
+		}
+		input.value = next;
+		// a select keeps its own value when the proposal names no option of it
+		input.dataset.proposed = String(input.value ?? '');
 	};
 	set('name', proposal.name);
 	set('instance', draft.instance);
@@ -135,6 +173,10 @@ export const fill_draft_form = function (inputs, proposal) {
 	set('v2.user', draft.v2?.user);
 	set('v2.unit', draft.v2?.unit);
 	set('v2.port', draft.v2?.port);
+	set('databases.v2', (draft.databases?.v2 || []).join(', '));
+	set('databases.v1', draft.databases?.v1);
+
+	return kept;
 }; //end fill_draft_form
 
 /**
@@ -192,6 +234,17 @@ export const render_new_host = function (self, value, body_response) {
 		text_content: get_label.publication_hosts_new_title || 'New publication host',
 		parent: wrap,
 	});
+	// said BEFORE Propose and First use: which kind of Publication API release this work
+	// system will push (a verified release, or an unreleased build of its own tree)
+	const release_kind = value.api_lockstep ? value.api_lockstep.release_kind : null;
+	if (release_kind) {
+		ui.create_dom_element({
+			element_type: 'div',
+			class_name: `dd_note release_kind release_kind_${release_kind === 'unreleased' ? 'unreleased state_warning' : 'verified'}`,
+			text_content: release_kind_text(release_kind),
+			parent: wrap,
+		});
+	}
 
 	if (value.drafts_state === 'drafts_invalid') {
 		ui.create_dom_element({
@@ -205,7 +258,7 @@ export const render_new_host = function (self, value, body_response) {
 	} else {
 		const drafts = Array.isArray(value.drafts) ? value.drafts : [];
 		for (const row of drafts) {
-			render_draft(self, row, wrap, body_response);
+			render_draft(self, row, wrap, body_response, release_kind);
 		}
 	}
 
@@ -220,7 +273,7 @@ export const render_new_host = function (self, value, body_response) {
  * actions: build the kit, download it, pair from the sealed package (two
  * machines), remove.
  */
-const render_draft = function (self, row, parent, body_response) {
+const render_draft = function (self, row, parent, body_response, release_kind = null) {
 	const draft = row.draft || {};
 	const card = ui.create_dom_element({
 		element_type: 'div',
@@ -277,7 +330,12 @@ const render_draft = function (self, row, parent, body_response) {
 		true,
 	);
 	if (kit) {
-		fact_row(facts, get_label.publication_hosts_kit_release || 'Kit release', kit.release, true);
+		fact_row(
+			facts,
+			get_label.publication_hosts_kit_release || 'Kit release',
+			release_text(kit.release, kit.kind),
+			true,
+		);
 	}
 
 	const awaiting = row.state !== 'paired';
@@ -293,7 +351,7 @@ const render_draft = function (self, row, parent, body_response) {
 		parent: card,
 	});
 	if (!awaiting && row.paired_as) {
-		render_first_use_button(self, row.paired_as, actions, body_response);
+		render_first_use_button(self, row.paired_as, actions, body_response, release_kind);
 	}
 	const kit_actions = one_machine_install ? kit_fold(card) : actions;
 
@@ -452,8 +510,8 @@ const kit_fold = function (card) {
  * Docs step 10, in its order: the widget's OWN root-only actions, each its own
  * request. Chained here, not in one server action, because each is already
  * bounded below the server idle timeout (push_apis answers `running` and goes
- * on detached): three bounded requests cannot overrun it, one request holding
- * all three could. `state` reads each answer (push_apis answers false when a
+ * on detached — run_first_use then waits for it with push_wait.js follow_push):
+ * three bounded requests cannot overrun it, one request holding all three could. `state` reads each answer (push_apis answers false when a
  * host×API failed; probe_public answers the probe's own verdict).
  */
 export const FIRST_USE_STEPS = Object.freeze([
@@ -477,6 +535,9 @@ export const FIRST_USE_STEPS = Object.freeze([
 		label: () => get_label.publication_hosts_probe_public || 'Probe public gate',
 		options: (host_name) => ({ name: host_name }),
 		state: (api_response) => {
+			// no probe files chosen (every fresh host): the check is optional and its sentence
+			// explains it — never a warning (the server says `set_up: false`)
+			if (response_extension(api_response, 'set_up') === false) return 'not_set_up';
 			const probe_state = response_data(api_response)?.state;
 			return probe_state === 'ok' ? 'ok' : probe_state === 'failed' ? 'failed' : 'warning';
 		},
@@ -489,6 +550,7 @@ const FIRST_USE_STATE_TEXT = Object.freeze({
 	failed: 'Error',
 	running: 'Running',
 	warning: 'Warning',
+	not_set_up: 'Not set up (optional)',
 	not_run: 'Not run',
 });
 
@@ -508,10 +570,20 @@ const FIRST_USE_STOPS = Object.freeze(['relogin', 'no_access_page']);
  * @param {HTMLElement|null} button
  * @returns {Promise<Array<{action: string, state: string, text: string}>|null>} null when declined
  */
-export const run_first_use = async function (self, host_name, body_response, button_node) {
+export const run_first_use = async function (
+	self,
+	host_name,
+	body_response,
+	button_node,
+	release_kind = null,
+) {
 	const title = get_label.publication_hosts_first_use || 'First use';
+	// the confirm names the kind of release First use pushes (never a silent unreleased build)
+	const kind_line = release_kind ? `\n${release_kind_text(release_kind)}` : '';
 	if (
-		self.confirm_action(`${get_label.sure || 'Are you sure?'}\n${title}: ${host_name}`) !== true
+		self.confirm_action(
+			`${get_label.sure || 'Are you sure?'}\n${title}: ${host_name}${kind_line}`,
+		) !== true
 	) {
 		return null;
 	}
@@ -536,6 +608,19 @@ export const run_first_use = async function (self, host_name, body_response, but
 			outcomes.push(outcome);
 			stopped = outcome.stop === true;
 			show();
+			// a push still running when its bounded answer came: wait for it HERE and show
+			// its outcome in place (C8 S1 F2: "reload this panel" left the operator polling
+			// by hand) — and the probe that follows then runs against the pushed release
+			if (outcome.state === 'running') {
+				const started = outcome.text;
+				const ended = await follow_push(self, host_name, (text) => {
+					outcome.text = `${started}\n${text}`;
+					show();
+				});
+				outcome.state = ended.state;
+				outcome.text = `${started}\n${ended.text}`;
+				show();
+			}
 		}
 		show();
 	} finally {
@@ -586,7 +671,7 @@ const first_use_step = async function (self, step, host_name, body_response) {
  * A paired draft (by pair_package, or by init on one machine): the one action
  * that runs docs step 10 against the host it is paired as.
  */
-const render_first_use_button = function (self, host_name, parent, body_response) {
+const render_first_use_button = function (self, host_name, parent, body_response, release_kind) {
 	const node = button(
 		parent,
 		'button_apply button_first_use',
@@ -595,7 +680,7 @@ const render_first_use_button = function (self, host_name, parent, body_response
 	);
 	node.addEventListener('click', async (e) => {
 		e.stopPropagation();
-		await run_first_use(self, host_name, body_response, node);
+		await run_first_use(self, host_name, body_response, node, release_kind);
 	});
 	return node;
 }; //end render_first_use_button
@@ -728,11 +813,11 @@ const render_draft_form = function (self, parent, body_response) {
 	});
 
 	const inputs = {};
-	const text_field = (path, label_text) => {
-		inputs[path] = labelled(fields, path, label_text, 'input');
+	const text_field = (path, label_text, help_text) => {
+		inputs[path] = labelled(fields, path, label_text, 'input', help_text);
 	};
-	const select_field = (path, label_text, options) => {
-		const select = labelled(fields, path, label_text, 'select');
+	const select_field = (path, label_text, options, help_text) => {
+		const select = labelled(fields, path, label_text, 'select', help_text);
 		for (const [option_value, option_text] of options) {
 			const option = ui.create_dom_element({
 				element_type: 'option',
@@ -778,13 +863,22 @@ const render_draft_form = function (self, parent, body_response) {
 
 	text_field('name', get_label.publication_hosts_draft_name || 'Host name (in this panel)');
 	text_field('instance', get_label.publication_hosts_draft_instance || 'Instance');
-	select_field('layout', get_label.publication_hosts_draft_layout || 'Layout', [
-		['home', get_label.publication_hosts_draft_layout_home || '/home/<domain> (the site home)'],
-		['system', get_label.publication_hosts_draft_layout_system || '/opt and /srv'],
-	]);
+	// what the choice MEANS, under it (C8 S3 F2: two bare paths said nothing of the consequence);
+	// Propose sets it from how this server's own Dédalo is installed (drafts.ts proposedLayout)
+	select_field(
+		'layout',
+		get_label.publication_hosts_draft_layout || 'Layout',
+		[
+			['home', get_label.publication_hosts_draft_layout_home || '/home/<domain> (the site home)'],
+			['system', get_label.publication_hosts_draft_layout_system || '/opt and /srv'],
+		],
+		get_label.publication_hosts_draft_layout_help ||
+			"Where the agent, its Bun and its data go on the publication server. Site home: inside the website's own directory (/home/<domain>, or where its virtual host serves from); the guided install then gives that directory to root, and asks before it does. /opt and /srv: in the system directories, beside a Dédalo set up by its installer; the website's directory is not touched. Propose picks /opt and /srv when this server's own Dédalo is installed that way.",
+	);
 	text_field(
 		'site.home',
-		get_label.publication_hosts_draft_site_home || 'Site home (empty = /home/<domain>)',
+		get_label.publication_hosts_draft_site_home ||
+			"Site home (empty = where the site's vhost serves it from, else /home/<domain>)",
 	);
 	inputs['site.home'].placeholder = '/home/<domain>';
 	text_field('listen.port', get_label.publication_hosts_draft_listen_port || 'Agent port');
@@ -810,14 +904,40 @@ const render_draft_form = function (self, parent, body_response) {
 		get_label.publication_hosts_draft_media_root || 'Media directory on the publication host',
 	);
 	text_field('agent_user', get_label.publication_hosts_draft_agent_user || 'Agent account');
+	// named for what it is FOR, with its help under the field: the proposed value is a group
+	// of its own (<account>_pubagent), never the account's own group — that one is shared
+	// with the web server, and the guided install refuses it
 	text_field(
 		'engine_group',
-		get_label.publication_hosts_draft_engine_group || 'Group of the account that runs Dédalo',
+		get_label.publication_hosts_draft_engine_group ||
+			"Group for the publication agent's socket (only the Dédalo account)",
+		get_label.publication_hosts_draft_engine_group_help ||
+			"Keep the proposed name: the guided install creates this group and puts only the account that runs Dédalo in it. Do not use that account's own group: the web server is in it.",
 	);
 	text_field('v1.user', get_label.publication_hosts_draft_v1_user || 'v1 pool account');
 	text_field('v2.user', get_label.publication_hosts_draft_v2_user || 'v2 account');
 	text_field('v2.unit', get_label.publication_hosts_draft_v2_unit || 'v2 service');
 	text_field('v2.port', get_label.publication_hosts_draft_v2_port || 'v2 local port');
+	// NAMES only, proposed from what this installation publishes to. No field asks for a
+	// database account or password: the guided install CREATES a read-only one on the host
+	// (owner decision 2026-11-30; it asks for one only where it cannot create it, and says why)
+	text_field(
+		'databases.v2',
+		get_label.publication_hosts_draft_databases_v2 ||
+			'Databases the public API v2 reads (names, separated by commas)',
+		get_label.publication_hosts_draft_databases_help ||
+			'Names only. Propose fills in the MariaDB databases this Dédalo publishes to: keep the ones this website serves. Leave it empty and the guided install asks for the names. No account or password goes here: the guided install creates, on the publication server, a read-only account of its own, never the one Dédalo uses.',
+	);
+	text_field(
+		'databases.v1',
+		get_label.publication_hosts_draft_databases_v1 || 'Database the public API v1 reads by default',
+	);
+
+	// what the panel itself put in each field (fill_draft_form): a select's first
+	// option, an empty text field — anything else was typed by the operator
+	for (const input of Object.values(inputs)) {
+		input.dataset.proposed = String(input.value ?? '');
+	}
 
 	const sync_visibility = () => {
 		const two = inputs['listen.kind'].value === 'tls';
@@ -826,6 +946,7 @@ const render_draft_form = function (self, parent, body_response) {
 		show(inputs['listen.port'], two);
 		show(inputs.engine_group, !two);
 		show(inputs['v1.user'], v1);
+		show(inputs['databases.v1'], v1);
 		show(inputs['media.root'], inputs['media.mode'].value !== 'none');
 		// a custom home only on the 'home' layout
 		const home_layout = inputs.layout.value === 'home';
@@ -850,14 +971,21 @@ const render_draft_form = function (self, parent, body_response) {
 				apis: inputs.apis.value,
 			},
 			heading: 'propose_draft\n',
+			on_error: (api_error) => mark_field_errors(inputs, api_error),
 			result_text: (api_response) => {
 				const proposal = response_data(api_response) || {};
-				fill_draft_form(inputs, proposal);
+				const kept = fill_draft_form(inputs, proposal);
 				sync_visibility();
-				return (
+				const proposed =
 					get_label.publication_hosts_proposed ||
-					'Proposed. Review every field, then save the draft.'
-				);
+					'Proposed. Review every field, then save the draft.';
+				const lines = [proposed, target_databases_line(proposal)];
+				if (kept.length > 0) {
+					lines.push(
+						`${get_label.publication_hosts_proposed_kept || 'Kept what you typed in'}: ${kept.join(', ')}`,
+					);
+				}
+				return lines.join('\n');
 			},
 			reload: false,
 		});
@@ -888,6 +1016,34 @@ const render_draft_form = function (self, parent, body_response) {
 	return details;
 }; //end render_draft_form
 
+/**
+ * TARGET_DATABASES_LINE
+ * What the proposal says about the databases: the MariaDB databases this
+ * installation publishes to (so the operator can tell which apply to this
+ * website); publishing nowhere yet, the NEW name proposed (new_database); or that
+ * there is none and the guided install will ask.
+ * @param {{target_databases?: string[], new_database?: string|null}} proposal
+ * @returns {string}
+ */
+export const target_databases_line = function (proposal) {
+	const known = Array.isArray(proposal?.target_databases) ? proposal.target_databases : [];
+	// C11 S4: publishing nowhere yet, the draft proposes a NEW name, as the guided install does
+	const fresh = typeof proposal?.new_database === 'string' && proposal.new_database !== '' ? proposal.new_database : null;
+	if (known.length === 0 && fresh !== null) {
+		return `${
+			get_label.publication_hosts_proposed_databases_new ||
+			'This Dédalo publishes to no MariaDB database yet. Proposed, as the guided install proposes it, a new database (the publication server creates it empty; Dédalo fills it once it publishes to a database of that name)'
+		}: ${fresh}`;
+	}
+	if (known.length === 0) {
+		return (
+			get_label.publication_hosts_proposed_databases_none ||
+			'This Dédalo publishes to no MariaDB database yet: the database fields stay empty, and the guided install asks for the names.'
+		);
+	}
+	return `${get_label.publication_hosts_proposed_databases || 'This Dédalo publishes to these MariaDB databases'}: ${known.join(', ')}`;
+}; //end target_databases_line
+
 const show = (input, visible) => {
 	const label = input.closest('label');
 	if (label) label.hidden = !visible;
@@ -898,7 +1054,7 @@ const show = (input, visible) => {
  * A labelled input or select (the label wraps it: named by construction),
  * carrying its declaration path in data-field.
  */
-const labelled = function (parent, path, label_text, element_type) {
+const labelled = function (parent, path, label_text, element_type, help_text) {
 	const label_node = ui.create_dom_element({
 		element_type: 'label',
 		class_name: 'host_field',
@@ -917,6 +1073,15 @@ const labelled = function (parent, path, label_text, element_type) {
 		parent: label_node,
 	});
 	if (element_type === 'input') input.type = 'text';
+	// what the field is for, under it (inside the label: hidden with the field)
+	if (help_text) {
+		ui.create_dom_element({
+			element_type: 'span',
+			class_name: 'host_field_label host_field_help',
+			text_content: help_text,
+			parent: label_node,
+		});
+	}
 
 	return input;
 }; //end labelled

@@ -58,15 +58,16 @@ describe('tool_time_machine module', () => {
 		const actions = loaded!.module.apiActions;
 		expect(Object.keys(actions).sort()).toEqual(['apply_value', 'bulk_revert_process']);
 		const bulkRevert = mustGet(actions.bulk_revert_process, 'bulk_revert_process');
-		expect(bulkRevert.permission).toBe('section');
-		expect(bulkRevert.minLevel).toBe(2);
+		// Owner ruling D5 (RCX-300): administrator-only, decided in the handler —
+		// the run is the target, no section the client names.
+		expect(bulkRevert.permission).toBe('global_admin');
 	});
 });
 
 /* ------------------------------------------------------------------ DB drive */
 
 const SECTION_TIPO = 'test2';
-const COMPONENT_TIPO = 'testmint1002'; // component_input_text (string column)
+const COMPONENT_TIPO = 'test52'; // component_input_text (string column) test2 composes — a stored key (WC-2026-11-28-save-section-membership)
 const LANG = 'lg-spa';
 const IDS = [905201, 905202];
 /** A third record whose WHOLE history belongs to the batch: no pre-batch state. */

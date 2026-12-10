@@ -13,7 +13,8 @@
  * door's own `hop` seam (no network). Everything else is the production path:
  * createSectionRecord, saveComponentData, the principal-scoped SQO dedup
  * searches under their advisory locks, cropCoinPair (ImageMagick), the media
- * ingest into the lane's marked suite media root, deleteSectionRecord.
+ * ingest into the lane's marked suite media root, the record-delete door
+ * (deleteRecordsThroughDoor, RCD-05).
  *
  * Cases:
  *  (a) one lot → exactly ONE object record, linked to ONE Auction (created with
@@ -23,11 +24,15 @@
  *  (c) a search batch ('Multiple auction houses') whose category does not
  *      split creates NO Entity and NO Auction (no sentinel junk records);
  *  (d) a failure on the SECOND face deletes the first face's image record and
- *      strips its portal locator — the pair is all-or-nothing.
+ *      strips its portal locator — the pair is all-or-nothing — THROUGH THE
+ *      RECORD-DELETE DOOR: the record's NEW Activity row is paired by a DELETE
+ *      row (the bare engine wrote none: an Activity log naming a record that was
+ *      born and never saying it is gone).
  *
  * SCRATCH HYGIENE: `zzna` situation (→ matrix_test), records created at
- * runtime, swept by dropSituation (asserted 0 residue); media files named
- * `zzna…` swept from the lane's suite media root.
+ * runtime, swept by dropSituation (asserted 0 residue); the image section's
+ * activity rows swept (and counted 0); media files named `zzna…` swept from
+ * the lane's suite media root.
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
@@ -38,6 +43,8 @@ import { sql } from '../../src/core/db/postgres.ts';
 import type { HarvestDeps } from '../../src/core/harvest/harvest.ts';
 import { stagingDir } from '../../src/core/media/ingest/add_file.ts';
 import { getMatrixTableFromTipo } from '../../src/core/ontology/resolver.ts';
+import { createSectionRecord } from '../../src/core/section/record/create_record.ts';
+import { deleteSectionRecord } from '../../src/core/section/record/delete_record.ts';
 import { resolvePrincipal } from '../../src/core/security/permissions.ts';
 import type { PinnedHopRequest, PinnedHopResponse } from '../../src/core/security/ssrf_guard.ts';
 import {
@@ -47,10 +54,22 @@ import {
 } from '../../src/core/test_data/situations/situation.ts';
 import type { ToolActionContext } from '../../src/core/tools/module.ts';
 import {
-	type AcquisitionTargets,
+	removeCreatedImageRecords,
 	tool,
-	withAcquisitionSeamForTests,
 } from '../../tools/tool_numisdata_acquisition/server/index.ts';
+import {
+	type AcquisitionTargets,
+	withAcquisitionSeamForTests,
+} from '../../tools/tool_numisdata_acquisition/server/lib/domain/targets.ts';
+import { toolTimeMachineBulkRevert } from '../../tools/tool_time_machine/server/bulk_revert.ts';
+import {
+	countActivityRows,
+	countRecordActivityRows,
+	countScratchSectionActivityRows,
+	sweepActivityRows,
+	sweepRecordActivityRows,
+	sweepScratchSectionActivityRows,
+} from '../helpers/activity_rows.ts';
 
 const TLD = 'zzna';
 const USER_ID = -1;
@@ -208,9 +227,33 @@ async function commit(
 	const response = (await withAcquisitionSeamForTests(
 		{ targets: { ...TARGETS, ...targets }, harvest: scriptedSite() },
 		async () => action.handler(await contextFor(options)),
-	)) as { ok: boolean; data: { results: LotResult[] } };
+	)) as { ok: boolean; data: { results: LotResult[]; bulk_process_id: number | null } };
 	expect(response.ok).toBe(true);
+	lastBulkProcessId = response.data.bulk_process_id;
+	if (lastBulkProcessId !== null) bulkProcessIds.push(lastBulkProcessId);
 	return response.data.results;
+}
+
+/** Every dd800 run a commit minted (swept after), and the latest one. */
+const bulkProcessIds: number[] = [];
+let lastBulkProcessId: number | null = 0;
+
+/** How many dd800 run records exist (a batch that writes nothing must add none). */
+async function bulkRunCount(): Promise<number> {
+	const bulkTable = (await getMatrixTableFromTipo('dd800')) as string;
+	const rows = (await sql.unsafe(
+		`SELECT count(*)::int AS n FROM "${bulkTable}" WHERE section_tipo = 'dd800'`,
+	)) as { n: number }[];
+	return rows[0]?.n ?? 0;
+}
+
+/** The bulk ids on every TM row of one record (null = an unattributed row). */
+async function tmBulkIds(sectionTipo: string, sectionId: number): Promise<(number | null)[]> {
+	const rows = (await sql.unsafe(
+		`SELECT bulk_process_id FROM matrix_time_machine WHERE section_tipo = $1 AND section_id = $2`,
+		[sectionTipo, sectionId],
+	)) as { bulk_process_id: number | null }[];
+	return rows.map((row) => (row.bulk_process_id === null ? null : Number(row.bulk_process_id)));
 }
 
 /** The section ids a section holds now. */
@@ -245,6 +288,19 @@ async function relationOf(
 	)) as { items: unknown }[];
 	const items = rows[0]?.items;
 	return Array.isArray(items) ? items : [];
+}
+
+/** The Activity DELETE rows (a dd551 payload carrying delete_mode) naming one record. */
+async function deleteActivityRows(sectionTipo: string, sectionId: number): Promise<number> {
+	const rows = (await sql.unsafe(
+		`SELECT count(*)::int AS n FROM matrix_activity
+		  WHERE section_tipo = 'dd542'
+		    AND string->'dd546'->0->>'value' = $1
+		    AND misc->'dd551'->0->'value'->>'section_id' = $2
+		    AND misc->'dd551'->0->'value'->>'delete_mode' IS NOT NULL`,
+		[sectionTipo, String(sectionId)],
+	)) as { n: number }[];
+	return rows[0]?.n ?? -1;
 }
 
 /** Remove every file this gate's ingest put under the lane's suite media root. */
@@ -302,11 +358,51 @@ beforeAll(async () => {
 	coinPair = new Uint8Array(magick.stdout);
 }, 60000);
 
+/** Set by (a) once it committed a lot: the per-section activity floor is measurable. */
+let lotBorn = false;
+
 afterAll(async () => {
 	sweepMedia(config.media.rootPath);
 	// The tool's own staging directory under the suite root (its `.names` map included).
 	rmSync(stagingDir(USER_ID, 'numisdata_acquisition'), { recursive: true, force: true });
-	expect(await dropSituation(SITUATION)).toBe(0);
+	const bulkTable = (await getMatrixTableFromTipo('dd800')) as string;
+	for (const id of bulkProcessIds) {
+		await sql.unsafe(
+			`DELETE FROM "${bulkTable}" WHERE section_tipo = 'dd800' AND section_id = $1`,
+			[id],
+		);
+		await sql.unsafe(
+			`DELETE FROM matrix_time_machine WHERE section_tipo = 'dd800' AND section_id = $1`,
+			[id],
+		);
+	}
+	// CLEAN UP FIRST, assert after (W5 review 5 #5): a failed floor must not leak
+	// the zz situation or its activity rows.
+	await sweepActivityRows(TARGETS.imageSection);
+	const imageResidue = await countActivityRows(TARGETS.imageSection);
+	// every run's / revert's dd800 NEW row, and the lots', auctions' and entities'
+	// NEW/SAVE/DELETE rows (W5 review 3 #8)
+	const bulkSwept = await sweepRecordActivityRows('dd800', bulkProcessIds);
+	const bulkResidue = await countRecordActivityRows('dd800', bulkProcessIds);
+	const scratchSections = [TARGETS.object, TARGETS.auctionSection, TARGETS.entitySection];
+	const sectionSweeps: { section: string; swept: number; residue: number }[] = [];
+	for (const section of scratchSections) {
+		const swept = await sweepScratchSectionActivityRows(section);
+		sectionSweeps.push({ section, swept, residue: await countScratchSectionActivityRows(section) });
+	}
+	const situationResidue = await dropSituation(SITUATION);
+	expect(imageResidue).toBe(0);
+	expect(bulkSwept).toBeGreaterThanOrEqual(bulkProcessIds.length); // floored: the gate mints them all
+	expect(bulkResidue).toBe(0);
+	for (const { section, swept, residue } of sectionSweeps) {
+		// each section is KNOWN to log once (a) ran: it births a lot, its Auction and
+		// its Entity (W5 review 4 #5/#6 — the predicate floored, not only the residue);
+		// a run filtered past (a) births none, so the floor has nothing to measure
+		if (lotBorn)
+			expect(swept, `${section}: the sweep predicate matched nothing`).toBeGreaterThan(0);
+		expect(residue).toBe(0);
+	}
+	expect(situationResidue).toBe(0);
 });
 
 describe('commit_lots writes through the engine, once per lot', () => {
@@ -320,6 +416,7 @@ describe('commit_lots writes through the engine, once per lot', () => {
 		expect(result?.skipped).toBe(false);
 		expect(result?.images_error).toBeNull();
 		const objectId = result?.section_id as number;
+		lotBorn = true;
 		expect(await idsOf(TARGETS.object)).toEqual([objectId]);
 		expect(result?.auction_created).toBe(true);
 		const auctionIds = await idsOf(TARGETS.auctionSection);
@@ -350,6 +447,7 @@ describe('commit_lots writes through the engine, once per lot', () => {
 			objects: await idsOf(TARGETS.object),
 			auctions: await idsOf(TARGETS.auctionSection),
 			images: await idsOf(TARGETS.imageSection),
+			runs: await bulkRunCount(),
 		};
 		const options = {
 			auction: AUCTION,
@@ -362,6 +460,18 @@ describe('commit_lots writes through the engine, once per lot', () => {
 		const [byUrl] = await commit({ ...options, lots: [lot(' 9215 ', '215')] });
 		expect(byUrl?.skipped).toBe(true);
 		expect(byUrl?.section_id).toBe(before.objects[0] as number);
+		// W5 review #13: a batch that wrote nothing minted no run (no empty dd800 behind it)
+		expect(lastBulkProcessId).toBeNull();
+		// W5 review 3 #7: the FIRST lot of a batch with NO URL key (no identifier — the cache
+		// is empty, so only a read-only Auction lookup proves it): still skipped, still no run
+		const [noUrl] = await commit({
+			...options,
+			lots: [{ ...lot('215'), lotIdentifier: undefined }],
+		});
+		expect(noUrl?.skipped).toBe(true);
+		expect(noUrl?.section_id).toBe(before.objects[0] as number);
+		expect(lastBulkProcessId).toBeNull();
+		expect(await bulkRunCount()).toBe(before.runs);
 		expect(await idsOf(TARGETS.object)).toEqual(before.objects);
 		expect(await idsOf(TARGETS.auctionSection)).toEqual(before.auctions);
 		expect(await idsOf(TARGETS.imageSection)).toEqual(before.images);
@@ -406,10 +516,101 @@ describe('commit_lots writes through the engine, once per lot', () => {
 		// Anti-vacuity: the obverse record WAS minted (the failure is the second face's,
 		// not an early crop/fetch refusal that never reached a record)…
 		expect(await mintedImageIds()).toBe(mintedBefore + 1);
+		// …through the record-delete door: its Activity DELETE row exists, exactly one.
+		expect(await deleteActivityRows(TARGETS.imageSection, mintedBefore + 1)).toBe(1);
 		// …and no image record survives the failed pair, nor the lot's obverse locator.
 		expect(await idsOf(TARGETS.imageSection)).toEqual(imagesBefore);
 		expect(
 			await relationOf(TARGETS.object, result?.section_id as number, TARGETS.obversePortal),
 		).toEqual([]);
+	}, 120000);
+
+	test('(e) cleanup of an image record a CONCURRENT delete already removed: not orphaned', async () => {
+		const live = await createSectionRecord(TARGETS.imageSection, USER_ID);
+		const gone = await createSectionRecord(TARGETS.imageSection, USER_ID);
+		// The concurrent delete: the row is gone before the cleanup reaches it.
+		expect((await deleteSectionRecord(TARGETS.imageSection, gone, USER_ID)).deleted).toEqual([
+			gone,
+		]);
+		const imagesBefore = await idsOf(TARGETS.imageSection);
+		expect(imagesBefore).toContain(live);
+		expect(imagesBefore).not.toContain(gone);
+		const orphaned = await withAcquisitionSeamForTests(
+			{ targets: TARGETS, harvest: scriptedSite() },
+			async () => removeCreatedImageRecords(await contextFor({}), [gone, live]),
+		);
+		// Neither is orphaned: one was already gone, the other the door removed now.
+		expect(orphaned).toEqual([]);
+		expect(await idsOf(TARGETS.imageSection)).toEqual(imagesBefore.filter((id) => id !== live));
+		expect(await deleteActivityRows(TARGETS.imageSection, live)).toBe(1);
+		expect(await deleteActivityRows(TARGETS.imageSection, gone)).toBe(0);
+	}, 120000);
+
+	test('(f) the batch is ONE bulk run: every TM row of every record it wrote carries its dd800 id (RCX-146)', async () => {
+		const [result] = await commit({
+			lots: [lot('316')],
+			auction: { ...AUCTION, auctionNumber: '181' },
+			company_selection: { create: true, name: 'Zz Run House' },
+		});
+		expect(result?.error).toBeNull();
+		expect(lastBulkProcessId).toBeGreaterThan(0);
+		const bulkTable = (await getMatrixTableFromTipo('dd800')) as string;
+		const minted = (await sql.unsafe(
+			`SELECT count(*)::int AS n FROM "${bulkTable}" WHERE section_tipo = 'dd800' AND section_id = $1`,
+			[lastBulkProcessId],
+		)) as { n: number }[];
+		expect(minted[0]?.n).toBe(1);
+		const written: [string, number][] = [
+			[TARGETS.object, result?.section_id as number],
+			[TARGETS.auctionSection, result?.auction_section_id as number],
+		];
+		// the image records the faces created through add_new_element are born INTO
+		// the run too (W5 review part 1 #5) — the save's bulk id reaches the create
+		// images_created reads '<portal label> #<section_id>'
+		const images = (result?.images_created ?? []).map((entry) => Number(entry.split('#').pop()));
+		expect(images.every((image) => Number.isInteger(image) && image > 0)).toBe(true);
+		expect(images.length, 'FLOOR: the lot created its face images').toBeGreaterThan(0);
+		for (const image of images) written.push([TARGETS.imageSection, image]);
+		for (const [sectionTipo, sectionId] of written) {
+			const ids = await tmBulkIds(sectionTipo, sectionId);
+			expect(ids.length, `${sectionTipo}/${sectionId} has TM rows`).toBeGreaterThan(0); // FLOOR
+			expect(
+				ids.every((id) => id === lastBulkProcessId),
+				`${sectionTipo}/${sectionId}: ${ids}`,
+			).toBe(true);
+		}
+		// The media write-back of each face is AUDITED in the run (owner ruling
+		// 2026-12-06, files_info_persist.ts persistUploadedMedia): its visible TM row
+		// carries the run id…
+		for (const image of images) {
+			const media = (await sql.unsafe(
+				`SELECT bulk_process_id FROM matrix_time_machine
+				 WHERE section_tipo = $1 AND section_id = $2 AND tipo = $3 AND tm_role IS NULL`,
+				[TARGETS.imageSection, image, TARGETS.imageComponent],
+			)) as { bulk_process_id: number | null }[];
+			expect(
+				media.map((row) => Number(row.bulk_process_id)),
+				`${image} media row`,
+			).toEqual([Number(lastBulkProcessId)]);
+		}
+		// …so reverting the run REMOVES each image record: it holds only the run's
+		// values (before the ruling the TM-less media key read as a foreign value and
+		// the revert kept every image, reported created_record_kept).
+		const response = await toolTimeMachineBulkRevert(
+			await contextFor({ bulk_process_id: lastBulkProcessId }),
+		);
+		expect(response.ok, JSON.stringify(response)).toBe(true);
+		const revert = response.data as {
+			bulk_process_id: number;
+			skipped: { reason: string; section_tipo: string; section_id: number }[];
+		};
+		bulkProcessIds.push(Number(revert.bulk_process_id));
+		const reported = revert.skipped
+			.filter((entry) => entry.section_tipo === TARGETS.imageSection)
+			.map((entry) => `${entry.reason}:${entry.section_id}`)
+			.sort();
+		expect(reported).toEqual([]);
+		for (const image of images) expect(await idsOf(TARGETS.imageSection)).not.toContain(image);
+		expect(await idsOf(TARGETS.object)).not.toContain(result?.section_id as number);
 	}, 120000);
 });

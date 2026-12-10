@@ -35,8 +35,8 @@
  * (the process environment is src/config.ts's alone). The host doors are used with their
  * production trust root ('/').
  */
-import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { lstatSync, readdirSync, readFileSync, realpathSync, unlinkSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
 import type { ProvisionIo } from './apply';
 import { apply, hostIo, lockHostProvision, observeHost, writeAtomic } from './apply';
 import { flockIo } from './flock';
@@ -44,6 +44,7 @@ import type { AgentLayout } from './layout';
 import { DEFAULT_PATHS, FAPOLICYD_CLI, INSTANCE_PATTERN, PUBHOST_GROUP } from './layout';
 import type { LockHandle, LockMode } from './lock';
 import { INIT_BASE, LockBusy, LockRefused, acquireInstanceLockSync, describeHolder } from './lock';
+import { STAGE_DIR_NAME } from './init/constants';
 import { runInit } from './init/run';
 import type { Action, EntryType, HostState, PathFacts } from './plan';
 import { PlanRefused, ancestorsBelow, describe, plan, planReport, renderAll, trustProblem } from './plan';
@@ -75,6 +76,11 @@ export const EXIT = Object.freeze({
    * shared wait; nothing was checked. A monitor reads it as "unknown", never as an alert (spec S12).
    */
   BUSY: 5,
+  /**
+   * `init` only: the operator pressed Ctrl-C at a question (init/tty.ts Interrupted). The run stopped
+   * there — nothing changed after that point. 128 + SIGINT: what a shell reports for an interrupted command.
+   */
+  INTERRUPTED: 130,
 });
 export type ExitCode = (typeof EXIT)[keyof typeof EXIT];
 
@@ -553,7 +559,7 @@ export function run(argv: readonly string[], options: RunOptions = {}): number {
       err(`provision: '${source}' is not JSON`);
       return EXIT.REFUSED;
     }
-    // fapolicyd's presence is a host fact of the layout (the trust unit, its trust file, the grant).
+    // fapolicyd's presence is a host fact of the layout (the instance's fapolicyd rule file).
     const fapolicyd = deps.isRealFile(FAPOLICYD_CLI);
     const { layout: layoutOf } = parseDeclaration(raw, source, { isRealFile: path => deps.isRealFile(path), fapolicyd });
     if (layoutOf.instance !== args.instance) {
@@ -705,6 +711,9 @@ export function run(argv: readonly string[], options: RunOptions = {}): number {
     lock?.release();
   }
 }
+
+// The hand-over mark: taken by init itself once it can own the rule (init/handover.ts), never here.
+export { INIT_HANDOVER_NAME, INIT_RULE_KEPT_NAME, takeInitHandover } from './init/handover';
 
 if (import.meta.main) {
   const argv = process.argv.slice(2);

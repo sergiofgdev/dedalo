@@ -72,6 +72,12 @@ outside the served tree for security. Defaults to \`<install>/../backups/code\`.
 This is distinct from \`DEDALO_BACKUP_DIR\`, which sets the directory for database
 backups (see [Database connection](config_db.md)).
 
+**On an instance the installer set up, leave it unset.** That instance's rollback and
+watchdog units are pinned to \`<install>/../backups/code\` and never read this file. A
+code update whose root is anywhere else is refused, because no supervisor would find
+its restore point. To keep code backups on other storage, mount that storage at the
+pinned directory instead.
+
 \`\`\`bash
 DEDALO_BACKUP_PATH="/srv/dedalo/backups/code"
 \`\`\``,
@@ -385,6 +391,65 @@ the user's other file builds.
 DEDALO_EXPORT_JOBS_PER_USER=2
 \`\`\``,
 	},
+	DEDALO_EXPORT_RECORD_MAX_CHARS: {
+		type: 'number',
+		scope: 'operator',
+		default: 33_554_432,
+		clamp: { min: 1_048_576 },
+		heading: 'Defining the largest export output of one record',
+		typeLabel: 'int',
+		doc: `This parameter defines the most characters the export output of ONE record may hold: all the
+rows a record spreads over in a table export, or one cell of a value export that repeats each
+term's parent chain. The output of a record is built in memory before it is written, so without a
+limit two long values of one record could multiply into gigabytes (a record-level text repeated on
+every row of a long list, or a parent chain repeated for every piece of a long term).
+
+An export that reaches a record over the limit stops with a message naming the record and the
+limit; nothing past it is written. 32 Mi characters (about 64 MB of memory) by default; at least
+1 Mi. Raise it only when a legitimate record needs more, and size the server's memory for it.
+
+\`\`\`bash
+DEDALO_EXPORT_RECORD_MAX_CHARS=33554432
+\`\`\``,
+	},
+	DEDALO_PUBLICATION_MEDIA_MANIFEST_MAX_ENTRIES: {
+		type: 'number',
+		scope: 'operator',
+		default: 2_000_000,
+		clamp: { min: 10_000 },
+		heading: 'Defining the largest media list a publication host may send',
+		typeLabel: 'int',
+		doc: `This parameter defines how many files (and irregular entries) the media list of a publication
+host in copy mode may hold. Dédalo reads that list, page by page, to plan which files to copy and to
+verify what the host holds; it is kept in the memory of the work server while a copy is planned. A
+host that keeps sending pages past the limit — a damaged or compromised publication machine — stops
+the copy with an error naming the host, instead of filling the work server's memory.
+
+Two million by default; at least ten thousand. Raise it only for a media tree that really holds more
+files, and size the server's memory for it (about 300 bytes per file).
+
+\`\`\`bash
+DEDALO_PUBLICATION_MEDIA_MANIFEST_MAX_ENTRIES=2000000
+\`\`\``,
+	},
+	DEDALO_PUBLICATION_MEDIA_MANIFEST_MAX_CHARS: {
+		type: 'number',
+		scope: 'operator',
+		default: 536_870_912,
+		clamp: { min: 16_777_216 },
+		heading: 'Defining the largest media list a publication host may send, in characters',
+		typeLabel: 'int',
+		doc: `This parameter defines how many characters of file names and checksums the media list of a
+publication host in copy mode may hold in all, across its pages. It is the second limit beside
+DEDALO_PUBLICATION_MEDIA_MANIFEST_MAX_ENTRIES: a list within the file count but of very long names
+stops here, with the same error naming the host.
+
+512 Mi characters by default; at least 16 Mi.
+
+\`\`\`bash
+DEDALO_PUBLICATION_MEDIA_MANIFEST_MAX_CHARS=536870912
+\`\`\``,
+	},
 	DEDALO_JOB_DEADLINE_EXPORT_S: {
 		type: 'number',
 		scope: 'operator',
@@ -694,9 +759,12 @@ DEDALO_DIFFUSION_LEDGER_RETENTION_DAYS=365
 		heading: 'Retention scheduler',
 		typeLabel: 'bool',
 		doc: `Whether **this** server applies the configured retention windows by itself, once
-after boot and then daily. With every window at its default (\`0\` = keep everything) it has
-nothing to do, so leaving it on costs nothing and means that the day an operator sets a
-window, it takes effect.
+after boot and then daily, so the day an operator sets a window, it takes effect. It is
+**not** idle at defaults: \`error_reports\` are deleted after 90 days and beyond 100000
+rows (\`DEDALO_ERROR_REPORT_RETENTION_DAYS\`), terminal publication jobs
+(\`diffusion_jobs\`) after 7 days, and expired sessions, login buckets and password
+resets (\`session_store\`) after a day. The activity log and the publication ledger are
+kept for ever until you set their window.
 
 Set it to \`false\` on an instance that shares a database with the live installation — a
 maintenance or smoke-test copy — where a scheduled delete would act on data it does not own.

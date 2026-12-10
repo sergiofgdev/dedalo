@@ -38,8 +38,9 @@ the admin flag. The split is:
   gate: throttle check → user lookup → Argon2id verification → maintenance-mode
   gate → session issuance.
 - **Throttle** brute-force / credential-stuffing attempts, keyed by
-  `namespace|lower(username)|ip`, persisted in the sqlite store and shared across
-  processes.
+  `namespace|lower(username)|source` (the canonical client address, see
+  [Brute-force throttle](#brute-force-throttle-sec-019)), persisted in the sqlite
+  store and shared across processes.
 - **Build the authenticated session** (`createSession()`): issue a fresh random
   token (session rotation), mint the per-session CSRF token, stamp `userId` /
   `username` / `isGlobalAdmin`.
@@ -172,13 +173,17 @@ value is bound as a parameter (`$3`), never interpolated.
     permissions matrix; a `dd244` admin resolves per-element levels through
     their profile like any other user (see [security](security.md)).
 
-    **Root's password is not written by the application.** A write that changes
-    `dd133` of `dd128/-1` is refused by the record-write chokepoint for every
-    caller, root included — save, import, tool and Time Machine doors alike —
-    with `record.root_password_write_refused` (403, nothing written). It is
-    changed by the manual procedure in
+    **Root's password is not written by the application.** Root's own form
+    serves `dd133` of `dd128/-1` read-only (level 1), so root's save or Time
+    Machine restore of that field is refused at the level (`perm.denied`); any
+    other door that writes it is refused by the record-write chokepoint for every
+    caller, root included, with `record.root_password_write_refused` (403,
+    nothing written). A Time Machine whole-record restore of root — by root
+    only — keeps the stored password and restores the rest. It is
+    changed on the server with the operator command `bun run root:password`,
+    which also ends root's open sessions — see
     [Changing the root password](../../administration/users_and_permissions.md#changing-the-root-password).
-    Three writes are not that door: the installer's first set, the
+    Four writes are not that door: the operator command, the installer's first set, the
     [v6 password conversion](../../install/migrating_from_v6.md#62-migrate-the-passwords)
     and the login's own re-hash of the same password at a higher cost.
 
@@ -215,7 +220,15 @@ algorithm and no "try the old scheme" branch.
 ### Brute-force throttle (SEC-019)
 
 Failed attempts are rows in the sqlite `login_attempts` table, keyed by
-`buildThrottleKey('login', username, ip)` = `namespace|lower(username)|ip`.
+`buildThrottleKey('login', username, ip)` = `namespace|lower(username)|source`.
+The source is the client address in canonical form (`throttleSource`,
+`src/core/security/throttle_source.ts`): an IPv4 address as its dotted quad (an
+IPv4-mapped `::ffff:a.b.c.d` and NAT64 `64:ff9b::a.b.c.d` included, a forwarded
+`ip:port` / `[v6]:port` without its port), an IPv6 address as its /64 network
+(`v6:h:h:h:h::/64`), so rotating the low bits of one site's allocation cannot mint
+a fresh bucket per attempt; any other text verbatim. The account-global
+(`buildAccountThrottleKey`) and source-global (`buildSourceThrottleKey`, same
+canonical source) keys are the other two dimensions.
 Defaults (env-overridable via `../private/.env`): `LOGIN_MAX_ATTEMPTS` = 10,
 `LOGIN_ATTEMPT_WINDOW` = 900s, `LOGIN_LOCKOUT_SECONDS` = 900s. `isThrottled()`
 locks the key when the count over the sliding window is reached; a locked login
@@ -321,7 +334,7 @@ and verified against the source.
 | `destroySession(rawToken)` | Delete the session row (logout). |
 | `verifyCsrf(session, candidate)` | Constant-time CSRF comparison (`crypto.timingSafeEqual`); `false` on empty/length-mismatch. |
 | `setSessionLangs(rawToken, {applicationLang?, dataLang?})` | Persist the user's per-session language choice (the `change_lang` handler). |
-| `buildThrottleKey(namespace, username, ip)` | The `namespace|lower(username)|ip` throttle key (SEC-019 shape). |
+| `buildThrottleKey(namespace, username, ip)` | The `namespace|lower(username)|source` throttle key (SEC-019 shape; source = `throttleSource(ip)`). |
 | `isThrottled(key)` / `recordFailedAttempt(key)` / `clearAttempts(key)` | The sliding-window throttle: test lockout, record a failure, clear on success. |
 | `pruneExpiredSessions()` | Delete sessions idle past the TTL. |
 | `SESSION_COOKIE` | The cookie name constant, `dedalo_ts_session`. |
@@ -449,10 +462,12 @@ const principal = context.principal ?? (await resolvePrincipal(context.session.u
 ```ts
 const outcome = await login('render', plaintext, clientIp);
 if (!outcome.ok) {
-    // outcome.message is the ambiguous LOGIN_FAILED_MESSAGE on any deny
-    return { status: 200, body: { result: false, msg: outcome.message } };
+    // ONE ambiguous refusal on any deny: auth.login_failed's registry message
+    // IS LOGIN_FAILED_MESSAGE (non-2xx failure envelope, no account oracle)
+    throw new DedaloError('auth.login_failed', { coordinates: { client_ip: clientIp } });
 }
-// success: outcome.sessionToken → the dedalo_ts_session cookie
+// success: ok(true, { requestId, extend: { user_id, user_image, csrf_token, session_user_id } })
+// and outcome.sessionToken → the dedalo_ts_session cookie
 ```
 
 ### Log out

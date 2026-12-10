@@ -15,10 +15,14 @@
  * second item. The private `writeItems` has exactly one caller, the transform
  * (write_obligations_tripwire leg B4).
  *
- * This is a METADATA refresh (files_info reflects the filesystem, not user data),
- * so it uses the per-key jsonb write (updateMatrixKeyData) WITHOUT a Time Machine
- * entry — PHP re-derives files_info by scanning on every read/save, so the stored
- * copy is a cache, not authoritative history. The live-scanned value the tools
+ * A REFRESH (`persistScannedFilesInfo`, the reconcile: files_info reflects the
+ * filesystem, not user data) uses the per-key jsonb write (`writeItems`) WITHOUT a
+ * Time Machine entry or the save obligations — PHP re-derives files_info by scanning
+ * on every read/save, so the stored copy is a cache, not authoritative history.
+ * An UPLOAD (`persistUploadedMedia`, `options.audit`) is a user edit (owner ruling
+ * 2026-12-06): it writes the save path's Time Machine history (the run's undo-log
+ * pair inside a run) and goes through the record chokepoint (`writeAuditedItems` →
+ * persistRecordKeys: modified stamps, save event, observers). The live-scanned value the tools
  * already return to the client is unchanged; this only keeps the stored cache in
  * step. `persistScannedFilesInfo` never creates items — a component with no
  * stored media item is left untouched (nothing to refresh). Minting one is the
@@ -49,7 +53,21 @@ import {
 } from '../../db/postgres.ts';
 import { recordTimeMachine } from '../../db/time_machine.ts';
 import { DedaloError } from '../../errors/dedalo_error.ts';
-import { getMatrixTableFromTipo } from '../../ontology/resolver.ts';
+import {
+	effectiveSaveLang,
+	getMatrixTableFromTipo,
+	getModelByTipo,
+	getTranslatableByTipo,
+} from '../../ontology/resolver.ts';
+import { readKeyImage } from '../../relations/dataframe_slots.ts';
+import { NOLAN } from '../../relations/main_lanes.ts';
+import { currentDataLang } from '../../resolve/request_lang.ts';
+import {
+	beginSaveHistory,
+	finishSaveHistory,
+	type SaveHistory,
+} from '../../section/record/bulk_capture.ts';
+import { persistRecordKeys } from '../../section_record/record_write.ts';
 import { type DdDate, ddDateFromMtime, type FileInfoEntry } from '../files_info.ts';
 import {
 	applyProvenanceRepair,
@@ -154,9 +172,9 @@ export interface MediaItemsTransformResult {
  * How a transform's row-lock WAIT is bounded — declared by every caller:
  *  - `per-record`: a door that visits MANY records (tool_update_cache, the
  *    files_info sweep) bounds each wait itself, on whatever pool it runs — the
- *    request pool bounds no lock wait (DB_STATEMENT_TIMEOUT_MS defaults to 0 =
- *    wait forever; a configured ceiling cancels the wait as a statement timeout,
- *    which no per-record outcome classifies). `SET LOCAL lock_timeout` to the
+ *    request pool bounds no lock wait as a lock wait (DB_STATEMENT_TIMEOUT_MS,
+ *    default 60000, 0 = wait forever, cancels it as a STATEMENT timeout, which
+ *    no per-record outcome classifies). `SET LOCAL lock_timeout` to the
  *    maintenance bound (MAINTENANCE_LOCK_TIMEOUT) — or, under a request ceiling
  *    shorter than that, to half the ceiling, so the WAIT always ends first, as
  *    55P03 — makes one held row the `locked` outcome of that record alone.
@@ -171,6 +189,21 @@ export interface MediaTransformOptions {
 	 * Time Machine atomically with the media-key write. Never runs on a noop.
 	 */
 	onWrite?: (items: readonly StoredMediaItem[]) => Promise<void>;
+	/**
+	 * Record the write in the Time Machine through the SAVE PATH's history
+	 * (section/record/bulk_capture.ts — the same lanes, pairs and save-before
+	 * backfill as a component save): inside a run (`bulkProcessId`) the undo-log
+	 * pair attributed to it, else the ordinary visible row. Owner ruling
+	 * 2026-12-06: an upload's write-back is user data — a run's revert must be
+	 * able to undo it (WC-2026-12-06-import-files-bulk-run addendum).
+	 */
+	audit?: MediaWriteAudit;
+}
+
+/** Who writes a media key, and in which run (null: none). */
+export interface MediaWriteAudit {
+	userId: number;
+	bulkProcessId: number | null;
 }
 
 /**
@@ -204,7 +237,7 @@ function parseDurationMs(duration: string): number {
  * pool (MediaTransformOptions).
  */
 export async function transformStoredMediaItems(
-	target: { sectionTipo: string; sectionId: number; componentTipo: string },
+	target: { sectionTipo: string; sectionId: number; componentTipo: string; lang?: string | null },
 	transform: MediaItemsTransform,
 	options: MediaTransformOptions,
 ): Promise<MediaItemsTransformResult> {
@@ -236,8 +269,13 @@ export async function transformStoredMediaItems(
 			if ('skip' in decision) return { action: decision.skip, affected: 0 };
 			// "the transform wrote what was already stored" is a noop (key order ignored)
 			if (canonicalEquals(decision.write, locked)) return { action: 'noop', affected: 0 };
-			const affected = await writeItems(table, target, decision.write);
+			const history = await beginMediaHistory(table, target, options.audit);
+			const affected =
+				options.audit === undefined
+					? await writeItems(table, target, decision.write)
+					: await writeAuditedItems(table, target, decision.write, options.audit);
 			if (affected === 0) return { action: 'missing', affected: 0 };
+			if (history !== null) await finishSaveHistory(history, { saveTm: true, now: new Date() });
 			await runPostWriteHook(options, decision.write);
 			return { action: 'written', affected, items: decision.write };
 		});
@@ -245,6 +283,35 @@ export async function transformStoredMediaItems(
 		if (isLockTimeout(error)) return { action: 'locked', affected: 0 };
 		throw error;
 	}
+}
+
+/** The save-path history of an audited media write, opened under the row lock (null: unaudited). */
+async function beginMediaHistory(
+	table: string,
+	target: { sectionTipo: string; sectionId: number; componentTipo: string; lang?: string | null },
+	audit: MediaWriteAudit | undefined,
+): Promise<SaveHistory | null> {
+	if (audit === undefined) return null;
+	const model = (await getModelByTipo(target.componentTipo)) ?? '';
+	const translatable = await getTranslatableByTipo(target.componentTipo);
+	// The door lane of the write: the item's own language for a translatable media
+	// key (its lanes — registry.ts isLangSlicedKey); a write naming none (a doorless
+	// audited write) files in the request's data language, as a lang-less save does.
+	const lang = target.lang ?? (translatable ? currentDataLang() : NOLAN);
+	const slot = { table, sectionTipo: target.sectionTipo, sectionId: target.sectionId };
+	return beginSaveHistory({
+		bulkProcessId: audit.bulkProcessId,
+		target: slot,
+		column: MEDIA_COLUMN,
+		componentTipo: target.componentTipo,
+		model,
+		translatable,
+		lang: await effectiveSaveLang(target.componentTipo, model, lang),
+		requestLang: lang,
+		userId: audit.userId,
+		lockedImage: await readKeyImage(slot, MEDIA_COLUMN, target.componentTipo),
+		callerMain: null,
+	});
 }
 
 /**
@@ -501,7 +568,41 @@ function withProvenance(
 	return applyProvenanceRepair(items, provenance.repair, provenance.target);
 }
 
-/** The one media-key write: `media -> <componentTipo>` = items. */
+/**
+ * THE AUDITED media write (owner ruling 2026-12-06): an upload is a user edit, so it
+ * carries EVERY save obligation, not only its Time Machine row — it is written
+ * through the record chokepoint (`persistRecordKeys`): the dd197/dd201 modified
+ * stamps in the SAME UPDATE, then afterRecordWrite (save event, security reaction,
+ * RAG enqueue, the observed before/after read under the row lock this transform
+ * already holds). Inside the transform's transaction, so a failed obligation rolls
+ * the media key back with it. The unaudited refreshes stay on `writeItems` (a cache).
+ */
+async function writeAuditedItems(
+	table: string,
+	target: { sectionTipo: string; sectionId: number; componentTipo: string },
+	items: readonly StoredMediaItem[],
+	audit: MediaWriteAudit,
+): Promise<number> {
+	const now = new Date();
+	// Every save the same way (C58, T1-14 census): the value gates see the items
+	// a user upload writes, as a save would — for a media model they are the
+	// identity today; the call is what keeps a future media gate from being skipped.
+	const { gateComponentItems } = await import('../../section/record/write_value_gates.ts');
+	const model = (await getModelByTipo(target.componentTipo)) ?? '';
+	const gated = await gateComponentItems(model, target.componentTipo, items);
+	await persistRecordKeys(
+		{ table, sectionTipo: target.sectionTipo, sectionId: target.sectionId },
+		[{ column: MEDIA_COLUMN, key: target.componentTipo, value: gated }],
+		{ userId: audit.userId, now },
+		{ actor: audit.userId, now },
+	);
+	return 1; // persistRecordKeys throws when no row was written (resource.conflict)
+}
+
+/**
+ * The UNAUDITED media-key write — a files_info refresh (a cache: no Time Machine
+ * row, no save obligation): `media -> <componentTipo>` = items.
+ */
 async function writeItems(
 	table: string,
 	target: { sectionTipo: string; sectionId: number; componentTipo: string },
@@ -570,7 +671,20 @@ export function buildUploadedMediaItems(input: UploadedMediaItemsInput): StoredM
 		throw new Error(`persistUploadedMedia: nameKeys '${nameKeys}' requires the file names`);
 	}
 
-	const items: StoredMediaItem[] = input.existingItems.map((item) => ({ ...item }));
+	// `svg_file_data` is the drawing's TEMPORAL CONTAINER (the save path turns it
+	// into the envelope file — WC-2026-08-09: the disk envelope is the authority).
+	// An upload writes through that save path, so a stored container left on an item
+	// would re-write the envelope the ingest just re-pointed at the new raster (a
+	// raster of another size drawn in the old box), and a legacy container the
+	// envelope gate refuses would fail the upload after its file landed. Dropped from
+	// every item, as the delete reset and the duplicate drop it (review fold
+	// ab146cd5f8 S2 #1).
+	const items: StoredMediaItem[] = input.existingItems.map((item) => {
+		const { svg_file_data: _container, ...kept } = item as StoredMediaItem & {
+			svg_file_data?: unknown;
+		};
+		return kept as StoredMediaItem;
+	});
 	// Locate the item to update: the lang-matched item (translatable) or the
 	// first item (non-translatable). Create it when absent.
 	const targetIndex = mediaItemTargetIndex(items, input.lang);
@@ -607,6 +721,11 @@ export interface UploadedMediaInput extends Omit<UploadedMediaItemsInput, 'exist
 	sectionTipo: string;
 	sectionId: number;
 	componentTipo: string;
+	/**
+	 * REQUIRED (owner ruling 2026-12-06): the upload's write-back is audited — a
+	 * Time Machine row, attributed to the run when it runs inside one.
+	 */
+	audit: MediaWriteAudit;
 }
 
 /**
@@ -617,9 +736,12 @@ export interface UploadedMediaInput extends Omit<UploadedMediaItemsInput, 'exist
  * image (or the placeholder) instead of the newly uploaded one.
  *
  * Non-translatable media (lang null) → the single item id:1. Translatable →
- * the item for that lang, created if absent. files_info is a filesystem-derived
- * cache, so this is a direct jsonb write without a Time Machine entry (matching
- * the other media write-backs); the name keys ride along on the same write.
+ * the item for that lang, created if absent. The write is AUDITED (owner ruling
+ * 2026-12-06): it records what a person uploaded — the name keys and the item it
+ * may create — so it writes the save path's Time Machine history (`input.audit`),
+ * the run's undo-log pair inside a run: a run's revert undoes it, and the record
+ * the run bore is no longer held by an unattributed media value. The metadata
+ * refreshes (persistScannedFilesInfo, the reconcile) stay unaudited caches.
  *
  * The existing items are RE-READ here under the row lock, never taken from the
  * caller: an ingest's snapshot predates its own derivative generation, and a
@@ -635,11 +757,23 @@ export interface UploadedMediaInput extends Omit<UploadedMediaItemsInput, 'exist
  * sync_files repair exists to clean up. The tool handlers turn the throw into
  * their `fail(...)` response (S2-02 fail-loud).
  */
-export async function persistUploadedMedia(input: UploadedMediaInput): Promise<void> {
+/**
+ * The language an upload writes: its own, or — a TRANSLATABLE key's upload that
+ * names none — the request's data language, for the item's tag AND its history
+ * lane alike (beginMediaHistory), so the row of lane L always holds L's item
+ * (WC-2026-12-06-translatable-media-lanes). A non-translatable key keeps null.
+ */
+async function uploadLang(input: UploadedMediaInput): Promise<string | null> {
+	if (input.lang != null) return input.lang;
+	return (await getTranslatableByTipo(input.componentTipo)) ? currentDataLang() : null;
+}
+
+export async function persistUploadedMedia(raw: UploadedMediaInput): Promise<void> {
+	const input = { ...raw, lang: await uploadLang(raw) };
 	const outcome = await transformStoredMediaItems(
 		input,
 		(stored) => ({ write: buildUploadedMediaItems({ ...input, existingItems: stored }) }),
-		{ lockWait: 'request' },
+		{ lockWait: 'request', audit: input.audit },
 	);
 	if (outcome.action === 'locked') {
 		throw new DedaloError('db.lock_timeout', {

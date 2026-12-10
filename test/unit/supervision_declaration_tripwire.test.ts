@@ -59,6 +59,7 @@ import { join, relative } from 'node:path';
 import { envSnapshot, parseEnvFile, projectRoot } from '../../src/config/env.ts';
 import { stampOf } from '../../src/core/install/host/production/common.ts';
 import { instanceDropins, renderTemplate } from '../../src/core/install/host/systemd/render.ts';
+import { DEFAULT_BODY_CAPS } from '../../src/core/install/host/web/body_limits.ts';
 import { RESTART_EXIT_CODE } from '../../src/core/update/restart.ts';
 import {
 	type ComposeServiceShape,
@@ -279,10 +280,47 @@ interface ServerUnit {
  * A drop-in a manual block writes as a heredoc into `<unit>@<i>.service.d/`:
  * `render > "/etc/systemd/system/dedalo-ts@$I.service.d/10-x.conf" <<'EOF'` … `EOF`.
  * Captures the template prefix (`dedalo-ts`), the drop-in file name (`10-x.conf`)
- * and the heredoc body.
+ * and the heredoc body. The per-line-sudo spelling (D6, 2026-12-06)
+ * `render <<'EOF' | sudo tee "<path>" >/dev/null` is read as that same redirect
+ * first ({@link redirectForm}), so both spellings are judged by one pattern.
  */
 const DROPIN_HEREDOC =
 	/\/([\w-]+)@[^/\s"']*\.service\.d\/([^\s"']*)["']?\s*<<-?\s*['"]?(\w+)['"]?\n([\s\S]*?)\n\3(?=\n|$)/g;
+
+/**
+ * `<<'EOF' | sudo tee [options] "<path>" > /dev/null` → `> "<path>" <<'EOF'` (same file,
+ * same body), whatever the spacing and the options (an APPEND is red by the census).
+ */
+function redirectForm(block: string): string {
+	return block.replace(
+		/<<-?\s*(['"]?\w+['"]?)\s*\|\s*(?:sudo\s+)?tee(?:\s+-[-\w]+(?:=\S+)?)*\s+("[^"]+"|\S+)\s*>\s*\/dev\/null/g,
+		'> $2 <<$1',
+	);
+}
+
+/** Every write a block makes INTO a `.service.d/` directory: a `tee` operand, a redirect target, a copy's destination. */
+const DROPIN_WRITE =
+	/(?:\btee\b((?:\s+-[-\w]+(?:=\S+)?)*)|(>>?)|\b(?:cp|install|mv|ln|rsync)\b[^\n|;&]*?)\s*["']?[^\s"'|;&<>]*\.service\.d\/[^\s"']*/g;
+
+/**
+ * THE DROP-IN WRITE CENSUS (review of 2042a17127 #5): the reader judges a drop-in only
+ * through DROPIN_HEREDOC; a write it does not capture would be merged out of the unit
+ * silently. So every write into a `.service.d/` a block makes must be one the reader
+ * captured (the counts equal), and none may APPEND (`tee -a`, `>>`): an appended body is
+ * not the file systemd reads. The offences, or [].
+ */
+function dropinCensus(block: string): string[] {
+	const writes = [...block.matchAll(DROPIN_WRITE)];
+	const offences = writes
+		.filter((m) => /(^|\s)(-a|--append)(\s|$)/.test(m[1] ?? '') || m[2] === '>>')
+		.map((m) => `appends a drop-in (${m[0].trim()})`);
+	const captured = [...redirectForm(block).matchAll(DROPIN_HEREDOC)].length;
+	if (captured !== writes.length)
+		offences.push(
+			`${writes.length} drop-in writes, ${captured} judged (a write the reader does not read)`,
+		);
+	return offences;
+}
 
 function runsServer(lines: readonly string[]): boolean {
 	return lines.some((line) => /^ExecStart=/.test(line) && line.includes(SERVER_ENTRY));
@@ -329,7 +367,9 @@ function serverUnits(): ServerUnit[] {
 		let index = 0;
 		for (const match of text.matchAll(/```[\w-]*\n([\s\S]*?)```/g)) {
 			const label = `${doc} block ${++index}`;
-			let rest = match[1] as string;
+			for (const offence of dropinCensus(match[1] as string))
+				units.push({ label: `${label}: ${offence}`, dropin: true, declared: false });
+			let rest = redirectForm(match[1] as string);
 			for (const heredoc of rest.matchAll(DROPIN_HEREDOC)) {
 				const template = heredoc[1] as string;
 				const files = dropins.get(template) ?? new Map<string, string>();
@@ -377,6 +417,35 @@ describe('systemd units declare supervision', () => {
 	});
 });
 
+describe('the drop-in write census (review of 2042a17127 #5)', () => {
+	const body = '[Service]\nEnvironment=DEDALO_SUPERVISED=\nEOF';
+	const path = '"/etc/systemd/system/dedalo-ts@$I.service.d/20-x.conf"';
+	test('every spelling of a heredoc tee write is judged: options, a space before /dev/null', () => {
+		for (const write of [
+			`render <<'EOF' | sudo tee ${path} >/dev/null\n${body}`,
+			`render <<'EOF' | sudo tee ${path} > /dev/null\n${body}`,
+			`render <<'EOF' | sudo tee --output-error=warn ${path} >/dev/null\n${body}`,
+			`render > ${path} <<'EOF'\n${body}`,
+		]) {
+			expect([write, dropinCensus(write)]).toEqual([write, []]);
+			expect([...redirectForm(write).matchAll(DROPIN_HEREDOC)]).toHaveLength(1);
+		}
+	});
+	test('red: an append, and a write the reader cannot capture', () => {
+		expect(dropinCensus(`render <<'EOF' | sudo tee -a ${path} >/dev/null\n${body}`)).toHaveLength(
+			1,
+		);
+		expect(dropinCensus(`render >> ${path} <<'EOF'\n${body}`)).toHaveLength(1);
+		expect(dropinCensus(`cat x.conf | sudo tee ${path} >/dev/null`)).toHaveLength(1);
+		// a copied drop-in is a body the reader never sees
+		expect(dropinCensus(`sudo cp x.conf /etc/systemd/system/dedalo-ts@a.service.d/`)).toHaveLength(
+			1,
+		);
+		// reading a drop-in is no write
+		expect(dropinCensus(`sudo cat ${path}`)).toEqual([]);
+	});
+});
+
 describe("the terminal installer's instance units declare supervision", () => {
 	test('dedalo-ts@<i> — the template merged with its drop-in, as systemd does — runs the server, supervised', () => {
 		// Phase 4 (2026-10-12): a production install runs deploy/systemd/dedalo-ts@.service
@@ -384,7 +453,13 @@ describe("the terminal installer's instance units declare supervision", () => {
 		// alone is the unit systemd runs; the merge is.
 		for (const os of ['ubuntu2604', 'debian13', 'el10'] as const) {
 			const ctx = productionPlanCtx({ os, web: 'nginx', tls: 'letsencrypt' });
-			const dropins = instanceDropins(ctx.paths, ctx.row, ctx.answers, stampOf(ctx))
+			const dropins = instanceDropins(
+				ctx.paths,
+				ctx.row,
+				ctx.answers,
+				stampOf(ctx),
+				DEFAULT_BODY_CAPS,
+			)
 				.filter((dropin) => dropin.path.includes(`/dedalo-ts@${ctx.paths.instance}.service.d/`))
 				.map((dropin) => dropin.content);
 			const unit = mergedUnit(renderTemplate('dedalo-ts@.service', ctx.row, ctx.source), dropins);

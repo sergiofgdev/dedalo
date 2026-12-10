@@ -52,7 +52,7 @@ import {
 	scratchFilePaths,
 	sourceFiles,
 } from '../helpers/install_host_scratch.ts';
-import { reachableModules } from '../helpers/request_path_closure.ts';
+import { directImports, reachableModules } from '../helpers/request_path_closure.ts';
 
 const scratchBase = mkdtempSync(join(tmpdir(), 'dedalo_install_host_privilege_'));
 afterAll(() => rmSync(scratchBase, { recursive: true, force: true }));
@@ -158,6 +158,58 @@ async function runDumped(
 	return { exitCode, out: `${stdout}\n${stderr}`, modules };
 }
 
+/**
+ * The modules a RUN of `roots` can evaluate: the shared walker's relative static +
+ * dynamic edges, minus `import type … from` (erased by the transpiler — evaluates
+ * nothing). Absolute paths.
+ */
+function runtimeClosure(roots: readonly string[]): string[] {
+	const seen = new Set<string>();
+	const queue = roots.map((root) => join(REPO_ROOT, root));
+	while (queue.length > 0) {
+		const file = queue.pop() as string;
+		if (seen.has(file)) continue;
+		seen.add(file);
+		const text = readFileSync(file, 'utf8');
+		const typeOnly = new Set(
+			[...text.matchAll(/\bimport\s+type\s[^;]*?from\s*['"](\.[^'"]*)['"]/g)].map((m) =>
+				join(dirname(file), m[1] as string),
+			),
+		);
+		const runtime = new Set(
+			[
+				...text.matchAll(
+					/\bimport\s+(?!type\s)[^;]*?from\s*['"](\.[^'"]*)['"]|\bexport\s+(?!type\s)[^;]*?from\s*['"](\.[^'"]*)['"]/g,
+				),
+			].map((m) => join(dirname(file), (m[1] ?? m[2]) as string)),
+		);
+		for (const target of directImports(file, true)) {
+			if (typeOnly.has(target) && !runtime.has(target) && !hasDynamicEdge(text, file, target))
+				continue;
+			if (!seen.has(target)) queue.push(target);
+		}
+	}
+	return [...seen].sort();
+}
+
+/** Does `text` (of `file`) import `target` dynamically? */
+function hasDynamicEdge(text: string, file: string, target: string): boolean {
+	return [...text.matchAll(/\bimport\s*\(\s*['"](\.[^'"]*)['"]\s*\)/g)].some(
+		(m) => join(dirname(file), m[1] as string) === target,
+	);
+}
+
+/** How many `import(` in `file` are NOT a relative string literal (the closure walk cannot follow those). */
+function computedImports(file: string): number {
+	// comments out first: prose says "import (" too
+	const text = readFileSync(file, 'utf8')
+		.replace(/\/\*[\s\S]*?\*\//g, '')
+		.replace(/(^|[^:'"`])\/\/.*$/gm, '$1');
+	const all = [...text.matchAll(/\bimport\s*\(/g)].length;
+	const literal = [...text.matchAll(/\bimport\s*\(\s*['"]\.[^'"]*['"]\s*\)/g)].length;
+	return all - literal;
+}
+
 /** Every text file under `dir` that holds `needle`. */
 function filesHolding(dir: string, needle: string): string[] {
 	return scratchFilePaths(dir).filter((path) => readFileSync(path, 'utf8').includes(needle));
@@ -261,6 +313,29 @@ describe('the production root process loads no engine module and leaks no secret
 		expect(child?.stdin).toBe(true);
 	});
 
+	test('scripts/install.ts --refresh-units (RCD-04, the root maintenance verb): config, pg_exec, server_state never evaluated', async () => {
+		const host = scratchHost();
+		const run = await runDumped(
+			host.base,
+			['scripts/install.ts', '--route', 'production', '--instance', INSTANCE, '--refresh-units'],
+			{ DEDALO_INSTALL_HOST_ROOT: host.root },
+			'',
+		);
+		// It REACHED the verb (the anti-vacuity): its stage check refused this checkout, and
+		// the verb's whole static closure (no dynamic import below the CLI) was evaluated.
+		expect(run.out).toContain('is not a verified stage');
+		expect(run.exitCode).toBe(1);
+		for (const module of [
+			'src/core/install/host/production/refresh_units_cli.ts',
+			'src/core/install/host/production/refresh_units_verb.ts',
+			'src/core/install/host/production/units_refresh.ts',
+			'src/core/install/host/production/runtime.ts',
+		]) {
+			expect(run.modules).toContain(module);
+		}
+		expect(FORBIDDEN.filter((module) => run.modules.includes(module))).toEqual([]);
+	});
+
 	test('positive control: a process that DOES load the configuration shows it in the same dump', async () => {
 		const host = scratchHost();
 		const driver = join(host.base, 'loads_config.ts');
@@ -284,6 +359,32 @@ describe('host/** is off the server import closure (d)', () => {
 		expect(reachable).toContain('src/core/install/hierarchy_import.ts');
 		expect(reachable.filter((file) => file.startsWith('src/core/install/host/'))).toEqual([]);
 		expect(reachable).not.toContain('scripts/ops/boot_status.ts');
+	});
+
+	test('the --refresh-units closure (RCD-04): every module the verb can load — static AND dynamic edges — loads no FORBIDDEN module, and none imports a computed specifier the walk cannot follow', () => {
+		// The run leg (a) stops at the stage refusal; this walk covers every path after it.
+		const closure = runtimeClosure(['src/core/install/host/production/refresh_units_cli.ts']).map(
+			(file) => file.slice(REPO_ROOT.length + 1),
+		);
+		expect(closure).toContain('src/core/install/host/production/units_refresh.ts');
+		expect(closure).toContain('src/core/install/host/production/instance_record.ts');
+		expect(closure.length).toBeGreaterThan(20);
+		expect(FORBIDDEN.filter((module) => closure.includes(module))).toEqual([]);
+		expect(closure.filter((file) => computedImports(join(REPO_ROOT, file)) > 0)).toEqual([]);
+		// controls: the same walk DOES reach the configuration from a module that loads it
+		// statically (directories.ts; writable_roots.ts no longer does since RCX-186 —
+		// it reads the runtime-path census), and a computed `import(` IS seen
+		expect(
+			runtimeClosure(['src/core/install/directories.ts']).map((file) =>
+				file.slice(REPO_ROOT.length + 1),
+			),
+		).toContain('src/config/config.ts');
+		const planted = join(scratchBase, 'computed_import.ts');
+		writeFileSync(
+			planted,
+			"/** a comment: import (x) */\nconst name = 'x'; // import (y)\nawait import(name);\nawait import('./ok.ts');\n",
+		);
+		expect(computedImports(planted)).toBe(1);
 	});
 
 	test('positive control: the walker DOES reach host/** from the CLI that runs it', () => {

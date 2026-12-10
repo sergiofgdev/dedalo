@@ -19,8 +19,11 @@
 
 import { config as dedaloConfig } from '../../../config/config.ts';
 import { selectRequestConfigStrategy } from '../../concepts/request_config.ts';
-import { isInTransaction } from '../../db/postgres.ts';
 import { createOntologyCache } from '../../ontology/cache_factory.ts';
+import {
+	currentOntologyGeneration,
+	memoizeAtGeneration,
+} from '../../ontology/cache_invalidation.ts';
 import { RETIRED_PROPERTY_KEYS } from '../../ontology/property_census.ts';
 import { findFirstChildByModel, getModelByTipo, getNode } from '../../ontology/resolver.ts';
 import { getSectionRealTipo } from '../../resolve/security_access_datalist.ts';
@@ -63,11 +66,12 @@ export async function findSectionListChild(
 	const cacheKey = `${ownerTipo}|${model}`;
 	const cached = sectionListChildCache.get(cacheKey);
 	if (cached !== undefined) return cached;
+	const generation = currentOntologyGeneration();
 	const found = (await findFirstChildByModel(ownerTipo, model))?.tipo ?? null;
-	// Not written from inside a transaction: an uncommitted ontology write must
-	// not be able to publish its answer process-wide (the resolver's own
-	// cacheWrite rule).
-	if (!isInTransaction()) sectionListChildCache.set(cacheKey, found);
+	// Not written from inside a transaction (an uncommitted ontology write must
+	// not publish its answer process-wide) nor when an ontology write cleared
+	// the cache mid-read (RCD-45: a pre-write answer would hold until the next).
+	memoizeAtGeneration(sectionListChildCache, cacheKey, found, generation);
 	return found;
 }
 
@@ -231,6 +235,31 @@ function reportRetiredTargetMode(ownProperties: unknown, ownerTipo: string): voi
 }
 
 /**
+ * STAGE 2: a section owner's active dd1244 preset injected onto a CLONE of its
+ * own properties (never the shared/cached original — PHP builds the override
+ * on a json round-trip clone); the own properties when there is none, the
+ * owner is not a section, or the context asks for the ontology map alone
+ * (`withoutPreset`, the caller-chain verifier — RCX-272).
+ */
+async function withSectionPreset(
+	ownProperties: unknown,
+	context: RequestConfigContext,
+): Promise<unknown> {
+	if (!context.ownerIsSection || context.withoutPreset === true) return ownProperties;
+	const { resolvePresetRequestConfig } = await import('./presets.ts');
+	const preset = await resolvePresetRequestConfig(
+		context.ownerTipo,
+		context.ownerSectionTipo,
+		context.mode,
+	);
+	if (preset === null) return ownProperties;
+	const base = (ownProperties ?? {}) as Record<string, unknown>;
+	const clonedSource = { ...((base.source as Record<string, unknown>) ?? {}) };
+	clonedSource.request_config = preset;
+	return { ...base, source: clonedSource };
+}
+
+/**
  * The strategy core of {@link buildRequestConfigForElement} — the PHP
  * source-property pipeline exactly as documented on the wrapper above, WITHOUT
  * the model-default target seam (which must see this function's result).
@@ -244,23 +273,7 @@ async function buildStrategyRequestConfig(
 	// both feed the match. The current user is read live inside the resolver.
 	// `sourceProperties` is the element's own properties UNLESS an active preset
 	// injects its request_config onto a clone (never the shared/cached original).
-	let sourceProperties = ownProperties;
-	if (context.ownerIsSection) {
-		const { resolvePresetRequestConfig } = await import('./presets.ts');
-		const preset = await resolvePresetRequestConfig(
-			context.ownerTipo,
-			context.ownerSectionTipo,
-			context.mode,
-		);
-		if (preset !== null) {
-			// Inject the override onto a fresh clone — never touch the shared/cached
-			// ontology properties (PHP builds the override on a json round-trip clone).
-			const base = (ownProperties ?? {}) as Record<string, unknown>;
-			const clonedSource = { ...((base.source as Record<string, unknown>) ?? {}) };
-			clonedSource.request_config = preset;
-			sourceProperties = { ...base, source: clonedSource };
-		}
-	}
+	const sourceProperties = await withSectionPreset(ownProperties, context);
 
 	const listLikeMode = context.mode === 'list' || context.mode === 'list_thesaurus';
 	// PHP :274 — a SECTION with a DIRECT source.request_config skips the

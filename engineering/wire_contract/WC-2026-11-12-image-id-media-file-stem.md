@@ -176,3 +176,180 @@ ruling is touched — each is the ruled rule applied where it was not:
 
 Gates: media_image_id_native L12 (padded holder refused — RED before), L13 (identifier files lock
 the first stem — RED before). No frozen fixture is affected; no re-harvest.
+
+## Addendum 2026-11-28 — `& # ? %` refused in the stem (RCD-17)
+
+The stem is spelled raw in every media URL (`mediaUrlOf`, `defaultRasterUrl`, the client's
+`DEDALO_MEDIA_URL + file_path`) and in the SVG envelope's `xlink:href`. Four characters the law
+admitted changed what it MEANT there: `#` and `?` end the URL path (the browser asked for
+`R` of `R#1.jpg`), `%` starts a percent escape (`a%20b.jpg` addressed `a b.jpg`, `50%_off` → 400)
+and `&` starts an XML entity (`R&D_1` → envelope not well-formed, edit view parser error).
+
+- **Shape after:** `NOT_A_FILE_STEM` (src/core/media/path.ts) also refuses `&`, `#`, `?`, `%`.
+  Same answer as every other refused stem: `media.invalid_identifier` (sentence lists the
+  characters) at upload / tools before any write; `base_svg_url: null` in the edit view; that ONE
+  grid cell `''`. One law, no per-producer escaping: the value is a file name a curator types.
+- **Data already written:** a PHP-era stem carrying one of the four is now refused like a `"` one;
+  its files stay on disk under the old name (never moved, never deleted). The stem lock treats
+  such a stored value as no file name (`isMediaFileStemName`), so the curator can replace it
+  without first deleting media; the old files are then orphans to re-upload, as before for `"<>`.
+  **Superseded the same day** (addendum *legacy stems lock their files* below): the lock sees them.
+- **Not changed:** the sibling's own SAVE still admits any value (the refusal is at the media
+  doors, as for the original set).
+- **Gate:** media_image_id_native L14 — every printable-ASCII stem the law admits must give an
+  unsplit, round-tripping URL and a well-formed envelope href (outcome, not spellings); RED before
+  on exactly `a#b a%b a&b a?b`. L9 upload/resolve refusal extended (`R&D_1`, `inv#3`). No frozen
+  fixture is affected.
+
+## Addendum 2026-11-28 — the `additional_path` folder obeys the same URL law (RCD-17 review)
+
+The stem law alone was NOT the whole fix: the record's `additional_path` folder is spelled raw in
+the same URLs and the same `xlink:href` (`relativePath` → `mediaUrlOf` / `defaultRasterUrl`), and
+`normalizeAdditionalPath` refused only `" < >` (+ NUL, `.`/`..` segments). `R&D` → envelope not
+well-formed; `box#2`, `q?x` → URL cut at the folder; `50%` → mis-decode / 400; `a\b` → the browser
+asks for `a/b`; a tab / CR / LF is dropped by the URL parser.
+
+- **Shape after:** `normalizeAdditionalPath` (src/core/media/ontology_path.ts) also refuses
+  `& # ? % \` and every C0 control / DEL — the stem's character law bar the interior `/`
+  (multi-segment folders stay). Same answer as before for `"`: `media.invalid_identifier`, the
+  sentence names the set.
+- **Data already written:** files under such a folder stay on disk, unmoved; the media doors now
+  refuse the record until the folder value is changed, as for a `"` folder.
+- **Not changed:** the indexation grid resolves its bucket itself (`indexation_grid.ts
+  mediaCellUrl`) and does not apply this law (nor the earlier `" < >`) — recorded as open, owned
+  by the section lane.
+- **Gate:** media_image_id_native L14 — every ASCII `additional_path` folder the law admits must
+  give an unsplit, round-tripping URL and a well-formed href (outcome); RED before on
+  `a#b a%b a&b a?b a\b` + tab/LF/CR. No frozen fixture is affected.
+
+## Addendum 2026-11-28 — the stem is unique at its MEDIA ADDRESS too, not only in its section (RCD-37)
+
+C20 (c) judged "a stem is UNIQUE in its section" and "uniqueness is a section fact". But the file a
+stem names is `folder + initial_media_path + /<quality> + bucket + /<stem>.<ext>`: the path carries
+no section. A virtual section and its real section (one component_image, one sibling, one folder —
+`rsc170` → `rsc2`, `rsc29` / `rsc34`), or two unrelated sections whose images share a folder (no
+`initial_media_path` on either), could each hold `inv001` in bucket 0, and an upload to one moved
+the other's master to `deleted/` and replaced it — the shared-files state C20 refuses. The ruled
+answer (c, refuse) applied at the scope where the files actually collide; the section rule itself is
+unchanged (bucket-agnostic, as ruled).
+
+- **Shape after:** besides the section probe, the save of an image_id sibling and the upload door
+  refuse a stem another record of ANY section names a file with at the same ADDRESS — the
+  quality-free directory `folder + initial_media_path + bucket` (bucket = the record's
+  `additional_path` folder, else its `max_items_folder` bucket: buildMediaLocation's own rule, so
+  two records collide here iff their files do). The owner's own record under ANOTHER sibling counts
+  (two images of one record at one address). Same code, a new sentence naming the holder's section:
+
+  ```
+  {ok:false, error:{code:'media.stem_in_use', status:409,
+    message:"The file name 'inv001' is already used by record rsc170/5, whose media files share this folder: choose another one",
+    details:{section_id:5}}}
+  ```
+
+  The same-section sentence is unchanged. The thrown error also carries `details.section_tipo`
+  (both cases); it reaches the wire once the registry lists it (`details_keys`, together with the
+  label `error_media_stem_in_use`, whose `${section_id} of this section` reads wrong for a holder
+  of another section) — reported to the errors/labels owner, not changed here.
+- **Peers:** every (section, sibling, image) of the installation whose image declares `image_id`:
+  the home sections of the `image_id` nodes and every section whose real section is one of them,
+  through the stem rules' own census (`imageIdSiblingsOf`); cached per ontology generation
+  (`src/core/media/stem_address.ts`). One containment probe per peer (section, sibling) —
+  `readOtherSectionIdsHoldingValue` with no excepted id — then the holder's address is computed and
+  compared. A holder whose stored `additional_path` the path law refuses addresses no file and is no
+  holder.
+- **Claims serialise across sections:** besides the section claim lock, the claim takes
+  `pg_advisory_xact_lock(hashtext('claim:media:<address>:<stem>'))` for every address the stem would
+  name, sorted (one order for every claimant), before either probe.
+- **The bucket write is ruled too (review 2026-11-28):** the bucket is part of the address, so a
+  write of an image_id image's `additional_path` sibling (`imageIdBucketSiblingsOf`) is judged like
+  a stem write: when its folder changes, the record's stem (the one the same write stores, else the
+  stored one) is claimed at the address the NEW folder names (address locks + address probe, only
+  the images whose folder moved; the section rule is bucket-agnostic and not re-run; an empty stem
+  names the identifier and cannot collide). A write changing the stem AND the folder is judged at
+  the new folder (`pendingBuckets`), never the stored row's. The bucket key takes the stem-ruled
+  full-array persist (no atomic append). Same refusal (`media.stem_in_use`).
+- **Every holder is read (review 2026-11-28):** the per-peer holder census is keyset-paged to the
+  end (`readOtherSectionIdsHoldingValue` `afterSectionId`), never a capped first page.
+- **Typed path law (review 2026-11-28):** every `normalizeAdditionalPath` refusal (`.`/`..` segment,
+  NUL) is `media.invalid_identifier` (was an untyped 500 for those two); a holder whose stored
+  bucket is refused is no holder.
+- **Not changed:** different `initial_media_path` or a different bucket are different addresses and
+  stay free; C22 (lock) and C20 (b) (duplicate clears) as before. Delete still moves the record's own
+  stem files: for a PHP-era cross-section pair that already shares a stem those are the shared files,
+  as before — the rule stops new pairs and refuses an upload to either record of an existing one.
+- **Data already written:** a PHP-era pair sharing an address keeps its files and its values (never
+  moved, never rewritten); an upload to either record is refused before the staged file moves.
+- **Gate:** `test/unit/media_stem_address_native.test.ts` — A6 named folder (another free, same
+  refused, named '0' vs numbered), A7 bucket move refused/control + same-write stem+bucket judged at
+  the new folder (both ways), A8 '..'-bucket holder is no holder, A9 holder past page 1 found;
+  red before A7/A8/A9, mutations red (named arm dropped, moved-bucket claim dropped, pending bucket
+  dropped, bucket census dropped, untyped '..', one page). Earlier legs: real ↔ virtual (both directions),
+  unrelated section sharing the folder, sentence, controls (another `initial_media_path`, another
+  bucket), concurrent claims (exactly one commits), PHP-era pair upload refused with the holder's
+  master byte-identical. RED before on every refusal leg; mutations red (no address check, no address
+  lock, bucket or initial path dropped from the address, virtual sections dropped from the peers,
+  address comparison dropped). No frozen fixture is affected; no re-harvest.
+
+## Addendum 2026-11-28 — the follow-up is closed: `details.section_tipo` reaches the wire, the label names the holder's section (RCD-37 residual)
+
+The examples above (`details:{section_id:7}`, `details:{section_id:5}`) and the "reported to the
+errors/labels owner, not changed here" note are superseded. The registry now lists
+`details_keys: ['section_tipo', 'section_id']`, so both refusals carry
+`details:{section_tipo:'rsc29', section_id:7}` / `details:{section_tipo:'rsc170', section_id:5}`;
+the label `error_media_stem_in_use` reads "already used by record ${section_tipo}/${section_id}"
+(no "of this section", false for a cross-section holder). The `message` sentences are unchanged.
+Entry of record: WC-2026-11-28-media-stem-in-use-holder-section (gate
+`media_stem_in_use_wire_native`).
+
+## Addendum 2026-11-28 — legacy stems lock their files (RCD-17 residual)
+
+The RCD-17 addendum's "the stem lock treats such a stored value as no file name" is superseded.
+That exemption let a curator replace a pre-RCD-17 stem (`R&D_1`, `inv#3`, a PHP-era `"`) while its
+masters sat on disk under it: the save committed, nothing listed the record, and the masters were
+orphaned with no trace short of a filesystem diff — the PHP behaviour C22 (c) was ruled to close.
+
+- **Shape after:** C22 judges a stored stem by its FILES alone. Only a value that is no single path
+  segment (`''`, `.`, `..`, `/`, NUL — `path.ts isStoredStemSegment`) names no file and stays
+  replaceable; any other stored value — one the stem law now refuses, or one naming another
+  record's files under the media-protection grammar — is probed on disk through
+  `buildStoredStemLocation` (no stem law, still confined to the media root). Files present →
+  `media.stem_locked`, status 409, `details.files`, with a remedy sentence for that case (the
+  record's media doors refuse the name, so "delete the media first" is no remedy):
+
+  ```
+  {ok:false, error:{code:'media.stem_locked', status:409,
+    message:"The file name 'R&D_1' is no longer a valid file name and media files exist under it (/image/original/0/R&D_1.jpg): rename those files to the new file name on the media server, then set it",
+    details:{files:'/image/original/0/R&D_1.jpg'}}}
+  ```
+- **Also fixed:** a stored stem naming another record's files (`x_test3_5`) made the lock itself
+  throw `media.invalid_identifier` (the record-form builder re-asserted it) — the value could not be
+  replaced even with no files under it. It is now judged by its files like any other.
+- **Not changed:** the sibling's save admits any value; a valid stem's sentence and remedy; the
+  identifier case. No census of affected records exists yet (owner question, see the residual's
+  report): the refusal is the per-record detection.
+- **Gate:** media_image_id_native L13 (legacy `& # ? %` stems lock a planted master, sentence, the
+  on-disk rename remedy saves; grammar-named / non-segment stored stems with no files rename) and L9
+  (`isStoredStemSegment` / `buildStoredStemLocation`, pure). RED before on both L13 legs; mutations
+  red (legacy exemption restored, record-form builder, legacy sentence dropped, `/` admitted as a
+  segment, stored-stem builder reading `fileIdOverride`). No frozen fixture is affected.
+
+## Addendum 2026-11-28 — a named record's own files are its files (RCD-17 residual follow-up)
+
+The previous addendum's "judged by its files like any other" read a grammar-named stored stem's
+files as the OWNER's even when the record the stem names addresses them itself. Record 7 storing
+`<image>_<section>_5` (pre-grammar), record 5 with an empty sibling and an upload, same bucket:
+record 7's rename answered `media.stem_locked` with "rename those files to the new file name on
+the media server" — record 5's masters — and record 7 stayed locked while record 5 had media.
+
+- **Shape after:** `stem_rules.ts filesUnderStem` drops every file the stem's NAMED record
+  (`path.ts stemRecord`, the media-protection grammar) addresses for the same image through its
+  own record form (`resolveMediaPathOptions` with its section_id: its stem + bucket). Those files
+  are that record's for every other door and for the web server's marker; they neither lock the
+  owner nor appear in its remedy. A file the named record does NOT address (it names its files by
+  a stem of its own, another bucket, the record is gone, or its own stored stem is refused) is the
+  owner's legacy master and still locks with the rename sentence.
+- **Not changed:** the envelope, the sentences, the legacy `& # ? %` case, the identifier case.
+- **Gate:** media_image_id_native L13 "a stored stem naming ANOTHER record whose files those ARE":
+  owner renames, named record's file untouched; control — once the named record sets its own stem
+  the same file locks the owner again. RED before (stem_locked); mutations red (named-record
+  exclusion dropped, named record's address built without its own stem).

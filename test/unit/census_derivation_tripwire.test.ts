@@ -137,7 +137,7 @@
  * imports no src/ module.
  */
 
-import { describe, expect, test } from 'bun:test';
+import { beforeAll, describe, expect, test } from 'bun:test';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import { stripComments } from '../helpers/strip_comments.ts';
@@ -290,8 +290,6 @@ const FLOORLESS_WALK_BASELINE: Readonly<Record<string, string>> = {
 		'NOT-A-CENSUS: `git ls-files -s -- <path>` queries the index mode of ONE named symlink.',
 	'test/unit/config_declaration_tripwire.test.ts':
 		'DEBT: `envKeysReadInSrc()` is consumed without a floor (the 264 floor is on the catalog, not the scan).',
-	'test/unit/bulk_process_id_tripwire.test.ts':
-		'DEBT: `censusBulkDoors()` is never floored (floors are on the rows the doors write).',
 	'test/unit/client_relation_move_native.test.ts':
 		'NOT-A-CENSUS: `readdirSync` lists a scratch media directory the test itself created.',
 	'test/unit/config_census_tripwire.test.ts':
@@ -299,8 +297,6 @@ const FLOORLESS_WALK_BASELINE: Readonly<Record<string, string>> = {
 	'test/unit/config_env_tripwire.test.ts': 'DEBT: the {src,tools,scripts} glob is never floored.',
 	'test/unit/crap_complexity_ratchet.test.ts':
 		'DEBT: the CRAP scan (`scripts/crap_baseline.ts` over `scripts/lib/complexity.ts`) is never floored — the 200 floor is on the committed baseline JSON, not on the files the scan visited.',
-	'test/unit/docs_current_engine_tripwire.test.ts':
-		'DEBT: `docsTextFiles()` is never floored (the only floor is on allowlist reasons).',
 	'test/unit/date_flat_value_single_source_tripwire.test.ts':
 		'DEBT: the recursive `readdirSync` walk is never floored.',
 	'test/unit/diffusion_boundaries.test.ts': 'DEBT: the src/ boundary glob is never floored.',
@@ -360,13 +356,14 @@ const PRIVATE_ROOT_WALKERS: Readonly<Record<string, string>> = {
 		'ROOTS: `src`; `tools` — the engine tree, and the tool servers that reach it by relative path.',
 	'test/unit/build_context_secret_tripwire.test.ts':
 		'ROOTS: `.` ×3; `deploy` — `git ls-files` over the whole index, the deploy/ tree, and a scratch build-context tree that resolves to no repo directory.',
-	'test/unit/bulk_process_id_tripwire.test.ts': 'ROOTS: `src` `tools`.',
+	'test/unit/bulk_process_id_tripwire.test.ts':
+		'ROOTS: `src` `tools`; `tools` — the bulk-door walk; the background tools’ server trees.',
 	'test/unit/catalog_behaviour_tripwire.test.ts':
 		'ROOTS: `client` `src` `tools` — PRODUCTION_ROOTS.',
 	'test/unit/census_derivation_tripwire.test.ts':
 		'ROOTS: `.` ×2 — this gate: `git ls-files` for the tracked-directory set every written root is checked against.',
 	'test/unit/ci_workflow_tripwire.test.ts':
-		'ROOTS: `.`; `.github/workflows`; `.github/workflows-selfhosted`; `scripts` `test` — `git ls-files` over the whole index is rule 20 (a gitleaks allowlist path must match <=1 tracked file).',
+		'ROOTS: `.`; `.github/workflows`; `.github/workflows-selfhosted`; `scripts` `test`; `scripts/ci` — `git ls-files` over the whole index is rule 20 (a gitleaks allowlist path must match <=1 tracked file); `scripts/ci` is the exec-bit leg (`git ls-files -s -- scripts/ci/*.sh`, the index modes).',
 	'test/unit/client_caller_chain_tripwire.test.ts': 'ROOTS: `client/dedalo/core` `tools`.',
 	'test/unit/client_error_contract_tripwire.test.ts':
 		"ROOTS: `client/dedalo` `tools` ×3; `src` — browser JS: the corpus scan and the `git ls-files` totality check are both fed the census SCAN_ROOTS (whole trees, `**/*.js` — the retired `*/js/**` sub-path left nine tracked tool files outside, GATE-31); the third site is the shared lister's own scan reached through them; `src` is the stray-browser-JS detector.",
@@ -467,7 +464,8 @@ const PRIVATE_ROOT_WALKERS: Readonly<Record<string, string>> = {
 	'test/unit/runtime_paths_census_tripwire.test.ts': 'ROOTS: `src`.',
 	'test/unit/section_id_int_tripwire.test.ts': 'ROOTS: `src` `tools`.',
 	'test/unit/seed_definitions_equality_tripwire.test.ts': 'ROOTS: `install/db/migrations` ×2.',
-	'test/unit/ssrf_one_guard_tripwire.test.ts': 'ROOTS: `src` `tools`.',
+	'test/unit/ssrf_one_guard_tripwire.test.ts':
+		'ROOTS: `src` `tools`; `scripts` — the arming opener census reads scripts/ too.',
 	'test/unit/suite_assertion_floor_tripwire.test.ts': 'ROOTS: `test`.',
 	'test/unit/temporal_instance_tripwire.test.ts': 'ROOTS: `client` `src` `tools`.',
 	'test/unit/test_db_marker_tripwire.test.ts':
@@ -552,7 +550,7 @@ const SHARED_LISTERS: Readonly<Record<string, SharedLister>> = {
 	'scripts/lib/docs_paths.ts': {
 		roots: [['docs']],
 		scope:
-			'the doc pages the SITE serves — every `**/*.md` under docs/ minus the mkdocs.yml `exclude_docs` globs. The ONE implementation of that rule, imported by scripts/docs_publish.ts and by docs_versioning_tripwire (a second scan is how the two once disagreed).',
+			'the doc pages the SITE serves — every `**/*.md` under docs/ minus the mkdocs.yml `exclude_docs` globs. The ONE implementation of that rule, imported by the publisher and by every docs gate that judges the shipped manual (a second scan is how the two once disagreed).',
 	},
 	'test/helpers/css_reference_corpus.ts': {
 		roots: [['.']],
@@ -654,6 +652,22 @@ const SHARED_LISTERS: Readonly<Record<string, SharedLister>> = {
 		roots: [['docs', 'engineering']],
 		scope:
 			'the prose a reader is told to act on — every *.md under docs/ (the manual, exclude_docs included: a page can still be read) and engineering/ (the definitions), for gates that census the fenced blocks those pages hand an operator (supervision_declaration_tripwire: every documented systemd unit that runs the server)',
+	},
+	'test/helpers/operator_text_corpus.ts': {
+		// ONE walk site (the recursive filesUnder), fed every root below
+		roots: [
+			[
+				'docs',
+				'deploy',
+				'src',
+				'scripts',
+				'tools',
+				'client/dedalo/core',
+				'src/core/labels/catalog',
+			],
+		],
+		scope:
+			"what an operator is told to run as root and the sources that can tell them (operator_sudo_commands_tripwire, RCD-04): ONE corpus for both rules — the manual's text files (docs/, the generated changelog excepted), every shipped deploy/ file, engineering/PRODUCTION.md + TRIPWIRES.md, binary files dropped once — and the engine trees whose .ts/.js/.sh text holds a `sudo `; and the label catalogs (src/core/labels/catalog/lg-*.json, master.json, every tool's register.json) whose string values the installer-spelling census reads",
 	},
 	'test/helpers/client_suite_census.ts': {
 		roots: [['client/dedalo/test/client/js']],
@@ -840,6 +854,11 @@ const SHARED_LISTERS: Readonly<Record<string, SharedLister>> = {
 		roots: [['.']],
 		scope:
 			'the working-tree overlay: what differs between HEAD and the disk, asked of git at the repo root',
+	},
+	'test/helpers/regex_census.ts': {
+		roots: [['src', 'tools'], ['tools'], ['test/unit']],
+		scope:
+			'the server tree the ReDoS lint checks — every `src/**/*.ts` and `tools/*/server/**/*.ts` (REGEX_SCAN_GLOBS) — and every tool registration (`tools/*/register.json`) whose affected_tipos `/regex/` entries run at runtime — and the lint timing-proof files (`test/unit/redos_timing_proofs*_native.test.ts`). Read by redos_lint_tripwire and the tipo_match timing proof.',
 	},
 };
 
@@ -3022,8 +3041,17 @@ function verdictOf(file: string, invariant: string): LiveVerdict {
 	};
 }
 
+/**
+ * The live census, computed ONCE per run (the classification of every registered gate's
+ * source is the whole cost of this file: ~8 s on a developer machine, ~28 s each on a
+ * GitHub-hosted runner, where the two whole-index tests computing it twice each sat at their
+ * 30 s bound — the anti-vacuity one timed out, 2026-12-08). Filled by the describe's
+ * beforeAll; a read before it ran computes it, so no test can see an empty census.
+ */
+let liveVerdictsOnce: LiveVerdict[] | undefined;
 function liveVerdicts(): LiveVerdict[] {
-	return liveIndexRows().map((row) => verdictOf(row.file, row.invariant));
+	liveVerdictsOnce ??= liveIndexRows().map((row) => verdictOf(row.file, row.invariant));
+	return liveVerdictsOnce;
 }
 
 /**
@@ -3049,7 +3077,14 @@ function describeVerdict(verdict: Verdict): string {
  */
 const CLASSIFY_TIMEOUT_MS = 30_000;
 
+/** The one classification pass, bounded for the slowest runner that executes it (hosted CI). */
+const CENSUS_PASS_TIMEOUT_MS = 120_000;
+
 describe('the census is the index — every registered gate is classified from its source', () => {
+	beforeAll(() => {
+		liveVerdicts();
+	}, CENSUS_PASS_TIMEOUT_MS);
+
 	test(
 		'the index parses, every named gate exists, and the claim set is populated (anti-vacuity)',
 		() => {

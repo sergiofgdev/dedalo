@@ -60,7 +60,17 @@ import {
 	refreshDataTrigger,
 } from '../../src/core/section/record/refresh_data.ts';
 import { saveComponentData } from '../../src/core/section/record/save_component.ts';
-import { DECLARATION_KINDS } from '../../src/core/section_record/obligation_ledger.ts';
+import {
+	DECLARATION_KINDS,
+	OBSERVER_OBLIGATION_KIND,
+	replayPendingObligations,
+} from '../../src/core/section_record/obligation_ledger.ts';
+import {
+	deletePendingTask,
+	insertPendingTask,
+	PENDING_TASK_TABLE,
+	pendingTaskHighWater,
+} from '../../src/core/section_record/pending_task_store.ts';
 import { persistRecordColumns } from '../../src/core/section_record/record_write.ts';
 import {
 	dropSituation,
@@ -215,6 +225,36 @@ async function relationKey(sectionTipo: string, sectionId: number, key: string):
 
 const milestoneOnHost = () => relationKey(HOST, host, MILESTONE_FIELD);
 
+/** The obligation payload one person save records, captured inside its transaction, rolled back. */
+async function capturedObligation(person: unknown[]): Promise<Record<string, unknown>> {
+	let payload: Record<string, unknown> | undefined;
+	await withTransaction(async () => {
+		await savePerson(person);
+		const rows = (await sql.unsafe(
+			`SELECT misc->'dd1611'->0->'value' AS payload FROM "${PENDING_TASK_TABLE}"
+			  WHERE section_tipo = 'dd1604' AND string->'dd1609'->0->>'value' = $1
+			    AND (number->'dd1610'->0->>'value')::int = $2
+			  ORDER BY section_id DESC LIMIT 1`,
+			[HOST, host],
+		)) as { payload: Record<string, unknown> }[];
+		payload = rows[0]?.payload;
+		throw new Error('rollback');
+	}).catch((error: Error) => expect(error.message).toBe('rollback'));
+	expect(payload, 'the save recorded no obligation').toBeDefined();
+	return payload as Record<string, unknown>;
+}
+
+/** The dd1604 rows naming the host record (RCD-24 replay legs). */
+async function tasksOfHost(): Promise<number[]> {
+	const rows = (await sql.unsafe(
+		`SELECT section_id FROM "${PENDING_TASK_TABLE}"
+		  WHERE section_tipo = 'dd1604' AND string->'dd1609'->0->>'value' = $1
+		    AND (number->'dd1610'->0->>'value')::int = $2`,
+		[HOST, host],
+	)) as { section_id: number }[];
+	return rows.map((row) => Number(row.section_id));
+}
+
 interface TmRow {
 	user_id: number;
 	data: unknown;
@@ -254,6 +294,8 @@ function delta(before: Snapshot): Snapshot {
 }
 
 beforeAll(async () => {
+	// The replay legs take every row up to their mark: drain what earlier runs left first.
+	await replayPendingObligations(await pendingTaskHighWater());
 	await ensureSituation(SITUATION);
 	host = await createSectionRecord(HOST, USER_ID);
 	personA = await createSectionRecord(PERSON, USER_ID);
@@ -487,7 +529,9 @@ describe('the clear, end to end through the save door', () => {
 		expect(await milestoneOnHost()).toEqual([expect.objectContaining({ section_id: milestone1 })]);
 		const before = snapshot();
 
-		const copy = await duplicateSectionRecord(HOST, host, USER_ID);
+		// as root: a duplicate copies only what its author may write (RCX-154), and
+		// USER_ID is an actor id with no user record — no grant, nothing copied
+		const copy = await duplicateSectionRecord(HOST, host, -1);
 
 		expect(await relationKey(HOST, copy, PERSON_FIELD)).toEqual([
 			expect.objectContaining({ section_tipo: PERSON, section_id: personA }),
@@ -640,4 +684,119 @@ describe('the clear, end to end through the save door', () => {
 			),
 		).toEqual({ kind: 'absent' });
 	});
+	test('the clear unit, REPLAY (RCD-24): a slot written since the original save is not cleared from the stale payload (TM-proven, counted); one untouched since is', async () => {
+		await setMilestone(milestone1);
+		// `since` = the stored write's instant; the clear's own `now` is the drain's
+		const replayGuard = (since: Date) => ({
+			depth: 0,
+			maxDepth: MAX_CASCADE_DEPTH,
+			visited: new Set<string>(),
+			recomputed: new Set<string>(),
+			resaved: new Set<string>(),
+			chain: ['gate'],
+			replay: { since },
+		});
+		const host1 = { section_tipo: HOST, section_id: host };
+		// the original save happened BEFORE the milestone was picked: the curator's value stands
+		const supersededBefore = counter('observers_refresh_data_replay_superseded');
+		const earlier = new Date(Date.now() - 120_000);
+		// the drain runs a full second after the pick: a probe asked at the DRAIN
+		// instant (not the stored one) would see no later write and clear (RCX-104)
+		await Bun.sleep(1100);
+		expect(
+			await applyRefreshDataClear(
+				MILESTONE_FIELD,
+				host1,
+				USER_ID,
+				new Date(),
+				replayGuard(earlier),
+			),
+		).toEqual({ kind: 'replay_superseded' });
+		expect(counter('observers_refresh_data_replay_superseded') - supersededBefore).toBe(1);
+		expect(await milestoneOnHost()).toEqual([expect.objectContaining({ section_id: milestone1 })]);
+		// a replay of a save made AFTER the slot's last write: cleared (FLOOR — the probe is not a blanket skip)
+		await Bun.sleep(1100); // TM stamps are second-grained: the next save is strictly after the pick
+		const later = new Date();
+		const outcome = await applyRefreshDataClear(
+			MILESTONE_FIELD,
+			host1,
+			USER_ID,
+			new Date(),
+			replayGuard(later),
+		);
+		expect(outcome.kind, 'a replay of a save made AFTER the last write of the slot clears it').toBe(
+			'cleared',
+		);
+		expect(await milestoneOnHost()).toEqual([]);
+	}, 60_000);
+
+	test('the REPLAY end to end (RCD-24): a stored person-change obligation replayed after the curator picked a new milestone keeps it', async () => {
+		await savePerson([locator(PERSON_FIELD, PERSON, personB)]);
+		// the obligation a person B → A save records, captured inside its transaction, then rolled back
+		const payload = await capturedObligation([locator(PERSON_FIELD, PERSON, personA)]);
+		expect(payload, 'the save recorded no obligation').toBeDefined();
+		// the process died before the drain; the curator then picked a milestone
+		await setMilestone(milestone2);
+		const plant = async (at: Date): Promise<number> =>
+			insertPendingTask({
+				kind: OBSERVER_OBLIGATION_KIND,
+				target: { sectionTipo: HOST, sectionId: host },
+				payload: { ...payload, now: at.toISOString() },
+				actor: USER_ID,
+				now: at,
+			});
+		const id = await plant(new Date(Date.now() - 120_000));
+		const supersededBefore = counter('observers_refresh_data_replay_superseded');
+		try {
+			const outcome = await replayPendingObligations(id);
+			// POSITIVE CONTROL: the replay RAN this row (scoped to it: the replay takes
+			// every row up to the mark — the suite DB's leftovers are not this leg's)
+			expect(outcome.replayed).toBeGreaterThanOrEqual(1);
+			expect(counter('observers_refresh_data_replay_superseded') - supersededBefore).toBe(1);
+			expect(await tasksOfHost(), 'the replayed row did not settle').toEqual([]);
+			expect(
+				await milestoneOnHost(),
+				'the replay wiped a value written after the original save',
+			).toEqual([expect.objectContaining({ section_id: milestone2 })]);
+		} finally {
+			await deletePendingTask(id);
+		}
+		await Bun.sleep(1100); // TM stamps are second-grained
+		// The stored VERDICT replays: the obligation of a REAL unchanged person save
+		// (B again, captured inside its transaction, rolled back) never fires the
+		// clear — its verdict `unchanged` reads back as before = saved
+		const unchangedPayload = await capturedObligation([locator(PERSON_FIELD, PERSON, personB)]);
+		const personChange = (unchangedPayload.changes as Record<string, unknown>[]).find(
+			(change) => change.tipo === PERSON_FIELD,
+		);
+		expect(personChange, 'the unchanged save stored no person change').toMatchObject({
+			unchanged: true,
+		});
+		const kept = await insertPendingTask({
+			kind: OBSERVER_OBLIGATION_KIND,
+			target: { sectionTipo: HOST, sectionId: host },
+			payload: { ...unchangedPayload, now: new Date().toISOString() },
+			actor: USER_ID,
+			now: new Date(),
+		});
+		try {
+			expect((await replayPendingObligations(kept)).replayed).toBeGreaterThanOrEqual(1);
+			expect(await tasksOfHost(), 'the unchanged-verdict row did not settle').toEqual([]);
+			expect(
+				await milestoneOnHost(),
+				'an UNCHANGED stored verdict replayed as a change: the clear fired',
+			).toEqual([expect.objectContaining({ section_id: milestone2 })]);
+		} finally {
+			await deletePendingTask(kept);
+		}
+		// FLOOR TWIN: the same payload as recorded (changed), its save AFTER the pick, clears
+		const twin = await plant(new Date());
+		try {
+			expect((await replayPendingObligations(twin)).replayed).toBeGreaterThanOrEqual(1);
+			expect(await tasksOfHost(), 'the twin row did not settle').toEqual([]);
+			expect(await milestoneOnHost(), 'the twin replay did not clear').toEqual([]);
+		} finally {
+			await deletePendingTask(twin);
+		}
+	}, 60_000);
 });

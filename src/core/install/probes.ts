@@ -19,6 +19,8 @@
 
 import { accessSync, constants, existsSync, readFileSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
+import { bootstrapMention } from '../../config/units_refresh_command.ts';
+import { trimEndRegexWhitespace } from '../concepts/linear_text.ts';
 import type { TargetDatabaseState } from './db_restore.ts';
 import type { CatalogProbeResult } from './front_end.ts';
 import { type FirewallFacts, firewallVerdict } from './host/firewall.ts';
@@ -106,6 +108,9 @@ export function firewallRow(facts: FirewallFacts): SystemCheckRow {
 	return { state: warn ? 'warn' : 'ok', label: FIREWALL_ROW_LABEL, detail: verdict.line };
 }
 
+/** The Privilege row without root (its bootstrap line: units_refresh_command.ts, the one door). */
+export const PRODUCTION_PRIVILEGE_DETAIL = `the production route runs as root, with the same arguments: ${bootstrapMention()}`;
+
 /** The production route's own rows: a supported OS, root (the sudo form when not), the firewall. */
 function productionHostRows(host: HostMeasures): SystemCheckRow[] {
 	return [
@@ -115,7 +120,7 @@ function productionHostRows(host: HostMeasures): SystemCheckRow[] {
 			: {
 					state: 'fail',
 					label: 'Privilege',
-					detail: 'the production route runs as root: sudo sh install.sh (same arguments)',
+					detail: PRODUCTION_PRIVILEGE_DETAIL,
 				},
 		...(host.firewall === null || host.firewall === undefined ? [] : [firewallRow(host.firewall)]),
 		...(host.instance === undefined ? [] : [instanceRow(host.instance)]),
@@ -173,9 +178,24 @@ function initRow(init: InitTestResult, spec: (typeof INIT_ROWS)[number]): System
  * present`, `ok  Private directory  writable`.
  */
 export function passedDetail(label: string, line: string): string {
-	const detail = line.replace(/\s+—\s+OK$/, '');
+	const detail = withoutOkSuffix(line);
 	const words = PASSED_WORDS[label];
 	return words === undefined ? detail : words(detail);
+}
+
+/**
+ * `line` without a trailing `<ws>—<ws>OK` — the retired `replace(/\s+—\s+OK$/, '')`
+ * as edge trims (W3 ReDoS lint: the unanchored `\s+` start re-scanned every
+ * whitespace run). Both runs must be non-empty, as the regex's `\s+` were.
+ */
+function withoutOkSuffix(line: string): string {
+	if (!line.endsWith('OK')) return line;
+	const beforeOk = line.slice(0, -'OK'.length);
+	const dash = trimEndRegexWhitespace(beforeOk);
+	if (dash.length === beforeOk.length || !dash.endsWith('—')) return line;
+	const beforeDash = dash.slice(0, -'—'.length);
+	const head = trimEndRegexWhitespace(beforeDash);
+	return head.length === beforeDash.length ? line : head;
 }
 
 /** The words an ok row keeps of its init_test line (the label is the row's). */

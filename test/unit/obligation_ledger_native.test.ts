@@ -66,6 +66,10 @@
  *       referencer first: its propagation recomputes the mirror with NO drift
  *       (no hop), and the host's covered-slot recompute still HOPS — a live
  *       observer of the mirror learns the host back.
+ *   7e  a move_lang relabel of an observed key fires its observers; 7f a
+ *       move_locator PRIMARY MOVE is a birth at the new address (the moved
+ *       referencer is mirrored there); 7g its REBASE of an observed key is a
+ *       keys write (the rebased referencer is mirrored at the moved target).
  *   7d  a CREATE: an `_hi` default is indexed by its literal chain and a
  *       covered slot's dato_default is never stored (the birth-column law).
  *   12  a pure INSERT (the atomic-append entry): mirrored, history written,
@@ -127,9 +131,10 @@ import { config } from '../../src/config/config.ts';
 import { getCounters } from '../../src/core/api/counters.ts';
 import { readMatrixRecord } from '../../src/core/db/matrix.ts';
 import { isInTransaction, sql, withTransaction } from '../../src/core/db/postgres.ts';
+import { recordBulkPair } from '../../src/core/db/time_machine.ts';
 import { DedaloError } from '../../src/core/errors/dedalo_error.ts';
 import { getMatrixTableFromTipo } from '../../src/core/ontology/resolver.ts';
-import { deletePortalLocator } from '../../src/core/relations/save.ts';
+import { deletePortalLocator, deriveRelationSearch } from '../../src/core/relations/save.ts';
 import { createSectionRecord } from '../../src/core/section/record/create_record.ts';
 import {
 	deleteSectionData,
@@ -141,7 +146,10 @@ import {
 	clearObserverSubscriptionRegistry,
 	getSubscriptionRegistry,
 } from '../../src/core/section/record/observer_subscriptions.ts';
-import { isCoveredObserverTipo } from '../../src/core/section/record/observers.ts';
+import {
+	isCoveredObserverTipo,
+	propagateToObservers,
+} from '../../src/core/section/record/observers.ts';
 import { saveComponentData } from '../../src/core/section/record/save_component.ts';
 import { enqueueObservedChange } from '../../src/core/section_record/obligation_ledger.ts';
 import {
@@ -152,6 +160,17 @@ import {
 import { resolvePrincipal } from '../../src/core/security/permissions.ts';
 import { ensureSituation, situation } from '../../src/core/test_data/situations/situation.ts';
 import { assertTestDatabase } from '../../src/core/test_data/test_database_marker.ts';
+import { executeMoveLang as executeMoveLangUnscoped } from '../../src/core/update/transform/lang.ts';
+import { executeChangesInLocators as executeChangesInLocatorsUnscoped } from '../../src/core/update/transform/locators.ts';
+import { asTransformOperator } from '../helpers/transform_operator.ts';
+
+/** The executor as its job door runs it: under the operator's principal. */
+const executeMoveLang = (...args: Parameters<typeof executeMoveLangUnscoped>) =>
+	asTransformOperator(() => executeMoveLangUnscoped(...args));
+const executeChangesInLocators = (...args: Parameters<typeof executeChangesInLocatorsUnscoped>) =>
+	asTransformOperator(() => executeChangesInLocatorsUnscoped(...args));
+
+import { TransformRecorder } from '../../src/core/update/transform/report.ts';
 import { toolTimeMachineBulkRevert } from '../../tools/tool_time_machine/server/bulk_revert.ts';
 import {
 	keyAddress,
@@ -295,6 +314,24 @@ const NESTED = 'zzot35';
 const NEST_MIRROR = 'zzot36';
 const NLINK_SECTION = 'zzot37';
 const NLINK = 'zzot38';
+
+/**
+ * Scratch SOURCE tipos of the move_locator cases (7f, 7g): no ontology node, so
+ * nothing observes a record planted there — only the move's own declarations
+ * can reach an observer.
+ */
+const MOVE_FROM_REF = 'zzot97';
+const MOVE_FROM_TERM = 'zzot96';
+/** Case 7f-copy: a scratch source of a record moved INTO the S7 legend section. */
+const MOVE_FROM_LEGEND = 'zzot95';
+
+/** A section's record counter (the move's id offset). */
+async function counterOf(tipo: string): Promise<number> {
+	const rows = (await sql.unsafe('SELECT value FROM matrix_counter WHERE tipo = $1', [tipo])) as {
+		value: unknown;
+	}[];
+	return Number(rows[0]?.value ?? 0);
+}
 
 /** Sections whose records this file creates at runtime (swept in afterAll). */
 const RUNTIME_SECTIONS = [
@@ -816,23 +853,68 @@ async function saveLink(link: number, hubs: number[]): Promise<void> {
 	);
 }
 
-/** A curator (or bulk run) save of the hub's MIRROR itself — an ordinary save. */
-async function saveHubMirror(
-	hub: number,
-	links: number[],
-	extra: { bulk?: number; skipModifiedStamp?: boolean } = {},
+/**
+ * A LEGACY bulk run's write of a covered MIRROR key: the key's new value written
+ * raw, with the run's undo-log pair. Since 2026-11-27 no door writes a covered
+ * slot by hand (record_write §3k: `record.derived_slot`) — but runs recorded
+ * BEFORE that ruling hold such pairs, and their revert must still keep the
+ * mirror derived. `frames` (a dataframe slot of the main) is composed into the
+ * same pair, as a save of the main composes it (relations/dataframe_slots.ts).
+ * The legacy save's own propagation (the main's change, its dropped items as
+ * `removed`) runs after the write, as that door's post-COMMIT drain did.
+ */
+async function plantLegacyMirrorRun(
+	target: { sectionTipo: string; sectionId: number; tipo: string },
+	after: unknown[],
+	run: number,
+	frames?: { slot: string; after: unknown[] },
 ): Promise<void> {
-	await saveOn(
-		HUB_SECTION,
-		hub,
-		HUB_MIRROR,
-		links.map((link) => ({
-			type: 'dd151',
-			section_tipo: LINK_SECTION,
-			section_id: link,
-			from_component_tipo: HUB_MIRROR,
-		})),
-		extra,
+	const { sectionTipo, sectionId, tipo } = target;
+	const read = async (key: string): Promise<unknown[]> => {
+		const value = await keyOf(sectionTipo, sectionId, 'relation', key);
+		return Array.isArray(value) ? value : [];
+	};
+	const mainBefore = await read(tipo);
+	const before = [...mainBefore, ...(frames ? await read(frames.slot) : [])];
+	const patch: Record<string, unknown> = { [tipo]: after };
+	if (frames) patch[frames.slot] = frames.after;
+	await sql.unsafe(
+		`UPDATE "${TABLE}" SET relation = COALESCE(relation, '{}'::jsonb) || $3::text::jsonb
+		  WHERE section_tipo = $1 AND section_id = $2`,
+		[sectionTipo, sectionId, JSON.stringify(patch)],
+	);
+	const pair = await recordBulkPair({
+		coords: { sectionTipo, sectionId, componentTipo: tipo },
+		lang: 'lg-nolan',
+		userId: USER_ID,
+		bulkId: run,
+		before,
+		after: [...after, ...(frames?.after ?? [])],
+	});
+	expect(pair, 'FLOOR: the legacy run recorded no pair').not.toBeNull();
+	const address = (item: unknown) => {
+		const locator = item as { section_tipo?: unknown; section_id?: unknown };
+		return `${String(locator.section_tipo)}|${String(locator.section_id)}`;
+	};
+	const kept = new Set(after.map(address));
+	await propagateToObservers(
+		tipo,
+		sectionTipo,
+		sectionId,
+		{
+			saved: after,
+			removed: mainBefore.filter((item) => !kept.has(address(item))),
+			origin: 'keys',
+		},
+		USER_ID,
+	);
+}
+
+/** The hub mirror item listing `link`, as stored. */
+async function hubMirrorItem(hub: number, link: number): Promise<unknown> {
+	const bag = await keyOf(HUB_SECTION, hub, 'relation', HUB_MIRROR);
+	return (Array.isArray(bag) ? bag : []).find(
+		(entry) => Number((entry as { section_id: unknown }).section_id) === link,
 	);
 }
 
@@ -1042,6 +1124,11 @@ afterAll(async () => {
 		await sql.unsafe('DELETE FROM matrix_time_machine WHERE section_tipo = $1', [runtime]);
 		await sql.unsafe('DELETE FROM matrix_counter WHERE tipo = $1', [runtime]);
 		await sql.unsafe('DELETE FROM dedalo_ts_record_generation WHERE section_tipo = $1', [runtime]);
+	}
+	// the move_locator scratch sources (7f, 7g): their records moved out; a failed run leaves them
+	for (const source of [MOVE_FROM_REF, MOVE_FROM_TERM, MOVE_FROM_LEGEND]) {
+		await sql.unsafe(`DELETE FROM "${TABLE}" WHERE section_tipo = $1`, [source]);
+		await sql.unsafe('DELETE FROM matrix_time_machine WHERE section_tipo = $1', [source]);
 	}
 	for (const id of runs) {
 		await sql.unsafe(
@@ -1312,6 +1399,103 @@ describe('the INSERT and DELETE doors declare their change (birth, death)', () =
 			await mirrorOf(T58),
 			'the clone references 58, but 58’s mirror does not list it — the duplicate declared no BIRTH to the ledger',
 		).toContain(clone);
+	}, 60_000);
+
+	test('7e: a move_lang RELABEL of an observed key — its observers fire for the moved row (the transform declares a keys change)', async () => {
+		const r = await newRef();
+		await saveIndexer(r, [T58]);
+		// PLANT the moved shape: the observed key's item carries a lang (raw, so
+		// the plant itself propagates nothing).
+		await sql.unsafe(
+			`UPDATE ${TABLE} SET relation = jsonb_set(relation, ARRAY[$1::text, '0', 'lang'], '"lg-spa"'::jsonb)
+			  WHERE section_tipo = $2 AND section_id = $3`,
+			[INDEXER, REF_SECTION, r],
+		);
+		const before = await historyRows(TERM_SECTION, T58, RELAY_INFO);
+		const recorder = new TransformRecorder(false);
+		await executeMoveLang(
+			[{ component_tipo: INDEXER, from_lang: 'lg-spa', to_lang: 'lg-cat' }],
+			recorder,
+		);
+		expect(recorder.errors).toEqual([]);
+		// FLOOR: the move landed on r (else nothing was written to observe).
+		expect(await keyOf(REF_SECTION, r, 'relation', INDEXER)).toEqual([
+			expect.objectContaining({ section_id: T58, lang: 'lg-cat' }),
+		]);
+		expect(
+			await historyRows(TERM_SECTION, T58, RELAY_INFO),
+			'move_lang rewrote r’s observed key but the relay observer at 58 never fired — the transform declared no change to the ledger',
+		).toBeGreaterThan(before);
+	}, 60_000);
+
+	test('7f: a move_locator PRIMARY MOVE is a birth at the new address — the moved referencer is mirrored there and its observers fire', async () => {
+		// The moved record: a referencer of 58 under a scratch tipo nothing
+		// observes, planted raw (the plant itself propagates nothing).
+		await sql.unsafe(
+			`INSERT INTO "${TABLE}" (section_tipo, section_id, relation)
+			 VALUES ($1, 1, jsonb_build_object($2::text, jsonb_build_array($3::text::jsonb)))`,
+			[MOVE_FROM_REF, INDEXER, JSON.stringify({ id: 1, ...indexerLocator(T58) })],
+		);
+		const base = await counterOf(REF_SECTION);
+		const moved = 1 + base;
+		const before = await historyRows(TERM_SECTION, T58, RELAY_INFO);
+		const recorder = new TransformRecorder(false);
+		await executeChangesInLocators(
+			[{ old: MOVE_FROM_REF, new: REF_SECTION, type: 'section' }],
+			recorder,
+		);
+		expect(recorder.errors).toEqual([]);
+		// FLOOR: the record moved (else nothing was written to observe).
+		expect(await keyOf(REF_SECTION, moved, 'relation', INDEXER)).toEqual([
+			expect.objectContaining({ section_id: T58 }),
+		]);
+		expect(
+			await mirrorOf(T58),
+			'the moved referencer points at 58 from its NEW address, but 58’s mirror does not list it — the move declared no BIRTH to the ledger',
+		).toContain(moved);
+		expect(
+			await historyRows(TERM_SECTION, T58, RELAY_INFO),
+			'the relay observer at 58 never fired for the moved referencer',
+		).toBeGreaterThan(before);
+	}, 60_000);
+
+	test('7g: a move_locator REBASE of an observed key — the rebased referencer is mirrored at the moved target and its observers fire', async () => {
+		// The moved TARGET (a bare record under a scratch tipo) and a referencer
+		// whose observed key points at it, planted raw.
+		await sql.unsafe(
+			`INSERT INTO "${TABLE}" (section_tipo, section_id, relation) VALUES ($1, 1, '{}'::jsonb)`,
+			[MOVE_FROM_TERM],
+		);
+		const r = await newRef();
+		await sql.unsafe(
+			`UPDATE "${TABLE}" SET relation = COALESCE(relation, '{}'::jsonb) || jsonb_build_object($3::text, jsonb_build_array($4::text::jsonb))
+			  WHERE section_tipo = $1 AND section_id = $2`,
+			[
+				REF_SECTION,
+				r,
+				INDEXER,
+				JSON.stringify({ id: 1, ...indexerLocator(1), section_tipo: MOVE_FROM_TERM }),
+			],
+		);
+		const term = 1 + (await counterOf(TERM_SECTION));
+		const recorder = new TransformRecorder(false);
+		await executeChangesInLocators(
+			[{ old: MOVE_FROM_TERM, new: TERM_SECTION, type: 'section' }],
+			recorder,
+		);
+		expect(recorder.errors).toEqual([]);
+		// FLOOR: the referencer's locator was rebased onto the moved target.
+		expect(await keyOf(REF_SECTION, r, 'relation', INDEXER)).toEqual([
+			expect.objectContaining({ section_tipo: TERM_SECTION, section_id: term }),
+		]);
+		expect(
+			await mirrorOf(term),
+			'the rebased referencer points at the moved term, but its mirror does not list it — the rebase declared no change to the ledger',
+		).toEqual([r]);
+		expect(
+			await historyRows(TERM_SECTION, term, RELAY_INFO),
+			'the relay observer at the moved term never fired for the rebased referencer',
+		).toBeGreaterThan(0);
 	}, 60_000);
 
 	test('7d: a CREATE stores the birth-column law — an `_hi` default indexed by its literal chain, a covered slot’s default NEVER stored', async () => {
@@ -1658,15 +1842,9 @@ describe('CORE-2: the observer recompute indexes an _hi mirror by the save law',
 			  WHERE section_tipo = $1 AND section_id = $2`,
 			[DEG_HOST, host, DEG_HI, JSON.stringify(stored)],
 		);
-		// THE ORACLE: what a normal save of the same value indexes, on a twin host.
-		const twin = await createSectionRecord(DEG_HOST, USER_ID);
-		await saveOn(
-			DEG_HOST,
-			twin,
-			DEG_HI,
-			stored.map(({ id: _id, ...rest }) => rest),
-		);
-		const expected = ancestorSet(await keyOf(DEG_HOST, twin, 'relation_search', DEG_HI));
+		// THE ORACLE: what the SAVE law indexes for the same value (a hand save of
+		// the covered slot itself is refused since 2026-11-27 — record_write §3k).
+		const expected = ancestorSet(await deriveRelationSearch(DEG_HI, stored, 'save'));
 		expect(expected.length, 're-read this gate: the save law indexed nothing').toBeGreaterThan(0);
 		expect(await keyOf(DEG_HOST, host, 'relation_search', DEG_HI)).toBeUndefined(); // FLOOR
 
@@ -2157,7 +2335,12 @@ describe('the bulk revert keeps a mirror DERIVED', () => {
 		await saveLink(stays, [hub]);
 		expect(await hubMirrorOf(hub)).toEqual([leaves, stays]); // FLOOR: the cascade built it
 		const run = await newRun();
-		await saveHubMirror(hub, [stays], { bulk: run });
+		// A LEGACY run (recorded before the 2026-11-27 ruling) wrote the mirror down.
+		await plantLegacyMirrorRun(
+			{ sectionTipo: HUB_SECTION, sectionId: hub, tipo: HUB_MIRROR },
+			[await hubMirrorItem(hub, stays)],
+			run,
+		);
 		expect(await hubMirrorOf(hub)).toEqual([stays]);
 		// The referencer leaves AFTER the run: truth is [stays], which the mirror
 		// already holds (a no-drift recompute — the run's pair stays revertable).
@@ -2194,10 +2377,15 @@ describe('the bulk revert keeps a mirror DERIVED', () => {
 		expect(JSON.stringify(stampsBefore)).toContain('1906'); // FLOOR: the sentinel
 		const run = await newRun();
 		// The importer's row shape (a CSV carrying dd201): every save with the stamp
-		// SUPPRESSED — the mirror first, dd201 LAST, so the revert (newest unit
+		// SUPPRESSED — the mirror first (a LEGACY run's write, recorded before the
+		// 2026-11-27 ruling: no stamp), dd201 LAST, so the revert (newest unit
 		// first) restores the stamp BEFORE the mirror unit's recompute drains: a
 		// recompute that stamps is then the last word on the record's stamps.
-		await saveHubMirror(hub, [stays], { bulk: run, skipModifiedStamp: true });
+		await plantLegacyMirrorRun(
+			{ sectionTipo: HUB_SECTION, sectionId: hub, tipo: HUB_MIRROR },
+			[await hubMirrorItem(hub, stays)],
+			run,
+		);
 		await saveOn(
 			HUB_SECTION,
 			hub,
@@ -2260,13 +2448,22 @@ describe('the bulk revert keeps a mirror DERIVED', () => {
 	test('14e: a bulk revert of a COMPOSED unit whose main is a covered mirror (with its dataframe slot) — the main converges on truth, the departed referencer never reaches the mirror’s own observers, the kept item keeps its frame', async () => {
 		const { hub, first: leaves, second: stays, rateSecond } = await framedHub();
 		const run = await newRun();
-		// The run saves the mirror down to `stays` (its item kept as stored) — the
-		// main AND its frame slot in one composed pair (the save's remove cascade
-		// drops `leaves`' frame).
+		// A LEGACY run (recorded before the 2026-11-27 ruling) saved the mirror down
+		// to `stays` (its item kept as stored) — the main AND its frame slot in one
+		// composed pair (that save's remove cascade dropped `leaves`' frame).
 		const staysItem = ((await keyOf(HUBF_SECTION, hub, 'relation', HUBF_MIRROR)) as unknown[]).find(
 			(entry) => Number((entry as { section_id: unknown }).section_id) === stays,
 		);
-		await saveOn(HUBF_SECTION, hub, HUBF_MIRROR, [staysItem], { bulk: run });
+		const staysId = Number((staysItem as { id: unknown }).id);
+		const staysFrames = (
+			(await keyOf(HUBF_SECTION, hub, 'relation', HUBF_FRAME)) as unknown[]
+		).filter((frame) => Number((frame as { id_key: unknown }).id_key) === staysId);
+		await plantLegacyMirrorRun(
+			{ sectionTipo: HUBF_SECTION, sectionId: hub, tipo: HUBF_MIRROR },
+			[staysItem],
+			run,
+			{ slot: HUBF_FRAME, after: staysFrames },
+		);
 		expect(await hubFMirrorOf(hub)).toEqual([stays]);
 		// `leaves` leaves AFTER the run: truth is [stays], which the mirror already
 		// holds (a no-drift recompute — the run's composed pair stays revertable).
@@ -2448,6 +2645,87 @@ describe('the covered UNIT: a mirror and the frames that pair with its items mov
 		).toEqual([]);
 		expect(await framePairing(HUBF_SECTION, f.hub)).toEqual(f.pairing);
 		expect(await backFOf(f.first)).toEqual([f.hub]);
+	}, 90_000);
+});
+
+// ---------------------------------------------------------------------------
+// 17f/17g — the depth-2 back-mirror is GENERATION-aware (owner ruling
+// 2026-11-27, WC-2026-09-30-record-write-obligation-ledger addendum): a
+// recompute whose input mirror was written AFTER it is REDONE in the same
+// operation (counted observers_cascade_regenerated) — never left on a phantom
+// until observer_reconcile. Only DERIVED mirror writes count as generations, so
+// an ordinary save pays no redo (17g).
+// ---------------------------------------------------------------------------
+
+describe('17f/17g: a mirror of a mirror converges in ONE operation (generation-aware dedup)', () => {
+	/** BACK history rows on one link — one per recompute that WROTE it. */
+	async function backHistoryRows(link: number): Promise<number> {
+		return historyRows(LINK_SECTION, link, BACK);
+	}
+
+	test('17f: a link save queued BEFORE the undelete of a hub it left — the back-mirror converges without the phantom hub', async () => {
+		const hub = await newHub();
+		const link = await createSectionRecord(LINK_SECTION, USER_ID);
+		await saveLink(link, [hub]);
+		expect(await hubMirrorOf(hub)).toEqual([link]); // FLOOR
+		expect(await backOf(link)).toEqual([hub]); // FLOOR: the depth-2 cascade runs
+		await deleteSectionRecord(HUB_SECTION, hub, USER_ID);
+		const hubRow = await wholeRecordRow(HUB_SECTION, hub);
+		// FLOOR: the snapshot's mirror lists the link — the phantom once the hub is back.
+		expect(JSON.stringify((hubRow.data as Record<string, unknown>).relation ?? {})).toContain(
+			HUB_MIRROR,
+		);
+		// The link leaves while the hub is gone (raw — nothing propagates).
+		await sql.unsafe(
+			`UPDATE "${TABLE}" SET relation = relation - $3 WHERE section_tipo = $1 AND section_id = $2`,
+			[LINK_SECTION, link, LINK],
+		);
+		const hub2 = await newHub();
+		const regeneratedBefore = getCounters().observers_cascade_regenerated ?? 0;
+		const run = await newRun();
+
+		await withTransaction(async () => {
+			await saveLink(link, [hub2]);
+			const outcome = await undeleteCascadeRecord(markerFor(HUB_SECTION, hub, hubRow), {
+				principal: await resolvePrincipal(USER_ID),
+				userId: USER_ID,
+				newBulkId: run,
+			});
+			expect(outcome.kind).toBe('done');
+		});
+
+		expect(await hubMirrorOf(hub), 'the undeleted hub’s mirror is not truth').toEqual([]);
+		expect(await hubMirrorOf(hub2)).toEqual([link]);
+		expect(
+			await backOf(link),
+			'the back-mirror was recomputed while the undeleted hub’s snapshot still listed the link, and the execute-once dedup swallowed the redo its convergence owed — the phantom hub stays until observer_reconcile',
+		).toEqual([hub2]);
+		expect((getCounters().observers_cascade_regenerated ?? 0) - regeneratedBefore).toBe(1);
+	}, 90_000);
+
+	test('17g: two link saves reaching the same hub in ONE transaction, no restore — no redo, each back-mirror written once', async () => {
+		const hub2 = await newHub();
+		const link = await createSectionRecord(LINK_SECTION, USER_ID);
+		const link2 = await createSectionRecord(LINK_SECTION, USER_ID);
+		const regeneratedBefore = getCounters().observers_cascade_regenerated ?? 0;
+		const historyBefore = [await backHistoryRows(link), await backHistoryRows(link2)];
+		await withTransaction(async () => {
+			await saveLink(link, [hub2]);
+			await saveLink(link2, [hub2]);
+		});
+		expect(await hubMirrorOf(hub2)).toEqual([link, link2]);
+		expect(await backOf(link)).toEqual([hub2]);
+		expect(await backOf(link2)).toEqual([hub2]);
+		expect(
+			(getCounters().observers_cascade_regenerated ?? 0) - regeneratedBefore,
+			'an ordinary save paid a redo — the second entry’s arrival at the hub mirror (no newer DERIVED input) was recomputed again, or generations counted a PRIMARY write',
+		).toBe(0);
+		// ONE recompute write per back-mirror never written before: its history row
+		// plus the first-write baseline row the kernel backfills — a second adds more.
+		expect([await backHistoryRows(link), await backHistoryRows(link2)]).toEqual([
+			(historyBefore[0] as number) + 2,
+			(historyBefore[1] as number) + 2,
+		]);
 	}, 90_000);
 });
 
@@ -2748,6 +3026,79 @@ describe('16e: an observed_data (S7) slot is covered — its restore converges o
 		expect(
 			await slotIds(legend),
 			'the restored observed_data slot was left as written — a copy-law slot is not treated as covered by the restore’s recompute (the phantom coin stays listed)',
+		).toEqual([coinB, coinA]);
+	}, 120_000);
+
+	test('7f-copy (W9 review4 #3): a move_locator birth INTO a section hosting a copy-law slot recomputes it at the new address, stamps untouched', async () => {
+		expect(await isCoveredObserverTipo(TAG_SLOT)).toBe(true);
+		const coinA = await create(COIN_SECTION);
+		const coinB = await create(COIN_SECTION);
+		const phantom = await create(COIN_SECTION);
+		// tracked (W9 review5 #6): its record moves away, but the TM rows the create
+		// and the text save wrote stay at (LEGEND_SECTION, source) — afterAll sweeps them
+		const source = await create(LEGEND_SECTION);
+		const lang = config.lang.dataLangDefault;
+		const saved = await saveComponentData({
+			componentTipo: LEGEND_TEXT,
+			sectionTipo: LEGEND_SECTION,
+			sectionId: source,
+			lang,
+			changedData: [
+				{
+					action: 'set_data',
+					value: [{ id: 1, lang, value: `<p>${svgTag(1, coinB)} and ${svgTag(2, coinA)}</p>` }],
+				},
+			] as never,
+			userId: USER_ID,
+		});
+		expect(saved.ok, saved.message).toBe(true);
+		// PLANT, raw (propagates nothing): the record under a scratch tipo nothing
+		// declares, its slot holding a stale copy that names a coin no tag names,
+		// its modified date years old (a restamp would show)
+		await sql.unsafe(
+			`UPDATE "${S7_TABLE}" SET section_tipo = $3,
+			        relation = jsonb_set(relation, ARRAY[$4::text], $5::text::jsonb),
+			        date = jsonb_set(date, ARRAY['dd201', '0', 'start', 'year'], '2001'::jsonb)
+			  WHERE section_tipo = $1 AND section_id = $2`,
+			[
+				LEGEND_SECTION,
+				source,
+				MOVE_FROM_LEGEND,
+				TAG_SLOT,
+				JSON.stringify([
+					{
+						id: 1,
+						type: 'dd151',
+						section_tipo: COIN_SECTION,
+						section_id: phantom,
+						from_component_tipo: TAG_SLOT,
+					},
+				]),
+			],
+		);
+		const moved = source + (await counterOf(LEGEND_SECTION));
+		born.push({ sectionTipo: LEGEND_SECTION, sectionId: moved });
+		const stamps = async (sectionTipo: string, sectionId: number) =>
+			(
+				(await sql.unsafe(
+					`SELECT jsonb_build_array(relation->'dd197', date->'dd201')::text AS data FROM "${S7_TABLE}" WHERE section_tipo = $1 AND section_id = $2`,
+					[sectionTipo, sectionId],
+				)) as { data: string | null }[]
+			)[0]?.data;
+		const stampsBefore = await stamps(MOVE_FROM_LEGEND, source);
+		const recorder = new TransformRecorder(false);
+		await executeChangesInLocators(
+			[{ old: MOVE_FROM_LEGEND, new: LEGEND_SECTION, type: 'section' }],
+			recorder,
+		);
+		expect(recorder.errors).toEqual([]);
+		expect(
+			await stamps(LEGEND_SECTION, moved),
+			'the move restamped the record (dd197/dd201) — its recompute is not verbatim',
+		).toBe(stampsBefore);
+		expect(
+			await slotIds(moved),
+			'the moved record kept the stale copy — the birth declared no recompute of the slot its new section hosts',
 		).toEqual([coinB, coinA]);
 	}, 120_000);
 });

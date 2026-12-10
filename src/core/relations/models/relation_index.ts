@@ -23,6 +23,7 @@
 
 import type { Ddo } from '../../concepts/ddo.ts';
 import { configOwnerOf } from '../../concepts/emit_row.ts';
+import type { StoredSectionId } from '../../concepts/locator.ts';
 import { clampClientLimit } from '../../concepts/sqo.ts';
 import { memoizedReadMatrixRecord } from '../../db/record_memo.ts';
 import { getMatrixTableFromTipo } from '../../ontology/resolver.ts';
@@ -199,13 +200,11 @@ async function emitOwnConfigIndexData(
 	// entry, a pointer in a section the viewer may not read expands no child
 	// cell, and its sqo section ships existence only (the client's existence
 	// cell: label + section_id).
-	const unreadable = await existenceOnlySections([
-		...page.map((hit) => hit.section_tipo),
-		...configuredTargetSections(config),
-	]);
-	if (unreadable.size > 0) {
-		await markExistenceOnlyInNode(emission.nodes, await emittedIndexNode(context), unreadable);
-	}
+	const unreadable = await withholdUnreadableSections(
+		emission.nodes,
+		() => emittedIndexNode(context),
+		[...page.map((hit) => hit.section_tipo), ...configuredTargetSections(config)],
+	);
 	const before = emission.items.length;
 	await portalResolver.emitDdoItems({
 		...context,
@@ -542,6 +541,21 @@ async function appendSqoSections(item: InjectableConfigItem, sections: string[])
  * pointingSectionReadable), the one the flat reader and the export ask
  * through config_children.ts pointerIsExistenceOnly.
  */
+/**
+ * The D9 rule for any inverse resolver that delegates to the portal machinery
+ * (relation_children, RCX-274): the `sections` the viewer may not read, marked
+ * existence only in the emitted node's sqo (the client's existence cell).
+ */
+export async function withholdUnreadableSections(
+	nodes: ElementNodeRegistry,
+	node: () => Promise<ElementNode>,
+	sections: Iterable<string>,
+): Promise<Set<string>> {
+	const unreadable = await existenceOnlySections(sections);
+	if (unreadable.size > 0) await markExistenceOnlyInNode(nodes, await node(), unreadable);
+	return unreadable;
+}
+
 async function existenceOnlySections(sections: Iterable<string>): Promise<Set<string>> {
 	const { pointingSectionReadable } = await import('../locator_source.ts');
 	const unreadable = new Set<string>();
@@ -686,7 +700,7 @@ export async function hostPointingSections(
  * input emitDdoData's binding pass would use — so that pass, the column
  * context and this merge all meet ONE memoised node).
  */
-async function emittedIndexNode(context: RelationEmitContext): Promise<ElementNode> {
+export async function emittedIndexNode(context: RelationEmitContext): Promise<ElementNode> {
 	const { resolveEmittedElement } = await import('../element_node.ts');
 	return resolveEmittedElement({
 		ddo: context.ddo,
@@ -724,9 +738,7 @@ async function emitRelationIndexData(
 	const { findInverseReferenceLocators, countInverseReferences } = await import(
 		'../../search/search_related.ts'
 	);
-	const { parseInverseEntry, getRepresentativeSectionId } = await import(
-		'../../resolve/relation_index.ts'
-	);
+	const { parseInverseEntry } = await import('../../resolve/relation_index.ts');
 	const filter = {
 		type: config.relationType,
 		section_tipo: row.section_tipo,
@@ -786,11 +798,11 @@ async function emitRelationIndexData(
 		solved.add(pointingSection);
 		const table = await getMatrixTableFromTipo(pointingSection);
 		if (table === null) continue;
-		// Record pool: the representative first (limit-1 default-order search),
-		// then this page's locators of the same section (pool accumulation).
+		// Record pool: the section's CONTEXT SEED first (contextSeedId), then
+		// this page's locators of the same section (pool accumulation).
 		const recordIds: number[] = [];
-		const representative = await getRepresentativeSectionId(table, pointingSection);
-		if (representative !== null) recordIds.push(representative);
+		const seed = await contextSeedId(filter, pointingSection);
+		if (seed !== null) recordIds.push(seed);
 		for (const hit of page) {
 			if (hit.section_tipo === pointingSection && !recordIds.includes(hit.section_id)) {
 				recordIds.push(hit.section_id);
@@ -814,15 +826,17 @@ async function emitRelationIndexData(
 
 /**
  * relation_index get_data (PHP component_relation_index_json through the
- * component read): offset-aware inverse page + pool-accumulated children.
- * PHP's per-locator loop calls get_json on the SAME cached related_list
- * section instance, whose record pool only grows — so locator pass i emits
- * the related_list components of EVERY pool record so far (duplicates and
- * all: limit 3 → 3+6+9 child items). offset 0 seeds the pool with each
- * pointing section's representative record (get_related_section_context);
- * later pages skip it. Children: mode 'related_list', row/parent stamped
- * with the TARGET record (row_section_id = target id, parent_tipo = the
- * pointing section tipo).
+ * component read): offset-aware inverse page + the record pool's children,
+ * each pool record ONCE (linear in the page). The pool = the page hits,
+ * unique, insertion order (PHP seeded it, at offset 0, with each pointing
+ * section's MIN(section_id) "representative" — not a pointer, possibly outside
+ * the reader's projects; never emitted, RCX-126). PHP's per-locator loop called
+ * get_json on the SAME cached related_list section instance, whose pool only
+ * grew, so pass i re-emitted every pool record so far (limit 3 → 3+6+9 child
+ * items); TS emits its last pass only
+ * (WC-2026-11-28-relation-index-pool-dump-linear). Children: mode
+ * 'related_list', row/parent stamped with the TARGET record (row_section_id =
+ * target id, parent_tipo = the pointing section tipo).
  */
 export async function readRelationIndexData(
 	tipo: string,
@@ -844,9 +858,7 @@ export async function readRelationIndexData(
 	const { findInverseReferenceLocators, countInverseReferences } = await import(
 		'../../search/search_related.ts'
 	);
-	const { parseInverseEntry, getRepresentativeSectionId } = await import(
-		'../../resolve/relation_index.ts'
-	);
+	const { parseInverseEntry } = await import('../../resolve/relation_index.ts');
 	const config = await resolveIndexConfig(tipo, sectionTipo);
 	const filter = { type: config.relationType, section_tipo: sectionTipo, section_id: sectionId };
 	const page = await findInverseReferenceLocators([filter], {
@@ -863,7 +875,7 @@ export async function readRelationIndexData(
 
 	// Own-request_config strategy: delegate to the portal machinery over a
 	// synthetic record holding the computed page (see emitOwnConfigIndexData);
-	// no representative seeding, no pool quirk (PHP get_subdatum branch).
+	// no representative seeding, no record pool (PHP get_subdatum branch).
 	if (config.hasRequestConfig) {
 		return readOwnConfigIndexData(
 			{ tipo, sectionTipo, sectionId, limit, offset, requestLang, emitDdo, mode, nodes },
@@ -904,14 +916,21 @@ export async function readRelationIndexData(
 		pool.push({ sectionTipo: targetSection, sectionId: targetId });
 	};
 	if (offset === 0) {
-		await seedRepresentatives(counted.totals_group, poolAdd, getRepresentativeSectionId);
-	}
-	for (const hit of page) {
-		poolAdd(hit.section_tipo, hit.section_id);
-		// One FULL pool dump per locator pass (the PHP instance-cache quirk).
-		for (const entry of pool) {
-			await emitPoolEntry(emission, entry, relatedLists, tipo, requestLang, emitDdo);
+		for (const group of counted.totals_group ?? []) {
+			const pointingSection = group.key[0];
+			if (pointingSection === undefined) continue;
+			const seed = await contextSeedId(filter, pointingSection);
+			if (seed !== null) poolAdd(pointingSection, seed);
 		}
+	}
+	for (const hit of page) poolAdd(hit.section_tipo, hit.section_id);
+	// Each pool record ONCE, in pool order — PHP's LAST locator pass. PHP
+	// re-dumped the whole pool on every pass (its cached related_list section
+	// instance only grew: ≈N²/2 × columns items, N ≤ CLIENT_MAX_LIMIT); the
+	// earlier passes were pure repeats no client reads
+	// (WC-2026-11-28-relation-index-pool-dump-linear).
+	for (const entry of pool) {
+		await emitPoolEntry(emission, entry, relatedLists, tipo, requestLang, emitDdo);
 	}
 	return emission.items as DataItem[];
 }
@@ -932,7 +951,7 @@ interface IndexDataRequest {
 /**
  * Own-request_config strategy of readRelationIndexData: delegate to the portal
  * machinery over a synthetic record holding the computed page (see
- * emitOwnConfigIndexData); no representative seeding, no pool quirk (PHP
+ * emitOwnConfigIndexData); no representative seeding, no record pool (PHP
  * get_subdatum branch).
  */
 async function readOwnConfigIndexData<Hit extends { section_tipo: string }>(
@@ -997,20 +1016,41 @@ async function markGetDataTargetExistenceOnly(
 	await markExistenceOnlyInNode(emission.nodes, targetNode, unreadable);
 }
 
-/** offset 0 only: seeds the pool with each pointing section's representative record (get_related_section_context). */
-async function seedRepresentatives(
-	totalsGroup: { key: (string | undefined)[] }[] | undefined,
-	poolAdd: (targetSection: string, targetId: number) => void,
-	getRepresentativeSectionId: (table: string, sectionTipo: string) => Promise<number | null>,
-): Promise<void> {
-	for (const group of totalsGroup ?? []) {
-		const pointingSection = group.key[0];
-		if (pointingSection === undefined) continue;
-		const table = await getMatrixTableFromTipo(pointingSection);
-		if (table === null) continue;
-		const representative = await getRepresentativeSectionId(table, pointingSection);
-		if (representative !== null) poolAdd(pointingSection, representative);
-	}
+/** How many of a pointing section's first pointers {@link contextSeedId} asks the scope about. */
+const CONTEXT_SEED_PROBE = 50;
+
+/**
+ * THE CONTEXT SEED of one pointing section (RC deep audit RCX-126,
+ * WC-2026-12-06-relation-index-context-seed): the record whose related_list
+ * cells carry that section's column context on a page none of whose hits lie
+ * in it. PHP seeded the pool with the section's MIN(section_id) — a record that
+ * need not point at the host and may lie outside the reader's projects, whose
+ * cells were then served. The seed is now the FIRST POINTER of that section
+ * (section_id order) the reader's scope admits (security/record_scope.ts
+ * scopeRecords), so a seed cell is always one of the host's own pointers the
+ * reader may read; none admitted among the first CONTEXT_SEED_PROBE = no seed.
+ * An internal read (no principal) takes the first pointer.
+ */
+async function contextSeedId(
+	filter: { type: string; section_tipo: string; section_id: StoredSectionId },
+	pointingSection: string,
+): Promise<number | null> {
+	const { findInverseReferenceLocators } = await import('../../search/search_related.ts');
+	const { parseInverseEntry } = await import('../../resolve/relation_index.ts');
+	const { currentPrincipal } = await import('../../security/request_context.ts');
+	const { scopeRecords } = await import('../../security/record_scope.ts');
+	const pointers = (
+		await findInverseReferenceLocators([filter as never], {
+			limit: CONTEXT_SEED_PROBE,
+			offset: 0,
+			order: 'section_id',
+			sectionTipos: [pointingSection],
+		})
+	).map(parseInverseEntry) as { section_tipo: string; section_id: number }[];
+	const principal = currentPrincipal();
+	const admitted = principal === undefined ? pointers : await scopeRecords(principal, pointers);
+	const seed = admitted[0];
+	return seed === undefined ? null : Number(seed.section_id);
 }
 
 /** Emits ONE pool record's related_list children (mode 'related_list', stamped with the TARGET record and the index as parent). */
@@ -1050,12 +1090,12 @@ async function emitPoolEntry(
 			1,
 		);
 		stampDirectRelatedListCell(emission, before, childTipo, entry.sectionTipo, tipo);
-		markPoolDumpParent(emission, before, tipo);
+		markPoolEntryParent(emission, before, tipo);
 	}
 }
 
-/** PHP sub_value->parent: every item of the dump (grandchildren too) belongs to the index — the section path stamps the same. */
-function markPoolDumpParent(emission: EmissionContext, from: number, tipo: string): void {
+/** PHP sub_value->parent: every item of a pool entry (grandchildren too) belongs to the index — the section path stamps the same. */
+function markPoolEntryParent(emission: EmissionContext, from: number, tipo: string): void {
 	for (let i = from; i < emission.items.length; i++) {
 		const child = emission.items[i] as DataItem & { parent?: string };
 		child.parent = tipo;

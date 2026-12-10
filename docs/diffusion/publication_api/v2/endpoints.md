@@ -1,6 +1,6 @@
 # Endpoint reference
 
-The authoritative, one-section-per-endpoint reference for the Dédalo Publication API **v2** (OpenAPI 3.1, spec version `2.1.0`): method, path, parameters, response shape and a working `curl` example for every route.
+The authoritative, one-section-per-endpoint reference for the Dédalo Publication API **v2** (OpenAPI 3.1, spec version `2.2.0`): method, path, parameters, response shape and a working `curl` example for every route.
 
 The API is read-only and multi-database. Every data route is scoped by a `{db}` path segment that must appear in the server's `DB_NAMES` allowlist (otherwise the request is rejected with `404`). Records are identified by `section_id`; multilingual values are stored one row per language in a `lang` column (`lg-xxx` format).
 
@@ -34,7 +34,7 @@ API index. Entry point with `BASE_PATH`-prefixed links to the main resources.
 ```json
 {
   "name": "Dédalo Publication API",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "links": {
     "databases": "/publication/server_api/v2/databases",
     "docs": "/publication/server_api/v2/docs",
@@ -112,7 +112,7 @@ curl http://localhost:3100/publication/server_api/v2/dedalo_web/tables
 
 ## GET /{db}/tables/{table}
 
-Returns the schema of one table: its columns (name and SQL type) and row count.
+Returns the schema of one table: its columns (name, SQL type, and `fulltext` — whether the column has its own FULLTEXT index, i.e. what `?column=` of search may name) and row count.
 
 **Path params:** `db`, `table`.
 
@@ -124,11 +124,11 @@ Returns the schema of one table: its columns (name and SQL type) and row count.
     "name": "interview",
     "row_count": 142,
     "columns": [
-      { "name": "section_id", "type": "int" },
-      { "name": "lang", "type": "varchar" },
-      { "name": "code", "type": "varchar" },
-      { "name": "title", "type": "varchar" },
-      { "name": "transcription", "type": "longtext" }
+      { "name": "section_id", "type": "int", "fulltext": false },
+      { "name": "lang", "type": "varchar", "fulltext": false },
+      { "name": "code", "type": "varchar", "fulltext": false },
+      { "name": "title", "type": "varchar", "fulltext": false },
+      { "name": "rsc36", "type": "mediumtext", "fulltext": true }
     ]
   }
 }
@@ -240,7 +240,7 @@ MariaDB FULLTEXT search (`MATCH … AGAINST` in boolean mode) over an indexed te
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `q` | string | — | **Required.** 1–512 chars. Supports `+word`, `-word`, `"phrase"`. |
-| `column` | string | `transcription` | FULLTEXT-indexed column to search. |
+| `column` | string | *from the table* | FULLTEXT-indexed column to search; omitted → resolved from the table, `422` when it has none ([Which column](search_and_fragments.md#which-column)). |
 | `lang` | string | — | `lg-xxx` format. One language variant only — without it a hit comes back once per language row and `pagination.total` counts rows. A `400` on a table without a `lang` column. |
 | `limit` | integer | `100` | `min(0)`, `max(1000)`. |
 | `offset` | integer | `0` | `min(0)`. |
@@ -286,7 +286,7 @@ Extracts highlighted text excerpts around each occurrence of the search terms in
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `terms` | string | — | **Required.** 1–512 chars. Whitespace-separated, matched literally and case-insensitively. |
-| `column` | string | `transcription` | Column containing the text. |
+| `column` | string | *from the table* | Column containing the text; omitted → resolved from the table ([Which column](search_and_fragments.md#which-column)). |
 | `lang` | string | — | `^lg-[a-z]{2,5}$`. |
 | `max_characters` | integer | `320` | Context size per fragment (`min(10)`, `max(5000)`). |
 | `max_occurrences` | integer | `1` | Maximum fragments per term (`min(1)`, `max(10)`). |
@@ -312,7 +312,7 @@ curl "http://localhost:3100/publication/server_api/v2/dedalo_web/tables/publicat
 
 ## GET /{db}/tables/{table}/records/{id}/av-fragments
 
-Extracts transcription excerpts with their `[tc-in-out]` timecode ranges and media URLs, joining the audiovisual assets for video and image. Like text fragments, but with media and speakers and **no** `column` parameter (the transcription source is fixed).
+Extracts transcription excerpts with their media window (estimated from the `[TC_…_TC]` marks) and media URLs. `table` is the audiovisual table (that record's transcription) or the interview table (every tape its relation names, each fragment with its own tape's media); see [Audiovisual fragments](search_and_fragments.md#audiovisual-fragments). Like text fragments, but with media and **no** `column` parameter (the transcription source is configured). A database without the AV shape answers `501` `av-not-configured`.
 
 **Path params:** `db`, `table`, `id`.
 
@@ -325,7 +325,7 @@ Extracts transcription excerpts with their `[tc-in-out]` timecode ranges and med
 | `max_characters` | integer | `320` | Context size per fragment (`min(10)`, `max(5000)`). |
 | `max_occurrences` | integer | `1` | Maximum fragments per term (`min(1)`, `max(10)`). |
 
-**Response.** Media URLs encode the timecode window (e.g. `…/video.mp4?vbegin=120&vend=180`).
+**Response.** Media URLs encode the timecode window (e.g. `…/x.mp4?vbegin=120&vend=180`); `image_url` is the posterframe derived from the video, `subtitles_url` the stored subtitles URL with the window (`''` when absent).
 
 ```json
 {
@@ -333,8 +333,9 @@ Extracts transcription excerpts with their `[tc-in-out]` timecode ranges and med
     {
       "transcription": "...we crossed the <mark>border</mark> at night...",
       "media": {
-        "video_url": "/dedalo/media/video.mp4?vbegin=120&vend=180",
-        "image_url": "/dedalo/media/poster.jpg",
+        "video_url": "/dedalo/media/av/404/rsc35_rsc167_84.mp4?vbegin=120&vend=180",
+        "image_url": "/dedalo/media/av/posterframe/rsc35_rsc167_84.jpg",
+        "subtitles_url": "/dedalo/publication/server_api/v1/subtitles/?section_id=84&lang=lg-spa&tc_in=120&tc_out=180",
         "tc_in": 120,
         "tc_out": 180
       },
@@ -355,7 +356,7 @@ curl "http://localhost:3100/publication/server_api/v2/dedalo_web/tables/intervie
 
 ## GET /{db}/av-indexation-fragment
 
-Resolves a thesaurus indexation locator to an audiovisual fragment: the transcription slice between timecodes, media URLs, speakers and associated thesaurus terms.
+Resolves a thesaurus indexation locator on an **audiovisual** record to its fragment: the tag's passage (between its index marks, the window from the `[TC_…_TC]` marks around them) or a timecode window's, media URLs, the interview's speakers and the associated thesaurus terms. See [AV indexation fragment](search_and_fragments.md#av-indexation-fragment).
 
 **Path params:** `db`.
 
@@ -363,25 +364,27 @@ Resolves a thesaurus indexation locator to an audiovisual fragment: the transcri
 
 | Parameter | Type | Notes |
 | --- | --- | --- |
-| `section_id` | integer | **Required.** Positive integer. |
+| `section_id` | integer | **Required.** Positive integer. The audiovisual record. |
 | `section_tipo` | string | Optional. |
 | `component_tipo` | string | Optional. |
-| `tag_id` | integer | Optional. |
+| `tag_id` | integer | Optional. Without a window, the passage is this tag's (404 when absent). |
 | `tc_in` | number | Optional, `≥ 0`. |
 | `tc_out` | number | Optional, `≥ 0`. |
+| `lang` | string | Optional, `^lg-[a-z]{2,5}$`. |
 
 **Response**
 
 ```json
 {
   "data": {
-    "locator": { "section_id": 1, "tag_id": 3, "tc_in": 120, "tc_out": 180 },
+    "locator": { "section_id": 84, "section_tipo": "rsc167", "component_tipo": "rsc36", "tag_id": 52, "tc_in": 116, "tc_out": 130.5 },
     "transcription": "We crossed the border at night...",
     "media": {
-      "video_url": "/dedalo/media/video.mp4?vbegin=120&vend=180",
-      "image_url": "/dedalo/media/posterframe/poster.jpg",
-      "tc_in": 120,
-      "tc_out": 180
+      "video_url": "/dedalo/media/av/404/rsc35_rsc167_84.mp4?vbegin=116&vend=131",
+      "image_url": "/dedalo/media/av/posterframe/rsc35_rsc167_84.jpg",
+      "subtitles_url": "/dedalo/publication/server_api/v1/subtitles/?section_id=84&lang=lg-spa&tc_in=116&tc_out=130.5",
+      "tc_in": 116,
+      "tc_out": 130.5
     },
     "speakers": [ { "name": "María García", "role": "informant" } ],
     "terms": [ { "term_id": "ts1_23", "term": "Exile" } ]
@@ -392,7 +395,7 @@ Resolves a thesaurus indexation locator to an audiovisual fragment: the transcri
 **Example**
 
 ```bash
-curl "http://localhost:3100/publication/server_api/v2/dedalo_web/av-indexation-fragment?section_id=1&tag_id=1&tc_in=120&tc_out=180"
+curl "http://localhost:3100/publication/server_api/v2/dedalo_web/av-indexation-fragment?section_id=84&section_tipo=rsc167&component_tipo=rsc36&tag_id=52"
 ```
 
 ---
@@ -468,7 +471,7 @@ Pings every configured database. Returns `200` when all are connected, `503` if 
   "databases": { "dedalo_web": "connected" },
   "uptime": 3600.5,
   "timestamp": "2026-06-10T12:00:00.000Z",
-  "version": "2.1.0"
+  "version": "2.2.0"
 }
 ```
 
@@ -502,7 +505,7 @@ open http://localhost:3100/publication/server_api/v2/docs
 
 ## GET /openapi.yaml
 
-Returns the OpenAPI 3.1 specification (spec version `2.1.0`) that powers `/docs`.
+Returns the OpenAPI 3.1 specification (spec version `2.2.0`) that powers `/docs`.
 
 **Example**
 

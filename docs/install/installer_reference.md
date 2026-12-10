@@ -896,7 +896,7 @@ The screens are the steps listed above, plus:
   *To do on this host* list of every run that completes the install — the one
   that showed it, a later `--resume`, or one that could not show it on a
   terminal — names the command that reads it back
-  (production: `sudo grep ^DEDALO_SALT_STRING= <install folder>/private/.env`;
+  (production: `sudo -u <service user> grep ^DEDALO_SALT_STRING= <install folder>/private/.env`;
   docker and trial: `docker compose … run --rm --no-deps dedalo grep ^DEDALO_SALT_STRING= /private/.env`). Then what comes next, per route: on production the
   instance is already running under systemd with its watchdog and backup timer
   armed; on docker and trial the stack is up; on developer, start the server
@@ -1071,7 +1071,7 @@ at the end of the run that completes the install
 finishes it. Keep it with your backups. It is shown only on a terminal and never
 written into a log: when no run could show it there (its output redirected to a
 file), the end of the run prints the command that reads it back instead —
-`sudo grep ^DEDALO_SALT_STRING= <install folder>/private/.env` on production,
+`sudo -u <service user> grep ^DEDALO_SALT_STRING= <install folder>/private/.env` on production,
 `docker compose -f <stack file> -f compose.override.yaml --env-file .dedalo.env run --rm --no-deps dedalo grep ^DEDALO_SALT_STRING= /private/.env`
 on docker and trial, `<private>/.env` (`0600`) on developer.
 
@@ -1286,7 +1286,7 @@ removed — only the ones that appeared since the install started.
 ## Production host steps
 
 On `--route production` the installer runs as **root** (`sudo sh install.sh …`; a
-production run without root is refused with that command) and does the whole
+production run without root is refused with that command; `install.sh` is a copy you downloaded, never the one inside the instance folder) and does the whole
 host, as named steps with the same plan, state, resume and abort as the engine
 steps. Its record lives in `/var/lib/dedalo-install/<instance>/` (`0700`, root's);
 the engine steps run in ONE child, **as the instance user**, with their own
@@ -1354,27 +1354,38 @@ copies. After you change the media access mode, refresh them (the installer
 prints this command on Done):
 
 ```shell
-sudo /opt/dedalo/instances/<i>/bin/dedalo-media-rules.sh --source <MEDIA_PATH> \
+sudo /opt/dedalo/instances/<i>/bin/dedalo-media-rules.sh --source /srv/dedalo/<i>/dedalo/media \
   --dest /etc/nginx/dedalo/<i> --reload /usr/sbin/nginx nginx
 ```
 
+An update rewrites the engine's rule files, never the copies: when a release
+changes the rules, nginx keeps serving the old gate until root copies them again.
+The update's `host_units` check reads the copies and, when one is older than the
+rules the release generated, offers the instance's `--refresh-units` command,
+which copies them and reloads nginx ([Re-rendering the units](multi_instance.md#re-rendering-the-units));
+the Maintenance panel's media control shows the same as *nginx served rules*.
+
 A copy that fails the test of the nginx configuration is put back. The media map's
 variables are global to nginx, so ONE instance's map copy is included host-wide
-(`/etc/nginx/conf.d/dedalo-00-media-map.conf`); an instance whose map differs
-(another release) is refused — keep same-host instances at the same release. On
+(`/etc/nginx/conf.d/dedalo-00-media-map.conf`). The map copy must therefore be
+byte for byte the map this release generates, apart from its `# config-hash:` line
+and the media URL prefix; any other map is refused, nothing copied. An instance
+whose map differs from the included one (another release) is refused — keep
+same-host instances at the same release. On
 Apache the media `.htaccess` is the gate: the vhost allows only the overrides it
 uses (`AuthConfig FileInfo Options=Indexes,ExecCGI`, never `All`) and turns
 listing and CGI off again after it.
 
 ### What changes after the install
 
-The installer installs; it does not maintain. A fresh run refuses a host whose
+The installer installs; it does not maintain — with ONE exception, the
+`--refresh-units` verb below (RCD-04). A fresh run refuses a host whose
 instance record exists, the engine refuses a sealed private directory, and
 `--abort` never takes a completed install apart. So:
 
 - The root-run scripts in `/opt/dedalo/instances/<i>/bin` are not refreshed by an
-  in-app code update, which runs as the instance. There is no installer command
-  that refreshes them on a live instance today.
+  in-app code update, which runs as the instance. `--refresh-units` copies them
+  from a verified release again.
 - Bun is root-owned at the release's pin. The code update panel refuses a release
   whose pin differs from the running runtime, and there is no installer command
   that installs a new pin on a live instance today.
@@ -1393,6 +1404,63 @@ instance record exists, the engine refuses a sealed private directory, and
 - `--abort` asks for `--confirm-database <db>` BEFORE it undoes anything that
   touches the database (the engine's own reset included); without it nothing is
   undone.
+
+### `--refresh-units`: the one maintenance verb
+
+```shell
+URL=https://master7.dedalo.dev/dedalo/install/code/<X.Y.Z>/<release>.zip
+SHA=$(curl -fsSL --proto =https "$URL.sha256" | cut -c1-64)
+sudo sh install.sh --release "$URL" --release-sha256 "$SHA" -- --route production --instance <i> --refresh-units
+```
+
+It copies the root-run scripts into `/opt/dedalo/instances/<i>/bin/` again,
+re-renders the instance's systemd templates, drop-ins and writable-roots manifest
+from its install record (see [Re-rendering the units](multi_instance.md#re-rendering-the-units)),
+runs `systemctl daemon-reload`, and stops. It does not restart the instance.
+
+It is also the one way to apply a request-body cap (`SERVER_MAX_BODY_BYTES`,
+`SERVER_MAX_JSON_BODY_AUTH_BYTES`) raised in the instance's `private/.env` after
+the install. When those caps differ from the ones in the install record, the verb
+re-renders the instance's site file with the new limits, tests the web server's
+configuration and reloads it. It then writes the same limits into the server
+drop-in (`DEDALO_PROXY_BODY_LIMITS`) and, last, into the install record. If the
+configuration test fails, the verb puts the previous site file back and stops
+before touching the drop-ins or the record. It refuses a site file whose first
+line is not the installer's stamp for this instance. After the restart, the
+Maintenance **Check config** card no longer reports the mismatch.
+
+It takes exactly `--route production --instance <i>`, with no other flag except
+`--allow-downgrade` (below), and refuses, before it reads or writes anything:
+
+- when it does not run as root;
+- when the installer does not run from a release the bootstrap verified against
+  `--release-sha256` and staged root-owned under
+  `/var/lib/dedalo-install/release/<sha256>/`. A checkout is refused, and so is
+  the instance's own tree;
+- when the archive is a different release from the one the instance runs (it
+  names both), or when either side has no build stamp to compare;
+- when the archive is an OLDER release than the one root last copied into the
+  instance's `bin/` folder. Every copy of the root-run scripts, by the install and
+  by this verb, also writes `/opt/dedalo/instances/<i>/bin/.release`, a
+  root-owned record of the release it came from and of its build (commit and
+  commit date). Two builds of one release, as on the developer channel, count as
+  older unless the archive's commit is dated strictly later than the recorded
+  one; when that cannot be told (the same date, or a record written before the
+  date was kept), the verb refuses as well and names both commits. The build
+  stamp in the instance folder belongs to the service user, so it is only
+  compared, never trusted as a floor. If you really mean to go back to an older release, add
+  `--allow-downgrade` after `--refresh-units`: the verb then copies the older
+  scripts and the record names that release. The flag is refused with any other
+  command;
+- when another installer run of the same instance is still going (a `--resume`,
+  an `--abort`, or a second `--refresh-units`): run it again when that one ends.
+
+Why an archive and not a file on the host: the instance folder belongs to the
+service user. A file there that root runs could be rewritten by anyone who gains
+that user's rights, for example through a flaw in the engine, and then root
+would run it. Likewise, `install.sh` is a copy you downloaded, never the one
+inside the instance folder. The engine, the update panel and the docs name this
+command wherever a re-render is needed, and the boot refusal does too.
 
 ## Docker and trial host steps
 

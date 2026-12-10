@@ -15,6 +15,7 @@ import {
   CREDENTIALS_DIR_VAR,
   ENV_FILE_VAR,
   KNOWN_KEYS,
+  RETIRED_KEYS,
   defaultEnvFilePath,
   isUnspecifiedHost,
   resolveConfig,
@@ -31,10 +32,10 @@ const TOKEN = 'x'.repeat(40);
 
 /** The AgentConfig field names (the plan's fixed interface + LOG_LEVEL) = the env-file keys. */
 const AGENT_CONFIG_FIELDS = [
-  'HOST_BASE', 'INSTANCE', 'LISTEN_KIND', 'LOG_LEVEL', 'MAX_BUNDLE_BYTES', 'MAX_BUNDLE_ENTRIES',
+  'FAPOLICYD_RULES_FILE', 'HOST_BASE', 'INSTANCE', 'LISTEN_KIND', 'LOG_LEVEL', 'MAX_BUNDLE_BYTES', 'MAX_BUNDLE_ENTRIES',
   'MEDIA_MODE', 'MEDIA_ROOT', 'NGINX_MAP_MODE', 'NODE_ENV', 'PHP_BIN', 'RELEASES_RETAINED', 'SERVICE_TOKEN',
   'SOCKET_PATH', 'STATE_ROOT', 'TLS_CERT_FILE', 'TLS_CLIENT_CA_FILE', 'TLS_HOST', 'TLS_KEY_FILE',
-  'TLS_PORT', 'TRUST_RESULT_FILE', 'TRUST_UNIT', 'V2_HEALTH_URL', 'V2_UNIT', 'WEB_CONFIGTEST_BIN', 'WEB_SERVER', 'WEB_UNIT',
+  'TLS_PORT', 'V2_HEALTH_URL', 'V2_UNIT', 'WEB_CONFIGTEST_BIN', 'WEB_SERVER', 'WEB_UNIT',
 ];
 
 afterEach(() => rmSync(GATE_DIR, { recursive: true, force: true }));
@@ -60,6 +61,11 @@ function unixEnv(overrides: Record<string, string> = {}): Record<string, string>
   };
 }
 
+/** <values> without <keys>: a new object, the env file as it would be written without those lines. */
+function without(values: Record<string, string>, ...keys: string[]): Record<string, string> {
+  return Object.fromEntries(Object.entries(values).filter(([key]) => !keys.includes(key)));
+}
+
 /** The smallest mTLS env file that resolves. */
 function tlsEnv(overrides: Record<string, string> = {}): Record<string, string> {
   const base = unixEnv({
@@ -70,15 +76,12 @@ function tlsEnv(overrides: Record<string, string> = {}): Record<string, string> 
     TLS_KEY_FILE: './tls/server.key',
     TLS_CLIENT_CA_FILE: './tls/client_ca.crt',
   });
-  delete base.SOCKET_PATH;
-  return { ...base, ...overrides };
+  return { ...without(base, 'SOCKET_PATH'), ...overrides };
 }
 
 /** A production env file: no NODE_ENV (the default), no SERVICE_TOKEN (it is a credential). */
 function productionEnv(overrides: Record<string, string> = {}): Record<string, string> {
-  const values = unixEnv(overrides);
-  delete values.NODE_ENV;
-  delete values.SERVICE_TOKEN;
+  const values = without(unixEnv(overrides), 'NODE_ENV', 'SERVICE_TOKEN');
   return { ...values, ...overrides };
 }
 
@@ -144,8 +147,7 @@ describe('a valid configuration resolves', () => {
   });
 
   test('MEDIA_MODE=none resolves without a media root', () => {
-    const values = unixEnv({ MEDIA_MODE: 'none' });
-    delete values.MEDIA_ROOT;
+    const values = without(unixEnv({ MEDIA_MODE: 'none' }), 'MEDIA_ROOT');
     writeEnvFile(values);
     expect(resolveConfig(sources()).MEDIA_ROOT).toBeUndefined();
   });
@@ -195,8 +197,7 @@ describe('the transport fails closed', () => {
   test.each(['TLS_HOST', 'TLS_PORT', 'TLS_CERT_FILE', 'TLS_KEY_FILE', 'TLS_CLIENT_CA_FILE'])(
     'tls without %s is refused by name',
     key => {
-      const values = tlsEnv();
-      delete values[key];
+      const values = without(tlsEnv(), key);
       writeEnvFile(values);
       expect(refusal()).toContain(`${key} is required when LISTEN_KIND=tls`);
     },
@@ -238,8 +239,7 @@ describe('the transport fails closed', () => {
   });
 
   test('unix without a socket is refused', () => {
-    const values = unixEnv();
-    delete values.SOCKET_PATH;
+    const values = without(unixEnv(), 'SOCKET_PATH');
     writeEnvFile(values);
     expect(refusal()).toContain('SOCKET_PATH is required when LISTEN_KIND=unix');
   });
@@ -267,8 +267,7 @@ describe('the transport fails closed', () => {
 
 describe('media and state roots', () => {
   test('shared without MEDIA_ROOT is refused', () => {
-    const values = unixEnv();
-    delete values.MEDIA_ROOT;
+    const values = without(unixEnv(), 'MEDIA_ROOT');
     writeEnvFile(values);
     expect(refusal()).toContain('MEDIA_ROOT is required when MEDIA_MODE=shared');
   });
@@ -291,16 +290,13 @@ describe('the grammar', () => {
   });
 
   test('a missing required key is named', () => {
-    const values = unixEnv();
-    delete values.STATE_ROOT;
+    const values = without(unixEnv(), 'STATE_ROOT');
     writeEnvFile(values);
     expect(refusal()).toContain('STATE_ROOT is required');
   });
 
   test.each(['LISTEN_KIND', 'WEB_SERVER', 'MEDIA_MODE'])('a missing enum key %s is "required", not an invalid option', key => {
-    const values = unixEnv();
-    delete values[key];
-    if (key === 'MEDIA_MODE') delete values.MEDIA_ROOT;
+    const values = key === 'MEDIA_MODE' ? without(unixEnv(), key, 'MEDIA_ROOT') : without(unixEnv(), key);
     writeEnvFile(values);
     const message = refusal();
     expect(message).toContain(`${key} is required`);
@@ -353,6 +349,19 @@ describe('the grammar', () => {
     expect(refusal()).toContain('Unknown configuration key(s): LISTEN_PORT (env-file)');
   });
 
+  // C7 S4: `provision apply` rewrites the env file AFTER the new code is installed; until it has, the
+  // file still carries the retired fapolicyd trust keys — the agent must start on it.
+  test('the two RETIRED keys of an earlier provisioner are accepted and ignored; any other foreign key is still refused by name', () => {
+    expect(RETIRED_KEYS).toEqual(['TRUST_RESULT_FILE', 'TRUST_UNIT']);
+    writeEnvFile(unixEnv({ TRUST_UNIT: 'dedalo-pubhost-trust-gate', TRUST_RESULT_FILE: '/etc/dedalo_publication_host/gate/fapolicyd_trust.json' }));
+    const resolved = resolveConfig(sources()) as unknown as Record<string, unknown>;
+    expect(resolved.INSTANCE).toBe('gate');
+    expect(Object.keys(resolved).filter(key => key.startsWith('TRUST_'))).toEqual([]);
+    for (const key of RETIRED_KEYS) expect(KNOWN_KEYS).not.toContain(key);
+    writeEnvFile(unixEnv({ TRUST_UNIT: 'x', TRUST_FILE: '/x' }));
+    expect(refusal()).toContain('Unknown configuration key(s): TRUST_FILE (env-file)');
+  });
+
   test('neither the env-file selector nor the credential directory is a key the file may carry', () => {
     writeEnvFile(unixEnv({ [ENV_FILE_VAR]: '/etc/other.env', [CREDENTIALS_DIR_VAR]: '/run/creds' }));
     const message = refusal();
@@ -393,8 +402,7 @@ describe('the credential law under production', () => {
   });
 
   test('…and when production comes from the ambient NODE_ENV', () => {
-    const values = unixEnv();
-    delete values.NODE_ENV;
+    const values = without(unixEnv(), 'NODE_ENV');
     writeEnvFile(values);
     expect(refusal(sources({ ambient: { NODE_ENV: 'production' } }))).toContain(
       'SERVICE_TOKEN is set in the env file',
@@ -404,9 +412,7 @@ describe('the credential law under production', () => {
 
 describe('the ambient allowlist', () => {
   test('fills only what the file is silent on', () => {
-    const values = unixEnv({ LOG_LEVEL: 'warn' });
-    delete values.NODE_ENV;
-    delete values.SERVICE_TOKEN;
+    const values = without(unixEnv({ LOG_LEVEL: 'warn' }), 'NODE_ENV', 'SERVICE_TOKEN');
     writeEnvFile(values);
     const resolved = resolveConfig(
       sources({ ambient: { NODE_ENV: 'production', LOG_LEVEL: 'debug' }, credentialsDir: writeCredential('SERVICE_TOKEN', TOKEN) }),
@@ -416,9 +422,7 @@ describe('the ambient allowlist', () => {
   });
 
   test('test mode is never ambient: NODE_ENV=test over a file silent on it is REFUSED', () => {
-    const values = unixEnv();
-    delete values.NODE_ENV;
-    delete values.SERVICE_TOKEN;
+    const values = without(unixEnv(), 'NODE_ENV', 'SERVICE_TOKEN');
     writeEnvFile(values);
     const message = refusal(
       sources({ ambient: { NODE_ENV: 'test' }, credentialsDir: writeCredential('SERVICE_TOKEN', TOKEN) }),
@@ -429,9 +433,7 @@ describe('the ambient allowlist', () => {
   test.each(['development', 'staging', 'Production', 'TEST'])(
     'an ambient NODE_ENV=%p that is neither production nor test gets its own refusal',
     value => {
-      const values = unixEnv();
-      delete values.NODE_ENV;
-      delete values.SERVICE_TOKEN;
+      const values = without(unixEnv(), 'NODE_ENV', 'SERVICE_TOKEN');
       writeEnvFile(values);
       const message = refusal(
         sources({ ambient: { NODE_ENV: value }, credentialsDir: writeCredential('SERVICE_TOKEN', TOKEN) }),
@@ -447,9 +449,7 @@ describe('the ambient allowlist', () => {
   });
 
   test('every other ambient variable is ignored — even SERVICE_TOKEN and INSTANCE', () => {
-    const values = unixEnv();
-    delete values.SERVICE_TOKEN;
-    delete values.INSTANCE;
+    const values = without(unixEnv(), 'SERVICE_TOKEN', 'INSTANCE');
     writeEnvFile(values);
     const message = refusal(
       sources({ ambient: { SERVICE_TOKEN: TOKEN, INSTANCE: 'gate', STATE_ROOT: '/elsewhere' } }),
@@ -468,8 +468,7 @@ describe('the credential layer', () => {
   });
 
   test('a secret-free env file resolves with the credential', () => {
-    const values = unixEnv();
-    delete values.SERVICE_TOKEN;
+    const values = without(unixEnv(), 'SERVICE_TOKEN');
     writeEnvFile(values);
     const resolved = resolveConfig(sources({ credentialsDir: writeCredential('SERVICE_TOKEN', TOKEN) }));
     expect(resolved.SERVICE_TOKEN).toBe(TOKEN);

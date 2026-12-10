@@ -29,6 +29,7 @@ import { getLabels } from '../../src/core/labels/catalog.ts';
 import { termByTipo } from '../../src/core/ontology/labels.ts';
 import { resolveElement, rootNodeFor } from '../../src/core/relations/element_node.ts';
 import { ElementNodeRegistry } from '../../src/core/relations/element_registry.ts';
+import type { JudgedConfig } from '../../src/core/relations/request_config/client_config.ts';
 import { runWithRequestLangs } from '../../src/core/resolve/request_lang.ts';
 import { buildStructureContext } from '../../src/core/resolve/structure_context.ts';
 import {
@@ -37,6 +38,7 @@ import {
 	situation,
 } from '../../src/core/test_data/situations/situation.ts';
 import { assertTestDatabase } from '../../src/core/test_data/test_database_marker.ts';
+import { judgedConfig } from '../helpers/judged_config.ts';
 
 const SECTION = 'zzsoc1';
 const CARRIER = 'zzsoc2';
@@ -108,7 +110,7 @@ afterAll(async () => {
 async function stateIn(
 	lang: string,
 	tipo = CARRIER,
-	propertiesOverride?: Record<string, unknown>,
+	propertiesOverride?: JudgedConfig,
 ): Promise<StateMap> {
 	const entry = await runWithRequestLangs({ applicationLang: lang, dataLang: lang }, () =>
 		buildStructureContext({
@@ -176,11 +178,27 @@ describe('state_of_component.msg is resolved, never shipped as a key (T2-SC-1)',
 		expect(lines.some((line) => line.includes(`${CARRIER} state_of_component.orphan`))).toBe(true);
 	});
 
-	test('an RQO properties OVERRIDE cannot ship an unresolved key', async () => {
-		const state = await stateIn('lg-eng', TARGET, {
-			state_of_component: { alternative: { msg: LABEL_KEY, target_component: TARGET } },
-		});
+	test('an RQO properties OVERRIDE of state_of_component is refused at the client-config door (D1)', async () => {
+		// state_of_component is not a presentation key the client may set: the
+		// door refuses it before any builder sees it (it never reaches the wire).
+		const refused = judgedConfig(
+			{ state_of_component: { alternative: { msg: LABEL_KEY, target_component: TARGET } } },
+			{ tipo: TARGET, sectionTipo: SECTION },
+		);
+		await expect(refused).rejects.toMatchObject({ code: 'request.config_override_refused' });
+	});
+
+	test('a JUDGED override (the declared properties, admitted by the door) still ships the resolved text', async () => {
+		// The override branch of buildStructureContext must resolve msg exactly
+		// like the own-config branch: a judged config carrying the raw key is the
+		// one way a key can still reach the builder.
+		const judged = await judgedConfig(
+			{ state_of_component: STATE },
+			{ tipo: CARRIER, sectionTipo: SECTION },
+		);
+		const state = await stateIn('lg-eng', CARRIER, judged);
 		expect(state.alternative?.msg).toBe(await expectedText('lg-eng'));
+		expect(state.alternative?.msg).not.toBe(LABEL_KEY);
 	});
 
 	test('a GOVERNING ddo’s properties cannot ship an unresolved key either', async () => {

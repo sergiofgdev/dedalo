@@ -31,23 +31,32 @@
 import { createHash } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import { parseEnvFile } from '../../env_file';
-import type { InitExec, ProvisionExec, RestoreconTarget } from '../exec_contract';
-import { NOLOGIN_SHELLS, SELINUX_READ_ONLY_BOOLEANS } from '../exec_contract';
+import type { AdminProvisionRequest, InitExec, ProvisionExec, RestoreconTarget } from '../exec_contract';
+import { MARIADB_LOCAL_HOST, NOLOGIN_SHELLS, SELINUX_READ_ONLY_BOOLEANS } from '../exec_contract';
 import type { AgentLayout, HostDeclaration, WebServer } from '../layout';
-import { ABSOLUTE_PATH_PATTERN, canonicalDeclaration, HOME_ROOT_MODE, MODES } from '../layout';
+import { ABSOLUTE_PATH_PATTERN, canonicalDeclaration, dedicatedEngineGroup, HOME_ROOT_MODE, initFapolicydRulesName, MODES } from '../layout';
 import type { LockHandle } from '../lock';
 import type { PathFacts, PinExpectation } from '../plan';
 import type { V1Values, V2Values } from './api_config';
 import { ApiConfigRefused, renderV1Config, renderV2Env, verifyV2RoundTrip } from './api_config';
-import { KEPT_DIR_NAME, RERUN_ENV_NAME, STAGE_DIR_NAME } from './constants';
+import { mariadbNotReached, parseDatabases } from './grants';
+import { parseUnitShow } from './parse/systemd';
+import { shellWord } from './item_rules';
+import { configtestLines } from './web_txn';
+import { restartByHandLine } from './item_text';
+import { KEPT_DIR_NAME, MARIADB_TCP_PORT, MARIADB_UNIT, MARIADB_UNIT_NAMES, RERUN_ENV_NAME, STAGE_DIR_NAME } from './constants';
+import { fapolicydRulesPath, isOurFapolicydRules, RECOMMENDED_RUNTIME_ROOT } from '../fapolicyd_rules';
+import { rootProgramProblem } from '../root_program';
 import { ensureDir, initTempPath, INIT_TEMP_SUFFIX } from './host_io';
+import { processGroupsOf } from './observe';
 import { PAIRING_PACKAGE_MODE } from './pair';
+import { groupHolders, parseGroup, parsePasswd } from './parse/accounts';
 import { packageHeaderProblem } from '../pairing_package';
 import type { Journal } from './journal';
 import { JournalFormatError } from './journal_format';
 import type { TreeReader, TreeWriter } from './tree_copy';
 import { commitTree, installTree, newPathOf, prevPathOf, restoreTree, treeDigest } from './tree_copy';
-import type { InitAction, InitIo, Item, JournalRecord, PairInvocation, SelinuxMode } from './types';
+import type { GroupRow, InitAction, InitIo, Item, JournalRecord, PairInvocation, SelinuxMode } from './types';
 
 /* ── the ports (other packages' modules, wired at integration) ───────────────────────── */
 
@@ -77,6 +86,8 @@ export interface TxnResult {
   readonly outcome: 'done' | 'rolled_back' | 'failed';
   /** One of OUR sentences (never file content). */
   readonly reason?: string;
+  /** The web server's own configtest lines when it refused (web_txn.ts configtestLines): shown, never journaled. */
+  readonly configtestSaid?: readonly string[];
   readonly exit1?: number;
   readonly exit2?: number;
   readonly modsEnabled?: readonly string[];
@@ -160,7 +171,12 @@ export interface ActContext {
   /** The OS row's package family: a2enmod/a2dismod are Debian-only. */
   readonly family: 'debian' | 'el';
   /** Typed BEFORE the first begin (spec §1.2 TTY); absent = nothing typed (no TTY, or aborted). */
-  readonly secrets: { readonly v2?: V2Values; readonly v1?: V1Values };
+  readonly secrets: {
+    readonly v2?: V2Values;
+    readonly v1?: V1Values;
+    /** What init creates in MariaDB itself before it writes the files (api_ask.ts ApiTyped.provision); absent on the by-hand path. */
+    readonly provision?: AdminProvisionRequest;
+  };
   /** Who "root" is for what act creates (0:0 in production; a scratch gate's own ids). */
   readonly root?: { readonly uid: number; readonly gid: number };
   readonly ports: ActPorts;
@@ -176,6 +192,16 @@ export interface ActOutcome {
   readonly status: ActStatus;
   /** One line. Never a secret, never file content. */
   readonly detail: string;
+  /** What the program that refused printed (the web server's configtest), shown under the line as it said it. */
+  readonly said?: readonly string[];
+  /** What only the operator can do so that this step goes through (C11 S1#5): listed under "needs your action". */
+  readonly yours?: OperatorAction;
+}
+
+/** Something only the operator can do, with its commands (a failed step's remedy). */
+export interface OperatorAction {
+  readonly title: string;
+  readonly commands: readonly string[];
 }
 
 export interface ActReport {
@@ -183,8 +209,13 @@ export interface ActReport {
   /** 0 ok, 3 refused, 4 failed (cli.ts EXIT). */
   readonly exit: 0 | 3 | 4;
   readonly outcomes: readonly ActOutcome[];
-  /** Commands the operator may run to undo what stayed changed (home.root, booleans), printed under "still to do". */
-  readonly stillToDo: readonly string[];
+  /**
+   * Commands that UNDO what a run that then failed left changed (home.root, booleans) — for an
+   * operator who abandons the install, never steps of it: a re-run keeps those changes and goes on
+   * (C8 campaign S4 F3: printed under "still to do", they read as steps, and running them undid two
+   * decisions just taken). run.ts prints them under their own heading.
+   */
+  readonly undoIfAbandoned: readonly string[];
 }
 
 const EXIT_OK = 0;
@@ -204,12 +235,17 @@ class StepError extends Error {
   readonly refused: boolean;
   readonly detail: Readonly<Record<string, unknown>>;
   readonly rolledBack: boolean;
-  constructor(message: string, options: { refused?: boolean; detail?: Record<string, unknown>; rolledBack?: boolean } = {}) {
+  /** Lines a program printed that the operator must see (a web server's configtest error): shown under the outcome, never journaled. */
+  readonly said: readonly string[];
+  readonly yours: OperatorAction | null;
+  constructor(message: string, options: { refused?: boolean; detail?: Record<string, unknown>; rolledBack?: boolean; said?: readonly string[]; yours?: OperatorAction } = {}) {
     super(message);
     this.name = 'StepError';
     this.refused = options.refused ?? false;
     this.detail = options.detail ?? {};
     this.rolledBack = options.rolledBack ?? false;
+    this.said = options.said ?? [];
+    this.yours = options.yours ?? null;
   }
 }
 
@@ -217,6 +253,8 @@ interface StepDone {
   readonly outcome: 'done' | 'noop';
   readonly detail?: Readonly<Record<string, unknown>>;
   readonly line?: string;
+  /** What this step created, each with the command that takes it back (oldest first; printed newest first). */
+  readonly undo?: readonly string[];
 }
 
 function sha256(bytes: Uint8Array | string): string {
@@ -271,6 +309,132 @@ function createAccount(
   throw new StepError(`${kind === 'group' ? 'groupadd' : 'useradd'} ${name} exited ${result.code}: ${firstLine(result.stderr) || firstLine(result.stdout) || 'no output'}`, {
     detail: { name, exit: result.code },
   });
+}
+
+/* ── the agent's socket group on one machine (owner decision 2026-11-29) ───────────── */
+
+/** `getent group <name>`: its row, or null when absent. */
+function groupRow(ctx: ActContext, name: string): GroupRow | null {
+  const result = ctx.exec.groupLookup(name);
+  if (!lookup(result, 'group', name)) return null;
+  return parseGroup(result.stdout)[0] ?? null;
+}
+
+/** Everybody who holds `group` now (re-observed), or null when it does not exist. */
+function holdersNow(ctx: ActContext, group: string): { readonly gid: number; readonly holders: readonly string[] } | null {
+  const row = groupRow(ctx, group);
+  if (row === null) return null;
+  const passwd = ctx.exec.passwdDb();
+  if (passwd.code !== 0) throw new StepError(`getent passwd exited ${passwd.code}: cannot tell who is in '${group}'`);
+  return { gid: row.gid, holders: groupHolders(group, parsePasswd(passwd.stdout), [row]) ?? [] };
+}
+
+/** `getent passwd` holds `user` now (re-observed). */
+function accountExists(ctx: ActContext, user: string): boolean {
+  const passwd = ctx.exec.passwdDb();
+  if (passwd.code !== 0) throw new StepError(`getent passwd exited ${passwd.code}: cannot tell whether ${user} exists`);
+  return parsePasswd(passwd.stdout).some(row => row.name === user);
+}
+
+function mustSucceed(result: { code: number; stderr: string; stdout: string }, what: string, detail: Record<string, unknown>): void {
+  if (result.code === 0) return;
+  throw new StepError(`${what} exited ${result.code}: ${firstLine(result.stderr) || firstLine(result.stdout) || 'no output'}`, { detail: { ...detail, exit: result.code } });
+}
+
+/** The running main process of `unit` holds gid `gid`; null when no process of it can be read. */
+function processHolds(ctx: ActContext, unit: string, gid: number): boolean | null {
+  const mainPid = /^MainPID=(.*)$/m.exec(ctx.exec.unitShow(unit).stdout)?.[1];
+  const held = processGroupsOf(ctx.io, mainPid);
+  return held === null ? null : held.includes(gid);
+}
+
+/**
+ * After a restart: the new main process holds the group (or cannot be read). Polled: systemd
+ * reports the unit active while its main process is still the forked child that has not taken
+ * the account yet (Type=simple: root, no groups, for some milliseconds) — one early read would
+ * call a restart that worked a failure.
+ */
+function holdsAfterRestart(ctx: ActContext, unit: string, gid: number): boolean {
+  for (let attempt = 0; attempt < ACTIVE_POLL.tries; attempt += 1) {
+    if (processHolds(ctx, unit, gid) !== false) return true;
+    if (attempt < ACTIVE_POLL.tries - 1) ctx.sleepSync(ACTIVE_POLL.intervalMs);
+  }
+  return false;
+}
+
+/**
+ * Restart the work system so that the RUNNING Dédalo has the group — only when it runs and does
+ * not have it. What happened, in the operator's words.
+ */
+function restartForGroup(ctx: ActContext, action: Extract<InitAction, { kind: 'engine_group' }>, gid: number): { readonly restarted: boolean; readonly line: string } {
+  const unit = action.unit;
+  const byHand = restartByHandLine(action.user, action.group);
+  if (unit === null) return { restarted: false, line: byHand };
+  if (!ctx.exec.unitState(unit).active) return { restarted: false, line: `${unit} is not running: it has the group when it is next started (systemctl start ${unit})` };
+  if (processHolds(ctx, unit, gid) === true) return { restarted: false, line: `${unit} already runs with the group` };
+  mustSucceed(ctx.exec.restartWorkUnit(unit), `systemctl restart ${unit}`, { unit });
+  if (!pollActive(ctx, unit)) throw new StepError(`${unit} is not active after its restart; see journalctl -u ${unit} --since -2min -o cat`, { detail: { unit } });
+  if (!holdsAfterRestart(ctx, unit, gid)) {
+    throw new StepError(`${unit} was restarted and still runs without the group '${action.group}': check User= and Group= in its service file (systemctl cat ${unit})`, { detail: { unit } });
+  }
+  return { restarted: true, line: `restarted ${unit}` };
+}
+
+/**
+ * Create the dedicated group when it is absent, add the ONE account, restart Dédalo. Re-observed
+ * first: a group somebody else already holds is refused, by name, and NOTHING is changed — a
+ * member is never removed, and no other account or group is touched (the exec doors admit only
+ * `<account>_pubagent` and only that account into it).
+ */
+function engineGroupStep(ctx: ActContext, action: Extract<InitAction, { kind: 'engine_group' }>): StepDone {
+  const { group, user } = action;
+  if (action.installAccounts.includes(user)) {
+    throw new StepError(`${user} is one of the accounts of this install (${action.installAccounts.join(', ')}): init never puts it in the group that may reach the agent, and nothing was changed`, {
+      refused: true,
+      detail: { group, user },
+    });
+  }
+  const before = holdersNow(ctx, group);
+  const others = (before?.holders ?? []).filter(name => name !== user);
+  if (others.length > 0) {
+    throw new StepError(
+      `the group '${group}' is also held by ${others.map(name => `'${name}'`).join(', ')}: init never takes an account out of a group, and nothing was changed. Take ${others.length === 1 ? 'it' : 'them'} out yourself (gpasswd -d <account> ${group}), then run init again`,
+      { refused: true, detail: { group, others } },
+    );
+  }
+  const created = before === null;
+  const joins = before === null || !before.holders.includes(user);
+  // Before anything changes: init creates and fills ONLY the account's own dedicated group (the
+  // doors hold the same rule; a half-done change — the group created, the join refused — never starts).
+  if (joins && dedicatedEngineGroup(user) !== group) {
+    throw new StepError(`init creates and fills only a group it keeps for one account (${dedicatedEngineGroup(user) ?? 'none for this account'}), never '${group}': nothing was changed`, {
+      refused: true,
+      detail: { group, user },
+    });
+  }
+  // The account must exist BEFORE the group is created: a usermod that then fails on a missing
+  // account would leave the group half-done (created, holding nobody).
+  if (joins && !accountExists(ctx, user)) {
+    throw new StepError(`the account ${user} does not exist on this server (getent passwd ${user}): nothing was changed. Name the account that runs Dédalo in the draft, then run init again`, {
+      refused: true,
+      detail: { group, user },
+    });
+  }
+  if (created) mustSucceed(ctx.exec.engineGroupCreate(group), `groupadd ${group}`, { group });
+  const joined = joins;
+  if (joined) mustSucceed(ctx.exec.engineGroupJoin(group, user, action.installAccounts), `usermod -aG ${group} ${user}`, { group, user });
+  const after = created || joined ? holdersNow(ctx, group) : before;
+  if (after === null || after.holders.length !== 1 || after.holders[0] !== user) {
+    throw new StepError(`'${group}' does not hold ${user} alone after the change (getent group ${group})`, { detail: { group, user } });
+  }
+  const restart = restartForGroup(ctx, action, after.gid);
+  const did = [...(created ? [`created ${group}`] : []), ...(joined ? [`added ${user} to it (no other account)`] : []), restart.line];
+  const changed = created || joined || restart.restarted;
+  return {
+    outcome: changed ? 'done' : 'noop',
+    detail: { group, user, created, joined, restarted: restart.restarted, ...(action.unit === null ? {} : { unit: action.unit }) },
+    ...(changed || action.unit === null ? { line: did.join('; ') } : {}),
+  };
 }
 
 /* ── paths (§5.2) ─────────────────────────────────────────────────────────────────── */
@@ -428,20 +592,32 @@ function fcontextRelocate(ctx: ActContext, action: Extract<InitAction, { kind: '
 
 /* ── Bun and code (§5.4, §5.5) ────────────────────────────────────────────────────── */
 
-function bunVersionOf(ctx: ActContext, bin: string): string | null {
-  if (ctx.lstat(bin)?.type !== 'file') return null;
+/**
+ * The version the Bun at `bin` answers, asked ONLY of a program that is root's alone
+ * (root_program.ts, RCX-112): this step is root, and `--version` runs the file. A `bin` an
+ * account owns, or under a directory an account can write or swap, is never run — `problem`
+ * says why, and the version stays unknown.
+ */
+function bunVersionOf(ctx: ActContext, bin: string): { readonly version: string | null; readonly problem: string | null } {
+  if (ctx.lstat(bin) === null) return { version: null, problem: null };
+  const problem = rootProgramProblem(bin, ctx.lstat);
+  if (problem !== null) return { version: null, problem };
   const result = ctx.exec.bunVersion(bin);
-  return result.code === 0 ? result.stdout.trim().replace(/^v/, '') : null;
+  return { version: result.code === 0 ? result.stdout.trim().replace(/^v/, '') : null, problem: null };
 }
 
 function bunInstall(ctx: ActContext, action: Extract<InitAction, { kind: 'bun_install' }>): StepDone {
   const detail = { archive: action.archive, asset: action.asset, pin: action.pin, path: action.target };
-  if (bunVersionOf(ctx, action.target) === action.pin) return { outcome: 'noop', detail };
+  // Not root's alone = not run, so not "already at the pin": the install judges the chain and replaces the file.
+  if (bunVersionOf(ctx, action.target).version === action.pin) return { outcome: 'noop', detail };
   const result = ctx.ports.installBun(action);
   if (result.outcome === 'refused') throw new StepError(result.reason ?? 'the Bun archive was refused', { refused: true, detail });
   if (result.outcome === 'failed') throw new StepError(result.reason ?? 'the Bun install failed', { detail });
-  const version = bunVersionOf(ctx, action.target);
-  if (version !== action.pin) throw new StepError(`'${action.target}' --version is ${version ?? 'unreadable'}, not the pin ${action.pin}`, { detail });
+  const after = bunVersionOf(ctx, action.target);
+  if (after.problem !== null) {
+    throw new StepError(`'${action.target}' was not run to check its version: ${after.problem}. Root runs bun_bin only from a root-owned chain: declare a bun_bin under one (for example ${RECOMMENDED_RUNTIME_ROOT}/${action.pin}/bun) and run init again`, { refused: true, detail });
+  }
+  if (after.version !== action.pin) throw new StepError(`'${action.target}' --version is ${after.version ?? 'unreadable'}, not the pin ${action.pin}`, { detail });
   return { outcome: 'done', detail };
 }
 
@@ -542,7 +718,179 @@ function apiConfig(ctx: ActContext, action: Extract<InitAction, { kind: 'v2_env'
   }
   const mode = action.kind === 'v2_env' ? MODES.v2Env.mode : MODES.v1Config.mode;
   ctx.io.writeBytesAtomic(action.path, bytes, mode, uid, gid, sharedPin(ctx, action.path));
-  return { outcome: 'done', detail: secretMeta(ctx, action.path) };
+  // Written only where none was (above): taking it back is removing it.
+  return { outcome: 'done', detail: secretMeta(ctx, action.path), undo: [`rm -f -- ${shellWord(action.path) ?? action.path}`] };
+}
+
+/* ── the databases and the APIs' account (owner decision 2026-11-30) ────────────────── */
+
+/** What the step did to the account, as the journal names it. */
+const ACCOUNT_OUTCOMES = Object.freeze({ create: 'created', reset: 'password_set', keep: 'kept' } as const);
+
+/** The NAMES the journal holds of what was settled: the account and the databases — never a password, never a statement. */
+function accountNames(plan: AdminProvisionRequest | undefined): { user: string; databases: string[] } {
+  return plan === undefined ? { user: '-', databases: [] } : { user: plan.user, databases: [...plan.databases] };
+}
+
+/** Does MariaDB let `user` in through the socket with this password? (`SHOW GRANTS` as the account: the door of the last screen.) */
+function accountAnswers(ctx: ActContext, plan: AdminProvisionRequest, password: string): boolean {
+  return accountProof(ctx, plan, password).code === 0;
+}
+
+/** `SHOW GRANTS` as the account, through the socket file: the door's whole answer. */
+function accountProof(ctx: ActContext, plan: AdminProvisionRequest, password: string): { readonly code: number; readonly stderr: string } {
+  return ctx.exec.mariadbShowGrants({ socket: plan.socket, host: MARIADB_LOCAL_HOST, port: String(MARIADB_TCP_PORT), user: plan.user, password });
+}
+
+/** The unit of this server's MariaDB as systemd knows it (the first of its names that is loaded), else the package's own name. */
+function mariadbUnitHere(ctx: ActContext): string {
+  return mariadbUnitOn(ctx.exec);
+}
+
+/** The MariaDB unit systemd has on this server, under any of its names; MARIADB_UNIT when none answers. */
+export function mariadbUnitOn(exec: Pick<ActContext['exec'], 'unitShow'>): string {
+  for (const name of MARIADB_UNIT_NAMES) {
+    try {
+      const load = parseUnitShow(exec.unitShow(name).stdout).get('LoadState');
+      if (load !== undefined && load !== 'not-found') return name;
+    } catch {
+      // no answer for that name: the next one
+    }
+  }
+  return MARIADB_UNIT;
+}
+
+/**
+ * MariaDB was NOT REACHED (grants.ts MARIADB_NOT_REACHED — C9 campaign S2 F2: a stopped MariaDB,
+ * ERROR 2002, was reported as "MariaDB refused it", and the next run recommended creating the
+ * account by hand). Nothing was sent, nothing refused: the sentence names the socket file, the
+ * unit to start, and that the next run tries again by itself. The journaled sentence quotes the
+ * error number: run.ts lastAccountRefusal never reads it as a refusal (grants.ts mariadbNotReached).
+ */
+function notRunning(ctx: ActContext, plan: AdminProvisionRequest, stderr: string, detail: Record<string, unknown>): StepError {
+  const error = /\bERROR (\d{4})\b/.exec(stderr)?.[1] ?? '';
+  const unit = mariadbUnitHere(ctx);
+  return new StepError(
+    `MariaDB is not running: it did not answer through its socket file ${plan.socket} (ERROR ${error}), so nothing was sent to it and the API configuration was not written. Start it — systemctl start ${unit} — then run init again: it tries again by itself, asking nothing`,
+    { detail: { ...detail, unit }, yours: { title: 'start MariaDB: it is installed and not running', commands: [`systemctl start ${unit}`] } },
+  );
+}
+
+/** What was settled is what the plan showed and the operator confirmed: the socket, what is done to the account, its name and its host parts. */
+function asPlanned(plan: AdminProvisionRequest, action: Extract<InitAction, { kind: 'mariadb_account' }>): boolean {
+  const same = plan.socket === action.socket && plan.account === action.account && plan.user === action.user;
+  return same && plan.hosts.join(' ') === action.hosts.join(' ');
+}
+
+/** The password typed for an account that keeps its own: the one about to be written into the API files. */
+function typedPassword(ctx: ActContext): string | undefined {
+  return ctx.secrets.v2?.password ?? ctx.secrets.v1?.password;
+}
+
+/**
+ * What the conversation settled for this step, held to what the plan showed: the request for the
+ * door, and the password the account is then proved with (the generated one, or the one typed
+ * for an account that keeps its own). A refusal when nothing was settled, or something else was.
+ */
+function settledAccount(ctx: ActContext, action: Extract<InitAction, { kind: 'mariadb_account' }>): { plan: AdminProvisionRequest; password: string } {
+  const plan = ctx.secrets.provision;
+  if (plan === undefined) {
+    throw new StepError('the MariaDB account was not settled before the first change (this step needs the answers given on a terminal)', { refused: true });
+  }
+  const detail = accountNames(plan);
+  if (!asPlanned(plan, action)) {
+    throw new StepError('what was settled for the MariaDB account is not what the plan showed; nothing was sent to MariaDB', { refused: true, detail });
+  }
+  const password = plan.password ?? typedPassword(ctx);
+  if (password === undefined) throw new StepError(`no password was given for the MariaDB account ${plan.user}`, { refused: true, detail });
+  return { plan, password };
+}
+
+/** Why the door did not do it, by what it may say: no client, no answer in time, or MariaDB's error number and line — never its text. */
+function provisionRefusal(result: { readonly code: number; readonly stderr: string }): string {
+  if (result.code === 127) return 'this server has no MariaDB command-line client';
+  if (result.code === 124) return 'MariaDB did not answer in time';
+  return result.stderr === '' ? `the MariaDB client ended with exit ${result.code}` : `MariaDB answered ${result.stderr}`;
+}
+
+/**
+ * `api_config.database_account`: init creates in MariaDB what the API configuration files are
+ * about to name — each missing database, the read-only account, SELECT on those databases — then
+ * PROVES the account by connecting as it, before any file is written. Nothing here journals,
+ * prints or returns a password: the detail holds the account's and the databases' NAMES.
+ *   - `keep`: the typed password is checked FIRST; a wrong one changes nothing.
+ *   - a refusal by MariaDB is reported by its error number alone (the client's own text may
+ *     repeat the statement it was running).
+ */
+function mariadbAccount(ctx: ActContext, action: Extract<InitAction, { kind: 'mariadb_account' }>): StepDone {
+  const { plan, password } = settledAccount(ctx, action);
+  const detail = accountNames(plan);
+  const kept = plan.account === 'keep';
+  if (kept) {
+    const proved = accountProof(ctx, plan, password);
+    if (proved.code !== 0 && mariadbNotReached(proved.stderr)) throw notRunning(ctx, plan, proved.stderr, detail);
+    if (proved.code !== 0) {
+      throw new StepError(`MariaDB does not let ${plan.user} in with the password you typed; nothing was changed. Run init again and type it once more, or choose a new password for the account`, { refused: true, detail });
+    }
+  }
+  const before = databasesNow(ctx, plan.socket);
+  const result = ctx.exec.mariadbAdminProvision(plan);
+  if (result.code !== 0 && mariadbNotReached(result.stderr)) throw notRunning(ctx, plan, result.stderr, detail);
+  if (result.code !== 0) {
+    // The sentence is journaled: the next run reads what MariaDB answered from it (run.ts lastAccountRefusal) and offers the by-hand way first.
+    throw new StepError(`init could not create the databases and the account ${plan.user} in MariaDB: ${provisionRefusal(result)}. The API configuration was not written. Run init again: it offers to go on by hand`, { detail: { ...detail, exit: result.code } });
+  }
+  if (!accountAnswers(ctx, plan, password)) {
+    throw new StepError(`MariaDB took the statements but does not let ${plan.user} in with the password init ${kept ? 'was given' : 'gave it'}; the API configuration was not written. Run init again`, { detail });
+  }
+  return { outcome: 'done', detail: { ...detail, outcome: ACCOUNT_OUTCOMES[plan.account] }, line: accountDoneLine(plan, before), undo: accountUndo(plan, before) };
+}
+
+/**
+ * What the step created in MariaDB, each with the statement that takes it back (C11 S1#1: a run that
+ * created the database and the account, then stopped, listed no undo): a database that was absent
+ * before (empty when created), an account created now. A kept or re-passworded account, a database
+ * found, or a before-state unknown take nothing back: never a DROP of what init did not create.
+ * The names passed the value grammar (api_config.ts checkValue) before any statement was built.
+ */
+export function accountUndo(plan: Pick<AdminProvisionRequest, 'socket' | 'databases' | 'user' | 'hosts' | 'account'>, before: readonly string[] | null): string[] {
+  // A statement with quotes of its own goes in double quotes: the names are grammar-checked (no $, `, " or \).
+  const quoted = (statement: string) => (statement.includes("'") && !/[$`"\\]/.test(statement) ? `"${statement}"` : (shellWord(statement) ?? statement));
+  const sql = (statement: string) => `mariadb --socket=${shellWord(plan.socket) ?? plan.socket} -e ${quoted(statement)}`;
+  const created = before === null ? [] : plan.databases.filter(name => !before.includes(name));
+  return [
+    ...created.map(name => sql(`DROP DATABASE \`${name}\``)),
+    ...(plan.account === 'create' ? plan.hosts.map(host => sql(`DROP USER '${plan.user}'@'${host}'`)) : []),
+  ];
+}
+
+/** The databases MariaDB holds now, as its administrator sees them; null when it did not answer (the line then says less, never more). */
+function databasesNow(ctx: ActContext, socket: string): readonly string[] | null {
+  try {
+    const answer = ctx.exec.mariadbAdminDatabases(socket);
+    return answer.code === 0 ? parseDatabases(answer.stdout) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * What the step did, by NAME (C8 S1 F3 / S2 F6 / S3 F5: `[done] …: done` named nothing): the
+ * databases it created (those absent before it ran) and the ones it found, the account and what
+ * it may read. Before-state unknown: the databases are named as "created where missing".
+ */
+export function accountDoneLine(plan: Pick<AdminProvisionRequest, 'databases' | 'user' | 'hosts' | 'account'>, before: readonly string[] | null): string {
+  const names = (list: readonly string[]) => list.join(', ');
+  const created = before === null ? [] : plan.databases.filter(name => !before.includes(name));
+  const found = before === null ? [] : plan.databases.filter(name => before.includes(name));
+  const databases = [
+    ...(before === null ? [`database ${names(plan.databases)} created where it was missing`] : []),
+    ...(created.length > 0 ? [`created the empty database ${names(created)}`] : []),
+    ...(found.length > 0 ? [`database ${names(found)} already there, left as it is`] : []),
+  ];
+  const account = `${plan.user}@${names(plan.hosts)}`;
+  const did = { create: `created the MariaDB account ${account}`, reset: `gave the MariaDB account ${account} a new password`, keep: `kept the MariaDB account ${account} and its password` }[plan.account];
+  return `${[...databases, did].join('; ')} — it can only read: SELECT on ${names(plan.databases)}`;
 }
 
 /* ── the web server (§5.9 modules, §5.10 operator files) ──────────────────────────── */
@@ -552,13 +900,26 @@ function apiConfig(ctx: ActContext, action: Extract<InitAction, { kind: 'v2_env'
  * configtest `undo()` runs and configtest is repeated; on an inactive master after the reload
  * `undo()` runs, then configtest and restart (the EL AVC case, spec §5.9).
  */
-function configtestAndReload(ctx: ActContext, undo: () => void): { outcome: 'done' | 'rolled_back'; reason?: string; exit1?: number; exit2?: number } {
+function configtestAndReload(ctx: ActContext, undo: () => void): { outcome: 'done' | 'rolled_back'; reason?: string; said?: readonly string[]; exit1?: number; exit2?: number } {
   const server = ctx.layout.web.server;
   const first = ctx.exec.webConfigtest(ctx.layout.web.configtestBin, server);
   if (first.code !== 0) {
     undo();
     const second = ctx.exec.webConfigtest(ctx.layout.web.configtestBin, server);
-    return { outcome: 'rolled_back', reason: `configtest failed (exit ${first.code}); restored, configtest again exit ${second.code}`, exit1: first.code, exit2: second.code };
+    // Failing again without init's change: the error is in a file init does not manage (C11 S1#1:
+    // "configtest failed (exit 1); restored, configtest again exit 1" said no cause). As the vhost
+    // transaction says it (web_txn.ts, C9 S4 F6), with the configtest's own words under the line.
+    const cause =
+      second.code === 0
+        ? 'it fails with this change and passes without it'
+        : 'the configuration was already broken before this change: it fails without it too, so the error below is not in what init changed — fix it, then run init again';
+    return {
+      outcome: 'rolled_back',
+      reason: `the web server's configtest failed (exit ${first.code}); init's change was put back (configtest after that: exit ${second.code}); nothing was reloaded: ${cause}`,
+      said: configtestLines(first),
+      exit1: first.code,
+      exit2: second.code,
+    };
   }
   const reload = ctx.exec.reloadUnit(ctx.layout.web.unit);
   if (reload.code === 0 && pollActive(ctx, ctx.layout.web.unit)) return { outcome: 'done' };
@@ -586,7 +947,7 @@ function apacheModules(ctx: ActContext, action: Extract<InitAction, { kind: 'apa
       ctx.exec.disableApacheModules(action.mods);
     });
     if (result.outcome === 'rolled_back') {
-      throw new StepError(result.reason as string, { rolledBack: true, detail: { mods: action.mods, exit1: result.exit1 ?? 0, exit2: result.exit2 ?? 0 } });
+      throw new StepError(result.reason as string, { rolledBack: true, said: result.said ?? [], detail: { mods: action.mods, exit1: result.exit1 ?? 0, exit2: result.exit2 ?? 0 } });
     }
     return { outcome: 'done', detail: { mods: action.mods, modsEnabled: action.mods } };
   } finally {
@@ -620,11 +981,16 @@ function webIncludePath(ctx: ActContext, server: WebServer): string {
 function vhostAfter(ctx: ActContext, action: Extract<InitAction, { kind: 'vhost_reference' | 'vhost_manual_removal' }>, text: string): string {
   if (action.kind === 'vhost_manual_removal') return ctx.ports.webEdit.removeManualLines(text, action.lines);
   const include = webIncludePath(ctx, action.server);
+  // The guide's hand-written lines go FIRST, in the same transaction: their discovery line
+  // numbers then shift every opener below them by exactly what fell above it.
+  const removed = action.removeLines ?? [];
+  let after = removed.length === 0 ? text : ctx.ports.webEdit.removeManualLines(text, removed);
   // The site's address-family twins in this file (compare siteFiles) are inserted in the same
   // edit, BOTTOM-UP: an insertion shifts only the lines below it, so every opener line still
   // names its opener when its turn comes. Each insertion is idempotent per opener.
-  const openers = [...new Set([action.line, ...(action.alsoLines ?? [])])].sort((x, y) => y - x);
-  let after = text;
+  const openers = [...new Set([action.line, ...(action.alsoLines ?? [])])]
+    .map(line => line - removed.filter(entry => entry < line).length)
+    .sort((x, y) => y - x);
   for (const line of openers) {
     after =
       action.server === 'apache'
@@ -667,6 +1033,11 @@ function beginDetail(ctx: ActContext, action: InitAction): Record<string, unknow
       return { instance: action.instance };
     case 'unit_restart':
       return { units: action.units };
+    case 'engine_group':
+      return { group: action.group, user: action.user, ...(action.unit === null ? {} : { unit: action.unit }) };
+    case 'mariadb_account':
+      // The names only: the account and the databases (never the password, never a statement).
+      return { user: action.user, databases: accountNames(ctx.secrets.provision).databases, outcome: action.account };
     case 'v2_env':
     case 'v1_config':
       return { path: action.path, exists: ctx.lstat(action.path) !== null, temps: [initTempPath(action.path)] };
@@ -729,6 +1100,7 @@ function settleTxn(result: TxnResult, detail: Record<string, unknown>): StepDone
   throw new StepError(result.reason ?? `the transaction ${result.outcome === 'rolled_back' ? 'was rolled back' : 'failed'}`, {
     rolledBack: result.outcome === 'rolled_back',
     detail: terms,
+    ...(result.configtestSaid === undefined ? {} : { said: result.configtestSaid }),
   });
 }
 
@@ -762,6 +1134,11 @@ function mapSeed(ctx: ActContext, item: Item, action: Extract<InitAction, { kind
   return settleTxn(ctx.ports.seedNginxMap(request), { target: request.target });
 }
 
+/** rerun.env's two lines (install.sh reads them on a re-run); ONE spelling, read by run.ts to know it is already written. */
+export function rerunEnvText(layout: Pick<AgentLayout, 'bunBin' | 'agentDir'>): string {
+  return `BUN=${layout.bunBin}\nAGENT=${layout.agentDir}\n`;
+}
+
 function keepRef(ctx: ActContext, action: Extract<InitAction, { kind: 'keep_ref' }>): StepDone {
   const { uid, gid } = rootIds(ctx);
   const kept = join(ctx.initDir, KEPT_DIR_NAME);
@@ -775,8 +1152,7 @@ function keepRef(ctx: ActContext, action: Extract<InitAction, { kind: 'keep_ref'
   for (const [key, value] of [['BUN', ctx.layout.bunBin], ['AGENT', ctx.layout.agentDir]] as const) {
     if (!RERUN_PATH_PATTERN.test(value)) throw new StepError(`rerun.env ${key} '${value}' is outside ${RERUN_PATH_PATTERN.source}`, { refused: true });
   }
-  const rerun = `BUN=${ctx.layout.bunBin}\nAGENT=${ctx.layout.agentDir}\n`;
-  ctx.io.writeBytesAtomic(join(ctx.initDir, RERUN_ENV_NAME), new TextEncoder().encode(rerun), 0o600, uid, gid);
+  ctx.io.writeBytesAtomic(join(ctx.initDir, RERUN_ENV_NAME), new TextEncoder().encode(rerunEnvText(ctx.layout)), 0o600, uid, gid);
   return { outcome: 'done', detail: { files: names, path: join(ctx.initDir, RERUN_ENV_NAME) } };
 }
 
@@ -785,14 +1161,27 @@ function fromPort(result: PortResult, what: string): StepDone {
   throw new StepError(result.reason ?? `${what} ${result.outcome}`, { refused: result.outcome === 'refused' });
 }
 
+/** A step that names what it created (StepDone.undo): kept for a run that does not finish. */
+function withUndo(state: RunState, done: StepDone): StepDone {
+  if (done.outcome === 'done') for (const line of done.undo ?? []) state.undo.push(line);
+  return done;
+}
+
+/** A step that created something: its undo line, kept for a run that does not finish (printed newest first). */
+function undoneBy(state: RunState, done: StepDone, undo: string): StepDone {
+  if (done.outcome === 'done') state.undo.push(undo);
+  return done;
+}
+
 function step(ctx: ActContext, item: Item, action: InitAction, state: RunState): StepDone {
   switch (action.kind) {
     case 'group_add':
-      return createAccount(ctx, 'group', action.name, () => ctx.exec.groupAdd(action.name));
+      return undoneBy(state, createAccount(ctx, 'group', action.name, () => ctx.exec.groupAdd(action.name)), `groupdel ${action.name}`);
     case 'user_add_own':
-      return createAccount(ctx, 'user', action.name, () => ctx.exec.userAddOwnGroup(action.name, nologinShell(ctx)));
+      // userdel removes the account's own group with it (the group useradd --user-group made).
+      return undoneBy(state, createAccount(ctx, 'user', action.name, () => ctx.exec.userAddOwnGroup(action.name, nologinShell(ctx))), `userdel ${action.name}`);
     case 'user_add_in':
-      return createAccount(ctx, 'user', action.name, () => ctx.exec.userAddInGroup(action.name, action.group, nologinShell(ctx)));
+      return undoneBy(state, createAccount(ctx, 'user', action.name, () => ctx.exec.userAddInGroup(action.name, action.group, nologinShell(ctx))), `userdel ${action.name}`);
     case 'path_meta': {
       const done = pathMeta(ctx, item, action);
       if (done.outcome === 'done') {
@@ -835,9 +1224,18 @@ function step(ctx: ActContext, item: Item, action: InitAction, state: RunState):
       commitTrees(ctx, state);
       return done;
     }
+    case 'engine_group': {
+      const done = engineGroupStep(ctx, action);
+      // Pushed oldest first (printed reversed): the member leaves before the group goes.
+      if (done.detail?.created === true) state.undo.push(`groupdel ${action.group}`);
+      if (done.detail?.joined === true) state.undo.push(`gpasswd -d ${action.user} ${action.group}`);
+      return done;
+    }
+    case 'mariadb_account':
+      return withUndo(state, mariadbAccount(ctx, action));
     case 'v2_env':
     case 'v1_config':
-      return apiConfig(ctx, action);
+      return withUndo(state, apiConfig(ctx, action));
     case 'apache_modules':
       return apacheModules(ctx, action);
     case 'vhost_reference':
@@ -848,11 +1246,11 @@ function step(ctx: ActContext, item: Item, action: InitAction, state: RunState):
     case 'keep_ref':
       return keepRef(ctx, action);
     case 'verify_agent':
-      return fromPort(ctx.ports.verifyAgent(), 'the agent check (B4)');
+      return fromPort(ctx.ports.verifyAgent(), 'the agent check');
     case 'pair':
-      return fromPort(ctx.ports.pair(action.invocation), 'pairing (B5)');
+      return fromPort(ctx.ports.pair(action.invocation), 'pairing');
     case 'pair_package':
-      return fromPort(ctx.ports.pairPackage(action), 'the sealed pairing package (B5)');
+      return fromPort(ctx.ports.pairPackage(action), 'the sealed pairing package');
     case 'pair_package_remove':
       return removePairingPackage(ctx, action);
     default: {
@@ -919,7 +1317,7 @@ export function executeItems(items: readonly Item[], ctx: ActContext): ActReport
       ok: false,
       exit: EXIT_REFUSED,
       outcomes: unresolved.map(item => ({ item: item.id, status: 'refused', detail: 'still needs your decision — nothing was done' })),
-      stillToDo: [],
+      undoIfAbandoned: [],
     };
   }
   const outcomes: ActOutcome[] = [];
@@ -952,13 +1350,14 @@ export function executeItems(items: readonly Item[], ctx: ActContext): ActReport
       } catch {
         ctx.journal.append(item.id, phase, { reason: 'the failure detail is not journalable; see the output' });
       }
-      outcomes.push({ item: item.id, status: failure.refused ? 'refused' : phase, detail: failure.message });
+      outcomes.push({ item: item.id, status: failure.refused ? 'refused' : phase, detail: failure.message, ...(failure.said.length > 0 ? { said: failure.said } : {}), ...(failure.yours === null ? {} : { yours: failure.yours }) });
       exit = failure.refused ? EXIT_REFUSED : EXIT_FAILED;
       for (const line of restoreTrees(ctx, state)) outcomes.push({ item: item.id, status: 'rolled_back', detail: line });
     }
   }
   if (exit === EXIT_OK) commitTrees(ctx, state);
-  return { ok: exit === EXIT_OK, exit, outcomes, stillToDo: exit === EXIT_OK ? [] : [...state.undo] };
+  // Newest first: what a later step built on (an account in a group) is taken back before it.
+  return { ok: exit === EXIT_OK, exit, outcomes, undoIfAbandoned: exit === EXIT_OK ? [] : [...state.undo].reverse() };
 }
 
 /**
@@ -975,6 +1374,35 @@ export function cleanupAfterSuccess(ctx: Pick<ActContext, 'initDir' | 'io' | 'ls
     removed.push(path);
   }
   return removed;
+}
+
+/**
+ * The guided install's own fapolicyd rule file (40-dedalo-pubhost-init-<instance>.rules: written
+ * by deploy/install.sh for the STAGED Bun, fapolicyd_rules.ts header) goes with the stage: the
+ * directory it names is removed, so it would name nothing. Only OUR file (its first line), removed
+ * by the hash just read; then fapolicyd is told to read its rules again. Called LAST: this process is
+ * that Bun. Returns what to tell the operator, or null when no such file is there.
+ *
+ * C11 S4b F4: `fagenrules --load` answering 0 is the daemon SIGNALLED, not the rules applied — the
+ * daemon rereads LATER (its 'Daemon rules updated' came up to 0.36 s after the line that claimed
+ * it). Removing a rule is only observable as a DENIAL of what it let run — the staged Bun, which
+ * is this process, in a stage a converged run has already removed — so no probe is run: the line
+ * says the load was SENT and that it was read is NOT confirmed, never an outcome it did not observe
+ * (bun_admit.ts, whose rule ADMITS a program it can run, probes; install.sh words its own unprobed
+ * load the same way).
+ */
+export function removeInstallerFapolicydRules(ctx: Pick<ActContext, 'instance' | 'io' | 'lstat'>, stageGone = true): string | null {
+  const name = initFapolicydRulesName(ctx.instance);
+  const path = fapolicydRulesPath(name);
+  if (ctx.lstat(path)?.type !== 'file') return null;
+  const file = ctx.io.readOperatorFile(path);
+  if (!isOurFapolicydRules(new TextDecoder().decode(file.bytes), name)) return null;
+  ctx.io.removeOperatorFile(path, file.sha);
+  const load = ctx.io.fapolicydExec?.fapolicydRulesLoad() ?? null;
+  // A run that did not converge keeps its stage: the next `sh install.sh` writes the file again for it.
+  const why = stageGone ? 'the rule that let the staged Bun of this install run: the stage is gone' : 'the rule that let the Bun of this run run; install.sh writes it again when it runs again';
+  if (load?.code === 0) return `removed ${path} (${why}); fapolicyd was told to read its rules again (fagenrules --load), but that it did is NOT confirmed: the daemon applies a load moments later, and init does not wait to see it`;
+  return `removed ${path} (${why}), but fapolicyd did not read its rules again: it still holds that rule. Run: fagenrules --load`;
 }
 
 /* ── resume (§7) ──────────────────────────────────────────────────────────────────── */

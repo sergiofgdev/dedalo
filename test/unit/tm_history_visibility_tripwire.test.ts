@@ -110,9 +110,9 @@ const EXEMPT_READERS: Readonly<Record<string, { reads: number; reason: string }>
 			'v6→v7 UPDATE_PROCESS address rebase: it REWRITES every row of the table — a hidden BEFORE carries the same addresses and locators, and skipping it would leave the undo log pointing at the old addresses.',
 	},
 	'src/core/update/transform/lang.ts': {
-		reads: 1,
+		reads: 3,
 		reason:
-			'v6→v7 UPDATE_PROCESS lang rewrite over every row: the undo log’s lang tags must be rewritten with the history they pair with, or a revert would group a key under a language that no longer exists.',
+			'v6→v7 UPDATE_PROCESS lang rewrite over every row (the UPDATE + its relabel subselect; the dry run predicts that count over the same rows): the undo log’s lang tags must be rewritten with the history they pair with, or a revert would group a key under a language that no longer exists. The third is the W9 lane guard (laneOccupied): a hidden target-lang row is still a lane the relabel would interleave with.',
 	},
 	'tools/tool_time_machine/server/bulk_revert.ts': {
 		reads: 1,
@@ -161,7 +161,11 @@ const NARROWED_READERS: Readonly<Record<string, { reads: number; visible: number
 	// addressHasTimeMachineHistory, is an existence probe over EVERY row (hidden and
 	// dead generations included) — "did a record ever live here", the save door's
 	// absent-row refusal sentence (WC-2026-11-10-save-never-creates); it serves no row.
-	'src/core/db/time_machine.ts': { reads: 8, visible: 7 },
+	// The 9th, slotHasTimeMachineRowSince (RCD-24), is the replay's "was this slot
+	// written since the save" EXISTS over EVERY row: a hidden or dead-generation row
+	// only makes the replay SKIP a refresh_data clear — the conservative side; it
+	// serves no row.
+	'src/core/db/time_machine.ts': { reads: 9, visible: 7 },
 	'tools/tool_time_machine/server/bulk_revert_legacy.ts': { reads: 3, visible: 3 },
 	'scripts/detect_csv_import_damage.ts': { reads: 1, visible: 1 },
 };

@@ -11,8 +11,9 @@
  *   → else, through the store: createStaging → extractBundle(bundleLimits(),
  *         reservedBundlePaths(api)) → sha compare → v1: link shared/ config (D8) | v2:
  *         node_modules present (D6) → commitStaging into releases/<id>
- *         → fapolicyd hosts: the root trust oneshot trusts it (releases/trust.ts requireTrust)
- *         → v1: php -l every .php OF releases/<id> (trusted: fapolicyd lets php open it)
+ *         → fapolicyd hosts: prove fapolicyd lets this Bun open it (releases/fapolicyd.ts
+ *           requireFapolicydAdmits: the instance's rule file names `releases/`, by directory)
+ *         → v1: php -l every .php OF releases/<id> (the directory the rule file names)
  *         → v2: scratch boot FROM releases/<id> (the only dir exec.ts accepts, and the only
  *           tree the v2 user can read) on a free loopback port, health within a bound
  *         → write .bundle_sha256 LAST (a release with its record passed every check);
@@ -35,7 +36,8 @@ import { type AuditOutcome, audit } from '../audit';
 import { config, hostServedApis } from '../config';
 import { ApiError, ConflictError, ReleaseRefusedError, ValidationError } from '../errors';
 import { exec } from '../exec';
-import { requireTrust, triggerTrust, trustDetail, trustUnit } from './trust';
+import { DATABASE_NAME } from '../provision/exec_contract';
+import { requireFapolicydAdmits } from './fapolicyd';
 import {
   apiLayout,
   BUNDLE_SHA_FILE,
@@ -44,11 +46,11 @@ import {
   createStaging,
   currentRelease,
   listReleases,
-  markNewest,
   previousRelease,
   promote,
   pruneReleases,
   RELEASE_ID,
+  releaseKind,
   ReleaseStoreError,
   releaseExists,
   reservedBundlePaths,
@@ -158,7 +160,7 @@ export async function installRelease(req: InstallRequest): Promise<InstallResult
 function validateRequest(req: InstallRequest): void {
   assertApi(req.api);
   if (!RELEASE_ID.test(req.releaseId)) {
-    throw new ValidationError('X-Release-Id must be <version>_<digest7>, e.g. 7.0.3_a1b2c3d', 'release_id_invalid');
+    throw new ValidationError('X-Release-Id must be <version>_<digest7> (e.g. 7.0.3_a1b2c3d), or that with -unreleased for an unreleased build', 'release_id_invalid');
   }
   if (!SHA256_HEX.test(req.sha256)) {
     throw new ValidationError('X-Bundle-Sha256 must be 64 lowercase hex characters');
@@ -211,15 +213,12 @@ async function installLocked(req: InstallRequest): Promise<InstallResult> {
         actor: req.actor,
         action: 'release.install',
         outcome: 'ok',
-        detail: { api, from: releaseId, to: releaseId, reused: true, sha256: req.sha256, pruned: [], swept },
+        detail: { api, from: releaseId, to: releaseId, kind: releaseKind(releaseId), reused: true, sha256: req.sha256, pruned: [], swept },
       });
       return { api, from: releaseId, to: releaseId, reused: true, health: 'ok' };
     }
-    // fapolicyd: a retained release is trusted only as the store's `previous` — make it that, then prove it.
-    if (trustUnit() !== null) {
-      await markNewest(api, releaseId);
-      await requireTrust(api, releaseId, `the re-promotion of ${api} release ${releaseId}`);
-    }
+    // fapolicyd: proved again before the swap (the rule file may have gone since this release was installed).
+    requireFapolicydAdmits(api, releaseId, join(apiLayout(api).releases, releaseId), `the re-promotion of ${api} release ${releaseId}`);
   } else {
     await stageRelease(req);
     fresh = true;
@@ -229,13 +228,11 @@ async function installLocked(req: InstallRequest): Promise<InstallResult> {
   if (api === 'v2') await restartOrRestore(swap.from, swap.to, fresh, req.actor);
 
   const pruned = await pruneQuietly(api);
-  // The final state, recorded (never fatal: the release was trusted before it ran).
-  const trust = trustDetail(await triggerTrust());
   await audit({
     actor: req.actor,
     action: 'release.install',
     outcome: 'ok',
-    detail: { api, from: swap.from, to: swap.to, reused: !fresh, sha256: req.sha256, pruned, swept, ...(trust === null ? {} : { trust }) },
+    detail: { api, from: swap.from, to: swap.to, kind: releaseKind(swap.to), reused: !fresh, sha256: req.sha256, pruned, swept },
   });
   return { api, from: swap.from, to: swap.to, reused: !fresh, health: 'ok' };
 }
@@ -294,8 +291,11 @@ function hasRecord(api: ApiName, releaseId: string): boolean {
 async function sweepInterrupted(api: ApiName): Promise<string[]> {
   const current = currentRelease(api);
   const swept: string[] = [];
-  for (const id of listReleases(api)) {
-    if (id === current || hasRecord(api, id)) continue;
+  const unrecorded = listReleases(api).filter(id => id !== current && !hasRecord(api, id));
+  // RCX-267: an agent killed mid scratch-health left its scratch unit running from one of these
+  // dirs; stop every scratch of this API first (under the per-API lock none is legitimately live)
+  if (api === 'v2' && unrecorded.length > 0) await exec().v2ScratchStopOrphans();
+  for (const id of unrecorded) {
     await rm(join(apiLayout(api).releases, id), { recursive: true, force: true });
     swept.push(id);
   }
@@ -361,11 +361,12 @@ async function stageRelease(req: InstallRequest): Promise<void> {
 
   const releaseDir = join(apiLayout(api).releases, releaseId);
   try {
-    // fapolicyd: committed, the release is the store's `previous` — trusted BEFORE it ever runs.
-    await requireTrust(api, releaseId, `${api} release ${releaseId}`);
-    // v1: php -l reads the COMMITTED, trusted tree. On the staging copy fapolicyd denied php the
-    // untrusted .php files (a language type) once allow_filesystem_mark = 1 checks the agent's
-    // sandbox (measured, RHEL 10.2 two-machine drill, 2026-10-09: "Could not open input file").
+    // fapolicyd: committed, the release is under `releases/`, the directory the instance's rule file
+    // names — proved BEFORE it ever runs (a denial is named as fapolicyd, not as a failed lint or boot).
+    requireFapolicydAdmits(api, releaseId, releaseDir, `${api} release ${releaseId}`);
+    // v1: php -l reads the COMMITTED tree. On the staging copy fapolicyd denied php the .php files
+    // (a language type, outside the directory the rule names) once allow_filesystem_mark = 1 checks
+    // the agent's sandbox (measured, RHEL 10.2 two-machine drill, 2026-10-09: "Could not open input file").
     if (api === 'v1') await lintAll(releaseDir, await phpFiles(releaseDir));
     if (api === 'v2') await scratchHealth(releaseDir, releaseId);
     await writeFile(join(releaseDir, BUNDLE_SHA_FILE), `${req.sha256}\n`, { mode: 0o444 });
@@ -443,6 +444,13 @@ async function scratchHealth(releaseDir: string, releaseId: string): Promise<voi
   const scratch = await exec().v2ScratchBoot(releaseDir, port);
   try {
     const health = await waitHealthy(scratchHealthUrl(port), timing.scratchHealthMs);
+    if (!health.ok && health.databases.length > 0) {
+      throw new ReleaseRefusedError(
+        'scratch_database_unreachable',
+        `v2 release ${releaseId} booted on 127.0.0.1:${port} and answered, but it could not read ${health.databases.length === 1 ? 'the MariaDB database' : 'the MariaDB databases'} ${health.databases.join(', ')} (last: ${health.last}): each one does not exist yet, or the API's read-only account has no SELECT on it; the live release was not touched`,
+        { databases: health.databases },
+      );
+    }
     if (!health.ok) {
       throw new ReleaseRefusedError(
         'scratch_health_failed',
@@ -474,9 +482,72 @@ function freeLoopbackPort(): number {
   return port;
 }
 
-async function waitHealthy(url: string, boundMs: number): Promise<{ ok: true } | { ok: false; last: string }> {
+/** What an unhealthy poll ended with: the last answer that says something, and the databases it named. */
+interface Unhealthy {
+  ok: false;
+  last: string;
+  /** The databases the release's own health answer reported unreadable (v2 `/health`: `databases.<name> = "error"`). */
+  databases: string[];
+}
+
+/** The v2 release's own rate limit: it says the poll was too fast, never why the release is unhealthy. */
+const RATE_LIMITED = 429;
+/** A health answer is a few hundred bytes; more is not read. */
+const HEALTH_BODY_CAP = 16 * 1024;
+// The only names a refusal repeats: DATABASE_NAME (provision/exec_contract.ts), the one grammar
+// init and the API configurations accept a database name under.
+const MAX_NAMED_DATABASES = 16;
+
+/**
+ * The databases a v2 health body reports as unreadable. The body is the RELEASE's text: it is
+ * read up to a cap, as JSON, and only names in the one database-name grammar are taken (every
+ * name init could have configured, and nothing else). Anything else is "it named none".
+ */
+export function unreadableDatabases(body: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(body);
+    const databases = (parsed as { databases?: unknown } | null)?.databases;
+    if (typeof databases !== 'object' || databases === null || Array.isArray(databases)) return [];
+    return Object.entries(databases)
+      .filter(([name, state]) => state === 'error' && DATABASE_NAME.test(name))
+      .map(([name]) => name)
+      .sort()
+      .slice(0, MAX_NAMED_DATABASES);
+  } catch {
+    return [];
+  }
+}
+
+async function cappedText(response: Response): Promise<string> {
+  const reader = response.body?.getReader();
+  if (reader === undefined) return '';
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (size < HEALTH_BODY_CAP) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      size += value.byteLength;
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return Buffer.concat(chunks).subarray(0, HEALTH_BODY_CAP).toString('utf8');
+}
+
+/**
+ * Poll `url` until it answers 200 or `boundMs` passes. `last` is the last answer that SAYS
+ * something: once the release has answered a status of its own (a 503 from its health route), a
+ * later 429 — its rate limit, spent by this very poll (measured, C6 Debian 13: 60 x 503 then 429,
+ * and the refusal named the 429) — is counted beside it and never replaces it.
+ */
+async function waitHealthy(url: string, boundMs: number): Promise<{ ok: true } | Unhealthy> {
   const deadline = Date.now() + boundMs;
   let last = 'no answer';
+  let databases: string[] = [];
+  let answered = false;
+  let limited = 0;
   while (Date.now() < deadline) {
     try {
       const remaining = Math.max(1, deadline - Date.now());
@@ -484,15 +555,25 @@ async function waitHealthy(url: string, boundMs: number): Promise<{ ok: true } |
         redirect: 'manual',
         signal: AbortSignal.timeout(Math.min(timing.probeTimeoutMs, remaining)),
       });
-      await response.body?.cancel();
-      if (response.status === 200) return { ok: true };
-      last = `HTTP ${response.status}`;
+      if (response.status === 200) {
+        await response.body?.cancel();
+        return { ok: true };
+      }
+      if (response.status === RATE_LIMITED && answered) {
+        await response.body?.cancel();
+        limited += 1;
+      } else {
+        last = `HTTP ${response.status}`;
+        answered = true;
+        databases = response.status === 503 ? unreadableDatabases(await cappedText(response)) : [];
+        if (response.status !== 503) await response.body?.cancel();
+      }
     } catch (error) {
-      last = error instanceof Error ? error.name : String(error);
+      if (!answered) last = error instanceof Error ? error.name : String(error);
     }
     await Bun.sleep(timing.pollIntervalMs);
   }
-  return { ok: false, last };
+  return { ok: false, last: limited === 0 ? last : `${last}; then its own rate limit, HTTP ${RATE_LIMITED}, ${limited} times`, databases };
 }
 
 /** systemctl restart + health; null = healthy, else a one-line diagnosis. */
@@ -574,12 +655,11 @@ export async function rollbackRelease(api: ApiName, actor: string): Promise<{ fr
         `${api} release ${to} carries no ${BUNDLE_SHA_FILE} record, so it never passed the install checks; it is not a rollback target`,
       );
     }
-    // fapolicyd: the target is the store's `previous`, so the set it is trusted in is proved BEFORE the swap.
-    await requireTrust(api, to, `the rollback of ${api} to ${to}`);
+    // fapolicyd: that this Bun may open the target is proved BEFORE the swap.
+    requireFapolicydAdmits(api, to, join(apiLayout(api).releases, to), `the rollback of ${api} to ${to}`);
     await promote(api, to);
     if (api === 'v2') await restartOrRestore(from, to, false, actor);
-    const trust = trustDetail(await triggerTrust());
-    await audit({ actor, action: 'release.rollback', outcome: 'ok', detail: { api, from, to, ...(trust === null ? {} : { trust }) } });
+    await audit({ actor, action: 'release.rollback', outcome: 'ok', detail: { api, from, to } });
     return { from, to };
   } catch (raw) {
     const error = fromStore(raw);

@@ -35,8 +35,11 @@
 
 import { incrementCounter } from '../../../api/counters.ts';
 import { LOCATOR_TAG_TYPES } from '../../../components/component_text_area/tag_grammar.ts';
-import { isInTransaction } from '../../../db/postgres.ts';
 import { createOntologyCache } from '../../../ontology/cache_factory.ts';
+import {
+	currentOntologyGeneration,
+	memoizeAtGeneration,
+} from '../../../ontology/cache_invalidation.ts';
 import { getNode } from '../../../ontology/resolver.ts';
 import type {
 	ExternalLaw,
@@ -208,14 +211,40 @@ function classifyInverseSearch(observerTipo: string, source: Record<string, unkn
 			COMPONENT_TO_SEARCH_MISSING_COUNTERS,
 		);
 	}
+	const malformed = inverseSearchShapeDefect(source);
+	if (malformed !== null) {
+		return refused(observerTipo, 'inverse_search_malformed', malformed);
+	}
 	return {
 		kind: 'inverse_search',
 		observerTipo,
 		componentToSearch,
-		// Verbatim, like the kernel always passed it (the search validates).
 		sectionToSearch: (source.section_to_search ?? 'all') as readonly string[] | 'all',
 		dataFromField: source.data_from_field,
 	};
+}
+
+/** A law (c) scope: absent, 'all', or an array of non-empty section tipos. */
+function isSearchScope(scope: unknown): boolean {
+	if (scope === undefined || scope === 'all') return true;
+	return Array.isArray(scope) && scope.every((tipo) => typeof tipo === 'string' && tipo !== '');
+}
+
+/**
+ * Law (c)'s scope and seed keys, judged HERE (RCX-256) — never handed on
+ * verbatim: a scalar `section_to_search` threw a TypeError in every recompute
+ * (the search maps it), and a non-array `data_from_field` silently disabled the
+ * seed peers. Null when well-formed.
+ */
+function inverseSearchShapeDefect(source: Record<string, unknown>): string | null {
+	const scope = source.section_to_search;
+	if (!isSearchScope(scope)) {
+		return `properties.source.section_to_search must be absent, 'all' or an array of section tipos (got ${JSON.stringify(scope)})`;
+	}
+	if ('data_from_field' in source && !Array.isArray(source.data_from_field)) {
+		return `properties.source.data_from_field must be an array of component tipos (got ${JSON.stringify(source.data_from_field)})`;
+	}
+	return null;
 }
 
 /** The one sub-law key a source declares: `null` for none, `'both'` when ambiguous. */
@@ -312,14 +341,16 @@ const externalLawCache = createOntologyCache<string, ExternalLaw>();
 export async function getExternalLaw(tipo: string): Promise<ExternalLaw> {
 	const cached = externalLawCache.get(tipo);
 	if (cached !== undefined) return cached;
+	const generation = currentOntologyGeneration();
 	const node = await getNode(tipo);
 	const law = deepFreeze(
 		structuredClone(
 			resolveExternalLaw(node === null ? null : { tipo, properties: node.properties }, tipo),
 		),
 	);
-	// S1-14: an in-transaction node read may be uncommitted — never seed from it.
-	if (!isInTransaction()) externalLawCache.set(tipo, law);
+	// S1-14: an in-transaction node read may be uncommitted — never seed from
+	// it; RCD-45: nor from a read an ontology write overlapped.
+	memoizeAtGeneration(externalLawCache, tipo, law, generation);
 	return law;
 }
 

@@ -130,23 +130,39 @@ is dropped), one quoted assignment per root (L8); the single-instance
 `deploy/dedalo-ts.service` carries the same list with its placeholders. The installer
 writes the SAME list as a JSON manifest beside the drop-in
 (`dedalo-writable-roots.json`: instance, stamp, `read_write_paths`, `refresh` = the
-root re-render command) and names it in the drop-in's
+root re-render command as written — INFORMATIONAL, the engine derives the command from
+`instance` (RCD-04: a pre-RCD-04 manifest names a script inside the instance's tree), `planned` = the plan's `MEDIA_PATH` / `DEDALO_BACKUP_DIR` /
+`SERVER_UNIX_SOCKET`) and names it in the drop-in's
 `DEDALO_WRITABLE_ROOTS_MANIFEST`; at boot, before any listener, the engine
 (`src/config/writable_roots.ts`, `startServer`) checks every path it is configured
-to write — the private dir, `MEDIA_PATH`, `DEDALO_BACKUP_DIR`, the export / ontology
-IO / transform / geoip dirs, the client publish dir, the socket dir, the instance
-dir the swap renames in, the temp dir — against the roots and REFUSES (exit 78,
-never restarted) naming the path and the command when one lies outside; a named
+to write — EVERY entry of the runtime-path census (`src/core/install/runtime_paths.ts`
+`RUNTIME_PATH_CENSUS`, each with a required `bootCheck`: judged, or exempted with a
+reason — RCX-186; the private dir, `MEDIA_PATH`, the backup dirs, the media process
+dir, the state and session files, the export / ontology IO / transform / geoip dirs,
+`DEDALO_DIFFUSION_FILES_ROOT`, the client publish dir, the socket dir…), plus the instance
+dir the swap renames in and the temp dir — against the roots and REFUSES (exit 78,
+never restarted) naming the path and THE REMEDY THAT FIXES IT when one lies outside
+(RCD-33 — the re-render renders the plan, never `.env`: a planned key moved in `.env` →
+set it back / mount other storage at the planned place; a planned place at its value but
+uncovered → the re-render command; any other path → move it under a listed root); a named
 manifest that is missing or malformed refuses too (fail closed). Unset manifest
 (docker, trial, developer): no check. So a `.env` path moved outside the roots is a
 refusal at boot with the fix in the line, never an `EROFS` in the middle of an upload.
-**The re-render command** —
-`sudo /opt/dedalo/bun/<pin>/bun run <tree>/scripts/ops/host_units_refresh.ts --instance <i>`
-(`host/production/units_refresh.ts`) — renders this release's templates and the
+**The re-render command** — THE INSTALLER'S ONE MAINTENANCE VERB (RCD-04, owner ruling
+2026-11-28; amends "the installer installs, does not maintain" by exactly this verb):
+`sudo sh install.sh --release "$URL" --release-sha256 "$SHA" -- --route production --instance <i> --refresh-units`
+(one spelling: `src/config/units_refresh_command.ts`; `host/production/refresh_units_verb.ts`
+→ `units_refresh.ts`). Root runs ONLY the release install.sh verified against the operator's
+sha (taken from the master's `<archive>.sha256`, never filled in by the engine — its tree,
+stamp and `.env` are the service user's) and staged root-owned at
+`/var/lib/dedalo-install/release/<sha256>/tree/`: the verb MEASURES that stage (the path
+grammar, no symlink, every dir root-owned and writable by root alone) and refuses a checkout,
+the instance's tree, or an archive of another release than the instance's (`build_info.txt`
+stamps). It re-stages `bin/` (`runtime.ts scriptWrites`), then renders this release's templates and the
 instance's drop-ins + manifest from the frozen plan (`/var/lib/dedalo-install/<i>/`)
 exactly as `host_units` does, writes absent templates, UPGRADES one an earlier release
 shipped, refuses a foreign one, rewrites the instance files, `daemon-reload`s and leaves
-the restart to the operator. **The shipped-digest ledger (owner ruling C33, 2026-11-13)**
+the restart to the operator. A no-manifest instance names `<i>` from its RUNNING unit (`dedalo-ts@<i>`, `/proc/self/cgroup`), never the tree's directory; a unit the installer never makes is `hand_managed` — no command offered (WC-2026-10-30-update-run, 2026-11-27). **The shipped-digest ledger (owner ruling C33, 2026-11-13)**
 — `deploy/systemd/shipped_digests.json` (`host/systemd/shipped_digests.ts`): for every
 template, the sha256 of every render a release ever shipped (one per OS row), append-only.
 `host_units` and the refresh judge an existing template by it: byte-equal → current, a
@@ -160,14 +176,19 @@ rendered from its own frozen record (`host/production/instance_record.ts`, the o
 derivation the refresh uses too) and byte-equal on disk. Otherwise the upgrade is DEFERRED:
 the earlier template is kept, the step's line / the refresh's report name each blocking
 instance with its REMEDY (`UnitsRefreshReport.deferred` + `blockers[].remedy`, judged on the
-sibling's TREE by `siblingTreeVerdict`: its own re-render command when the tree holds the
-script and the same `build_info.txt` sha as this source; "update that instance to this release
-first, then …" when the script is absent or the stamps differ — a sibling on an earlier release
-has no re-render command in its tree and its own refresh renders its release's drop-ins), and
+sibling's TREE by `siblingTreeVerdict`: its own re-render command when its `build_info.txt` sha
+equals this source's; "update that instance to this release first, then …" when the stamps
+differ — the verb refuses an archive of another release than the instance runs, and an earlier
+release renders its own drop-ins; "cannot be compared" when a stamp is missing), and
 the LAST instance brought to this release upgrades the template; a sibling whose record cannot
 be read — absent, corrupt or of another schema; a throwing reader is caught in `siblingBlocker`
 — blocks too (fail closed), and never stops the refreshing instance's own files being
-rewritten. `host_units`' verify accepts a deferred template as what the run
+rewritten. ONE exception (RCD-34): a sibling `docs/install/manual_install.md` built by hand has
+no record by construction, so no record (null, or a reader that throws) plus a server drop-in whose first line is the
+page's stamp (`# dedalo-install <i> manual`, `isManualSibling`) is judged by its BYTES instead —
+this release's page render for it (`manualSiblingBlocker`, `host/production/manual_sibling.ts`):
+equal = ready; differing = blocked, remedy "rewrite the named files from this release's page,
+`daemon-reload`" (never a re-render command, which would read the record it lacks). `host_units`' verify accepts a deferred template as what the run
 meant; the Review still lists every template write (the deferral is the run's). Gate:
 `install_host_steps_native` "THE SIBLING LAW" (two instances, one legacy — refresh and step). **The update
 run OFFERS, never runs**: it runs as the service user and gains no privilege; its
@@ -224,8 +245,15 @@ container (≈90 s, not systemd's 30 s). Without it nothing consumed the 503
 there: a Compose healthcheck only feeds start ordering and `docker ps`, Docker
 Engine never restarts an unhealthy container, and the restart policy fires on
 process EXIT — which a poisoned or wedged process never does. It escalates only
-after a first GREEN probe, which leaves a container that never came up green
-untouched (a container that is not installed never even listens: it exits 78, §7.1). Behaviour gate:
+after a first GREEN probe OF THE CURRENT PID 1 (RCX-224): the state file lives in
+the container's writable layer, which survives `restart`, a host reboot and the
+script's own recycle, so the arming is keyed on PID 1's identity (kernel boot id +
+`/proc/1/stat` start time) — another PID 1 starts unarmed, an unreadable identity
+never arms. That leaves a container that never came up green untouched (a
+container that is not installed never even listens: it exits 78, §7.1). Like the
+systemd watchdog it also never escalates while `<socket dir>/booting` names a
+live pid (bounded by PID 1's age, 3600 s = the systemd 4 × 900 s) nor on a red
+carrying `needs_human` (RCX-069). Behaviour gate:
 `test/unit/container_watchdog_native.test.ts`.
 
 **Graceful shutdown (S2-17).** On SIGTERM/SIGINT the server: stops the
@@ -345,7 +373,7 @@ installer render places things by them:
    `--socket`. A template WITHOUT its drop-in runs `ExecStart=/bin/false`
    (the rollback's `ExecCondition` too) — fail-closed, never as root. The
    hand-installed units
-   under `deploy/*.service` carry `INSTANCE_DIR`, `ROOT_BIN_DIR` and
+   under `deploy/*.service` carry `INSTANCE_DIR`, `@ROOT_BIN_DIR@` and
    `DEDALO_USER`, rendered per host by `docs/install/manual_install.md`.
 
 Gates: `test/unit/code_update.test.ts` (*the instance-dir rule* — the full
@@ -375,9 +403,42 @@ Both listeners set an explicit `idleTimeout` (`SERVER_IDLE_TIMEOUT_S`,
 default 255 — Bun's maximum; the silent Bun default of 10 s killed slow
 exports/searches mid-handler). **Match the proxy**: a proxy read-timeout below
 the slowest legitimate request (large exports, tool actions) re-introduces the
-same failure one hop earlier. nginx sketch:
+same failure one hop earlier.
 
-The `http2 on;` line is not decoration: the client boots as a static ES module
+**The site is a shipped file, never a sketch (RCX-225).** An installer instance
+serves the site `src/core/install/host/web/nginx.ts` renders; a hand-built front
+end starts from `deploy/nginx.conf`, the reference that carries every route the
+client needs — `location = /health`, the API with `proxy_read_timeout 300s` and
+`proxy_buffering off` (SSE + NDJSON streaming), the proxied engine-served paths
+(`/dedalo/core/component_text_area/tag/`, `/dedalo/install/import/ontology/`,
+`/dedalo/install/code/`, `/dedalo/ai_models/`, `/dedalo/upload_tmp/`,
+`/dedalo/export/artifact/`, `/dedalo/tools/`), the client statics (revalidated,
+never `immutable`) and the media rule includes (§3.1). A reduced site breaks
+exactly those routes: slow API calls time out, export downloads 404, and the
+staging drills fail on the proxy, not on the engine.
+
+The client-statics block is the one most often abridged when a vhost is copied
+by hand, and its header is the one that matters: the client tree is re-synced
+IN PLACE (not content-hashed), so text assets must revalidate (etag → 304) and
+are never `immutable` — without `no-cache`, browsers cache main.css/index.html
+heuristically and keep stale styles after a code update. As shipped in
+`deploy/nginx.conf`:
+
+```nginx
+location /dedalo/ {
+    alias /opt/dedalo/master_dedalo/client/dedalo/;
+    etag on;
+    add_header Cache-Control "no-cache";   # revalidate; 304s are cheap
+    gzip on;
+    gzip_types text/css application/javascript application/json image/svg+xml;
+    gzip_min_length 1024;
+    location ~* \.(png|jpe?g|gif|webp|ico|woff2?|ttf|otf)$ {
+        add_header Cache-Control "public, max-age=3600";
+    }
+}
+```
+
+The site's `http2 on;` line is not decoration: the client boots as a static ES module
 graph of 35 modules, 5 import levels deep, 39 requests before the first API
 call (measured and pinned by `test/unit/page_load_budget_native.test.ts`). h2
 multiplexes them onto one connection. A PLAIN-HTTP front end cannot have it —
@@ -385,58 +446,6 @@ browsers negotiate HTTP/2 through the TLS handshake, never in cleartext — whic
 is why `deploy/nginx.simple.conf` (installer TLS mode 4 only) carries a
 `TRANSPORT` block recording that choice and its cost instead of the directive.
 
-```nginx
-upstream dedalo_ts { server unix:/tmp/dedalo_ts.sock; }
-server {
-    listen 443 ssl;
-    http2 on;                      # multiplexes the 35-module ES boot graph
-    # ... TLS certs ...
-
-    # Media — protected. The rule files are GENERATED by the engine
-    # (src/core/media/protection.ts) into the media root and enforced HERE.
-    # See §3.1 below; the map include goes in http{}, not here.
-    include /path/to/media/dedalo_media_protection.nginx.conf;
-    open_file_cache off;           # a stat() cache delays unpublish taking effect
-
-    # API + dynamic routes → the Bun socket. MUST keep precedence over the
-    # static /dedalo/ prefix below (regex locations win over prefix ones).
-    location ~ ^/(api/v1/|dedalo/core/api/) {
-        proxy_pass http://dedalo_ts;
-        proxy_http_version 1.1;
-        proxy_read_timeout 300s;   # ≥ the slowest legitimate request
-        proxy_send_timeout 300s;
-        proxy_buffering off;       # SSE + NDJSON streaming (diffusion, export)
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    }
-
-    # Client statics — nginx serves the copied client tree directly. Mirrors
-    # the Bun dev/fallback semantics (src/core/api/static_asset.ts): the tree
-    # is re-synced IN PLACE (not content-hashed), so text assets revalidate
-    # (etag → 304, the client's service worker replays If-None-Match) and are
-    # NEVER `immutable`. The 2026-07-09 boot probe measured 25 files / 1.4 MB
-    # uncompressed on a cold boot — gzip + 304s are the whole win here.
-    location /dedalo/ {
-        alias /path/to/master_dedalo/client/dedalo/;   # scripts/sync_client.sh target
-        etag on;
-        add_header Cache-Control "no-cache";           # revalidate; 304s are cheap
-        add_header X-Content-Type-Options "nosniff";
-        add_header X-Frame-Options "SAMEORIGIN";
-        add_header Referrer-Policy "strict-origin-when-cross-origin";
-        gzip on;
-        gzip_types text/css application/javascript application/json image/svg+xml;
-        gzip_min_length 1024;
-        location ~* \.(png|jpe?g|gif|webp|ico|woff2?|ttf|otf)$ {
-            add_header Cache-Control "public, max-age=3600";
-        }
-        # Tool assets (/dedalo/tools/) live in the repo tools/ tree, NOT under
-        # client/ — proxy them to the socket (the Bun handler enforces the
-        # server/-subtree and extension fail-closed rules). tools_common needs
-        # no rule of its own: since 2026-08-16 it is client source under
-        # client/dedalo/core/ and the client location already covers it.
-        location /dedalo/tools/ { proxy_pass http://dedalo_ts; }
-    }
-}
-```
 
 `TRUSTED_PROXY_HOPS` (default 1) must equal the number of proxies appending
 X-Forwarded-For, or the login throttle keys on the wrong address.
@@ -487,7 +496,7 @@ Full definition: **`engineering/MEDIA_PROTECTION.md`**. The operator-facing cont
 **Assistant streaming (`dd_mcp_api:agent_chat_stream`, WC-013):** the chat is
 an SSE response that can run for minutes on hard questions (adaptive-thinking
 turns). It sends `: ping` heartbeats every 15 s and `X-Accel-Buffering: no`,
-so the nginx sketch above (proxy_buffering off + generous read timeout)
+so `deploy/nginx.conf` (proxy_buffering off + generous read timeout)
 already covers it — a proxy that buffers or times out under ~30 s will stall
 or kill the chat. The non-streaming `agent_chat` twin has no heartbeat; the
 client prefers the stream action for exactly this reason.
@@ -668,7 +677,7 @@ Census of the legitimately long statements (who is unbounded, and how):
 | Retention scheduler (`src/core/retention/scheduler.ts`, after boot then daily, from a bare timer): `pruneMatrixEventRowsByAge` on `matrix_activity` and the dd1758 ledger prune `pruneSettledLedgerRows` | BATCHED, not unbounded (owner ruling 2026-11-11): keyset steps of `RETENTION_PRUNE_BATCH_ROWS` (10 000; ~48 ms per apply step measured on a 500 000-row ledger) in `("timestamp", id)` order, each ONE autocommit statement — dry and apply share the predicate, progress persists across a timeout, lock conflict or restart. Refused inside a transaction. SIGTERM aborts the pass BETWEEN steps (`stopRetentionScheduler`). Gate: `retention_prune_batched_native`. |
 | Diffusion runners | Stay bounded (their containers already run at 60 s); measured separately. |
 | `psql` / `pg_restore` / `pg_dump` children | Never receive the startup GUC. The hierarchy import/reset unit (`src/core/install/hierarchy_import.ts`) bounds itself: after `BEGIN`, `SET LOCAL lock_timeout` = `HIERARCHY_UNIT_LOCK_TIMEOUT` (pinned equal to `MAINTENANCE_LOCK_TIMEOUT` by `hierarchy_import_lock_bound_native`) + `SET LOCAL statement_timeout = 0`; a 55P03 rolls the unit back and it is retried WHOLE (1/2/4/8 s, abortable); an `installHierarchies` `signal` kills it at once and its outcome is READ by `pg_xact_status` (committed / rolled back / unknown), never assumed. No caller passes a signal yet (add_hierarchy is not a stoppable job). |
-| Request traffic, and requests waiting behind a maintenance lock | Bounded — a typed 503 by design. Two request paths carry their OWN budget under the pool ceiling, so they stay bounded even at its default 0: the `relation_targets` census (one 30 s whole-census deadline) and every search statement a `referenced_by` leaf rendered into (30 s per statement, wherever it runs — all search statements go through the ONE executor `src/core/search/search_statement.ts`, inside a caller's transaction too; the export selection cursor arms it as its `transaction_timeout`) — see WC-2026-10-30-search-referenced-by-leaf. |
+| Request traffic, and requests waiting behind a maintenance lock | Bounded — a typed 503 by design. Two request paths carry their OWN budget under the pool ceiling, so they stay bounded even when `DB_STATEMENT_TIMEOUT_MS` is set to `0` (its default is 60000, above): the `relation_targets` census (one 30 s whole-census deadline) and every search statement a `referenced_by` leaf rendered into (30 s per statement, wherever it runs — all search statements go through the ONE executor `src/core/search/search_statement.ts`, inside a caller's transaction too; the export selection cursor arms it as its `transaction_timeout`) — see WC-2026-10-30-search-referenced-by-leaf. |
 
 **The typed failures.** A 57014 is mapped to `db.statement_timeout` only when
 it IS the ceiling: the lane's ceiling is known and positive and the statement
@@ -727,7 +736,13 @@ install (a large export) exceeds it; measure first with `DEDALO_SLOW_QUERY_MS`.
   BENIGN sibling: the same observer reached through two branches of one
   cascade (a converged diamond) is dispatched once and the second arrival
   skipped — expected on diamond-shaped ontologies, NOT a cycle; only the
-  cycle counter indicates one. `observers_recompute_lock_slow` ticks when a
+  cycle counter indicates one. `observers_cascade_regenerated` is benign too: a
+  mirror of a mirror recomputed AGAIN in one operation because the mirror it
+  reads was corrected by a later recompute (generation-aware dedup, owner
+  ruling 2026-11-27) — rare (a save and a restore in one transaction); a
+  steady climb on ordinary saves would be a defect. `record_derived_slot_refused`
+  counts hand writes of a covered mirror refused as `record.derived_slot`
+  (a client offering an add/remove on a derived portal). `observers_recompute_lock_slow` ticks when a
   recompute held its target row lock >2s (the D3 closure + uncapped search
   run under the lock) — steady ticks mean editor-visible contention on hot
   terms. `observers_propagation_failed` counts every propagation or
@@ -744,7 +759,23 @@ install (a large export) exceeds it; measure first with `DEDALO_SLOW_QUERY_MS`.
   `scripts/observer_reconcile.ts` repairs the drift. It should stay at zero;
   the residual deadlock window documented in `observers.ts` lands here. (The
   former `observers_propagation_failed_in_tx` sibling is retired with the
-  in-transaction rethrow lane.) `observers_resave_failed` counts a relay /
+  in-transaction rethrow lane.) Each such obligation is also a dd1604 **Pending
+  task** (table `matrix_pending_task`, migration 0016, RCD-24 —
+  `WC-2026-11-28-durable-observer-obligations`), written in the save transaction and
+  deleted when its drain settles, so a restart between COMMIT and drain loses
+  nothing: the boot replays what a dead process left (high-water id read pre-listen,
+  replay post-listen, logged `[boot] observer obligations a previous process left`),
+  and graceful shutdown waits for the drains in flight inside the same grace.
+  `observers_obligation_replayed` counts boot-replayed rows (non-zero after an
+  unclean stop is expected); `observers_obligation_failed` a drain that failed and
+  kept its row (attempts + 1, last error in the record); `observers_obligation_abandoned`
+  a row that reached 5 attempts (state `failed`, never replayed again; the record stays
+  as the trace of the failure — repair the mirrors with `scripts/observer_reconcile.ts`); `observers_obligation_settle_failed`
+  a drain whose row could not be deleted or updated (it stays pending and is
+  replayed); `observers_obligation_carried_in_flight` a drain whose task an update
+  transform carried to a new address meanwhile (it stays, the next replay
+  recomputes the new address — non-zero only beside a maintenance move). All but
+  the first and the last should stay at zero. `observers_resave_failed` counts a relay /
   order-derived edge's re-save through the save rules (a declared-order host
   re-sorted after a linked record's ordering value changed) that THREW for one
   target — isolated per target, so the hop, the other targets and the save's
@@ -962,15 +993,15 @@ that separation is the isolation itself. So it is **its own unit**,
 applies a unit's `EnvironmentFile=` to `+` lines too, and the set reads
 `INSTANCE_DIR/private/.env`, which `DEDALO_USER` writes — its `LD_PRELOAD` or `PATH` would
 run as root. The root unit has no `EnvironmentFile=`, runs both scripts from the root-owned
-`ROOT_BIN_DIR` (outside the instance dir — §2.2), and keeps its verdict (`/var/lib/dedalo/backup-site-builder`) and its
+the root bin directory (outside the instance dir — §2.2), and keeps its verdict (`/var/lib/dedalo/backup-site-builder`) and its
 destination (`/var/backups/dedalo-site-builder`, created `0700 root:root` under the unit's
 `UMask=0077`) outside every tree `DEDALO_USER` owns. The destination holds credentials:
 treat the whole backup tree as secret material, which store 4 already made true. The
 failure alarm (`dedalo-backup-alert@.service`) runs as `DEDALO_USER` (journal access through
-`systemd-journal`), also from `ROOT_BIN_DIR`. Leg E2 of
+`systemd-journal`), also from the root bin directory. Leg E2 of
 `test/unit/operator_commands_tripwire.test.ts` holds every shipped unit, RENDERED for three
 layouts, to this: no root line beside an `EnvironmentFile=`, nothing run as root from outside
-`ROOT_BIN_DIR` (or a system binary), nothing root executes inside the instance dir, no root write into a tree `DEDALO_USER` owns, no root line naming such a tree
+the root bin directory (or a system binary), nothing root executes inside the instance dir, no root write into a tree `DEDALO_USER` owns, no root line naming such a tree
 except the read-only watchdog, and no root-run rollback or watchdog without a pinned
 `--backup-root`. The rollback unit (`dedalo-ts-rollback.service`) therefore does its file work
 as `DEDALO_USER` and only its fixed `systemctl` restart as root (`ExecStartPost=+`), like the
@@ -1078,8 +1109,10 @@ cannot even be attempted before step 1:
    verifies, restores and swaps (phases 1, 3, 4; the zero-backends check still
    guards the rename) and reports `mode: "rehearsal"`, `reconcile: null`; it
    never writes to the live database or its `ts_state.json`, so it is safe
-   while the engine serves. Start `dedalo-ts.service` again after
-   the whole order below has run — not between steps — and **lift maintenance
+   while the engine serves. Start `dedalo-ts.service dedalo-ts-watchdog.timer` again
+   after the whole order below has run — not between steps; a stopped timer stays off
+   until the next boot, and without it a failed code update is never rolled back
+   (RCX-222) — and **lift maintenance
    mode** from the maintenance area once the journal's `held` list is decided.
 3. **RAG pgvector DB** (store 2) if enabled; it is derived from the matrix DB
    and can also be re-embedded rather than restored.
@@ -1175,9 +1208,18 @@ The rule for an installation:
 
 - **Database dumps: keep generations, not a file.** At minimum seven dailies
   plus one monthly kept for a year. The nightly unit's dump name carries
-  `date +%F_%H%M%S`, so generations accumulate by construction — and so does
-  the disk usage. Something must prune them, and pruning is where a policy
-  becomes real.
+  `date +%F_%H%M%S`, so generations accumulate by construction — and so would
+  the disk usage. `deploy/dedalo-db-backup.sh` prunes its own series after a
+  verified dump is promoted (RCX-086): `--keep N` (required — without it the
+  dump is kept, nothing is pruned and the run exits 3) the N newest, plus
+  `--keep-monthly M` the newest of each of the last M months. The series is
+  exactly `<stamp>.<db>.postgresql_<label>.custom.backup` for this database
+  and label: a panel dump, another label's or database's dumps, a `.part` or
+  `.orphaned` file are never touched. The systemd unit passes
+  `--keep 14 --keep-monthly 12`, the compose stacks `DEDALO_BACKUP_KEEP` and 12,
+  the image updater's pre-update dumps `--keep 5`. Leg G (below) holds every
+  shipped invocation to `--keep`; `test/unit/db_backup_retention_native.test.ts`
+  runs the pruning.
 - **A `--delete` mirror is ONE generation, and the shipped jobs no longer
   ship one.** Stores 3 and 4 are copied by `deploy/dedalo-tree-backup.sh`:
   dated `rsync --link-dest` generations (one hardlink per unchanged file),
@@ -1388,7 +1430,8 @@ quoting of list keys and the mangled value then outranks the file).
   before the seal existed). A boot file never builds an index on a
   shared table — that is the ONLINE lane (`migration_shared_row_tripwire`).
   Subsystem lazy `CREATE TABLE IF NOT EXISTS` bootstraps remain as fallback.
-  Every file's lock WAIT is bounded (`SET LOCAL lock_timeout`, default 5s) and
+  Every file's lock WAIT is bounded (`SET LOCAL lock_timeout` = `MIGRATION_LOCK_TIMEOUT` of
+  `install/db/migrate.ts`, 5 s) and
   a lock timeout (SQLSTATE 55P03) is retried with backoff before the run gives
   up, so a boot migration never queues forever behind a long reader of a big
   table. The shared schema is touched only in the three shapes
@@ -1457,6 +1500,8 @@ writes ONE line to stderr (one journal line) and exits **78**
 | none of the four, but `.env` has content | `configuration incomplete: … do not reinstall over an existing configuration` |
 | none of the four, but `install_status` is `sealed` | `configuration missing: … Restore .env from backup — do not reinstall over it` |
 | `install_status` is anything but `sealed` (the installer writes `terminal_installing` while it runs) | `install not finished … finish it with the installer's --resume (production: sudo sh install.sh --route production --instance <i> --resume; …)` |
+
+In every `sudo sh install.sh` form above, `install.sh` is a copy you downloaded, never the one inside the instance folder.
 
 A PARTIAL configuration (one to three of the four keys) is misconfigured, not
 unconfigured: the config import throws the precise missing-key error and the
@@ -1691,9 +1736,15 @@ published, so a heritage installation's correct default is permanence. What was
 missing was not a deletion policy but a STATED one with a door the engine can
 open (audit 2026-08-26 P2-9 / SEC-21 / PUB-14).
 
-**Rate ceiling at the proxy.** The shipped nginx configs declare
-`limit_req_zone $binary_remote_addr zone=dedalo_api:10m rate=20r/s` and apply it
-with `burst=40 nodelay` on the API location. It is the cheapest of the three
+**Rate ceiling at the proxy.** The shipped nginx configs declare a
+`dedalo_api` zone keyed by the source address (`rate=20r/s`) and apply it with
+`burst=40 nodelay` on the API location. Upload chunks — requests carrying
+`Content-Range`, split off by a `map` — count against a separate `dedalo_upload`
+zone (`rate=100r/s`, `burst=100`), so the client's 50 concurrent chunks fit; the
+client retries the rare 503 left (very small chunks on a fast LAN, an unbounded
+pool, several uploaders behind one NAT). The header is client-set: any request
+may claim the upload allowance, so the per-address ceiling is effectively
+100 r/s, not 20 — still finite, beside the login bucket. It is the cheapest of the three
 walls in front of the audit trail — the other two being the request-scalar
 bounds at the parse door and the source-global login bucket.
 
@@ -1887,6 +1938,27 @@ flips it to `"needs_restore"` — the old code cannot be trusted on that schema,
 so the watchdog does NOT roll back or restart, logs "needs a human", and the
 operator restores the pre-update database backup together with the tree
 (automatic rollback stays within one data model, owner decision D-2).
+A `needs_restore` sentinel is confirmed by a later ok boot of the same tree
+(the database repaired forward) ONLY when no update run that ENDED
+`NEEDS_DB_RESTORE` is unclosed (RCD-11, `run/boot.ts settleBootConfirmation`):
+such a run claims the boot's confirmation — no flip, no Publication API push, no
+restore-point pruning, the run kept on `/health` — until `bun run update abort
+<note>` closes it. The crossing writes the run's id into the sentinel
+(`needs_restore_run`). The block covers ONLY a `needs_restore` sentinel
+(`BootRunDecision.confirmNeedsRestore`, WC-2026-11-28-restore-pending-confirm-scope):
+a `pending` one — the code restore of the previous release, the documented
+remedy's second step, writes it for the restored tree — is still confirmed under
+the open run (same-tree check as any boot), or the watchdog's next red `/health`
+would roll the restore back to the failed tree. An unreadable journal beside the
+open run does not hide it (`readBootRun`).
+The post-listen confirmation is RETRIED until the database answers
+(`run/boot.ts settleBootConfirmationWhenReachable`, its own uncached 10 s
+probe; 2/5/10/30 s, then once a minute while the process lives — RCX-153): a
+missed first ping never leaves a healthy tree's sentinel `pending` behind a
+green `/health`. A tree its own run ordered out (`ROLLED_BACK_CODE`, newest
+journal, unclosed) never confirms at any boot and stays red (RCX-152) until the
+supervisor puts the previous tree back or `bun run update abort <note>`
+withdraws the order.
 `/health` also reports `data_version` (`ok|pending|ahead|unreachable|unknown`
 against the code's declared data version): `pending` is reported, not red (run
 "Update data"); `ahead` — old code over a newer database — is red; `unreachable`
@@ -1917,22 +1989,25 @@ running DEDALO_ENGINE_VERSION. The rollback script only logs the two fields.
 The swap renames the whole app tree; in the crash window between its two
 renames there is NO tree at `<instance dir>/master_dedalo` — an in-tree
 rollback script would vanish exactly when `OnFailure=` needs it. The units
-therefore execute the INSTALLED copies in the root-owned `ROOT_BIN_DIR`
-(§2.2: outside the instance dir, next to the pinned runtime `ROOT_BIN_DIR/bun`),
+therefore execute the INSTALLED copies in the root-owned root bin directory (`@ROOT_BIN_DIR@`)
+(§2.2: outside the instance dir, next to the pinned runtime `@ROOT_BIN_DIR@/bun`),
 never the shipped copies inside `deploy/`. One-time install (worked example:
-`ROOT_BIN_DIR=/opt/dedalo/bin`):
+`ROOT_BIN_DIR=/opt/dedalo/bin`), FROM a root-owned copy of the release verified
+against its sha256 (`$SRC`, docs/install/manual_install.md `host_runtime`) — never
+from the instance dir, which the service user can rewrite (RCD-04; the installer's
+instances re-stage with `--refresh-units`):
 
 ```sh
 sudo install -d -o root -g root -m 0755 /opt/dedalo/bin
-sudo install -m 0755 deploy/dedalo-code-rollback.sh /opt/dedalo/bin/
-sudo install -m 0755 deploy/dedalo-ts-watchdog.sh   /opt/dedalo/bin/
+sudo install -m 0755 "$SRC"/deploy/dedalo-code-rollback.sh /opt/dedalo/bin/
+sudo install -m 0755 "$SRC"/deploy/dedalo-ts-watchdog.sh   /opt/dedalo/bin/
 # What the backup units run (the set as DEDALO_USER, store 5 as root, the alarm — §6):
-sudo install -m 0755 deploy/dedalo-backup-step.sh deploy/dedalo-db-backup.sh \
-    deploy/dedalo-tree-backup.sh deploy/dedalo-site-builder-backup.sh \
-    deploy/dedalo-backup-alert.sh /opt/dedalo/bin/
+sudo install -m 0755 "$SRC"/deploy/dedalo-backup-step.sh "$SRC"/deploy/dedalo-db-backup.sh \
+    "$SRC"/deploy/dedalo-tree-backup.sh "$SRC"/deploy/dedalo-site-builder-backup.sh \
+    "$SRC"/deploy/dedalo-backup-alert.sh /opt/dedalo/bin/
 ```
 
-`ROOT_BIN_DIR` and every directory above it stay **root-owned**: a user who
+The root bin directory and every directory above it stays **root-owned**: a user who
 owns a parent can rename `bin/` and put their own scripts where root runs
 them. The INSTANCE DIR is the opposite — the service user's — because the
 swap renames the tree inside it; its parent may be root's (§2.2).
@@ -1963,7 +2038,7 @@ silently. An install that relocated backups needs no unit edit; pinning
   (`deploy/dedalo-ts-watchdog.sh`) sees a red `/health` with a pending
   unconfirmed sentinel and starts the rollback unit instead of a restart.
 
-`dedalo-code-rollback.sh` (the `ROOT_BIN_DIR` copy) distinguishes FOUR
+`dedalo-code-rollback.sh` (the root bin directory's copy) distinguishes FOUR
 states of the sentinel and logs which one it saw:
 
 1. **pending, backupDir exists, no usable tree at APP_DIR** — the crash landed
@@ -2083,7 +2158,9 @@ not-running one left alone; a DATA-FORMAT service — postgres, mariadb, pgvecto
 (C24) — whose pinned MAJOR differs from the running one, or whose running tag
 spells no major, REFUSES the run, `service_major_mismatch`, before anything
 changes: a major is the documented dump/restore or pg_upgrade migration, never an
-image update) → a
+image update; build mode judges the RELEASE's stack file — the release commit's
+copy when the clone has it, and again on disk after the checkout, before the
+build, a refusal restoring the checkout: RCD-12) → a
 verified `pg_dump` through the `backup` service (`--label pre-image-update`;
 `--no-backup` is the operator's typed waiver) → the running image anchored as
 `<DEDALO_IMAGE>:rollback-<UTC stamp>` → pull (+ when `DEDALO_IMAGE_VERIFY=cosign`:
@@ -2520,10 +2597,13 @@ for the doors it can reach. Know which is which before you assume an account is 
 
 **What a write to the record does automatically** (`src/core/security/revocation.ts`,
 fired from the record-write chokepoint): deactivating (dd131 = No), renaming (dd132),
-changing the password (dd133), removing the profile (dd1725), flipping global-admin
-(dd244) or deleting the record ENDS that user's sessions, unlinks their per-session
-media markers, and drops pending password-recovery codes. There is nothing to run by
-hand and no cache to clear. Media is the half people forget: the web server authorizes
+changing the password (dd133), flipping global-admin (dd244) or deleting the record
+ENDS that user's sessions, unlinks their per-session media markers, and drops pending
+password-recovery codes. There is nothing to run by hand and no cache to clear.
+A profile (dd1725), project (dd170) or developer-flag (dd515) change does NOT end
+sessions (that would be a mass logout on every permission edit): it takes effect on
+the next request, while the session's media cookie keeps reading until the session
+ends (RCX-220). To cut media at once, change the password or deactivate the account. Media is the half people forget: the web server authorizes
 by `stat()`ing a marker file, so a session that ends without its marker going with it
 leaves a cookie that still reads the whole archive — that is why the two are one
 operation and not two.
@@ -2551,9 +2631,41 @@ being able to log in and it looks finished.
 
 Root (dd128/-1) is EXEMPT from the dd131 refusal, by design and in parity with the
 frozen PHP: it is the installation's recovery identity, and a mis-clicked radio must
-not lock an installation out of itself. Root's credentials are cut in step 1 like
-anyone else's — root may edit its own password, which is the only in-engine way to
-rotate it.
+not lock an installation out of itself. Root's credentials are NOT cut through the
+application: no door writes root's password (the record-write chokepoint refuses it
+for every principal, root included — WC-2026-11-21-root-password-write-refused), and
+root's own form shows the field read-only. Step 1 for root is the operator CLI, §14.1.
+
+### 14.1 Root's password and sessions: the operator CLI
+
+Shell access to the server is the authority over root's credential
+(WC-2026-11-27-root-account-operator). Run from the installation directory, AS THE
+INSTALLATION'S ACCOUNT (the session store is a 0600 sqlite file under the private dir):
+
+```bash
+bun run root:password                  # asks the new password twice, hidden
+bun run root:password --stdin          # automation: the first line of stdin
+bun run root:password --end-sessions   # end root's open sessions only
+```
+
+A reset checks the engine's password policy, hashes with Argon2id, writes it under
+root's row lock — on a live, sealed install too (unlike the installer's first set,
+which only writes over an empty password) — then ends EVERY open root session with its
+media marker and drops pending recovery codes (`revokeAccountAccess(-1)`), and records
+one activity row (`root_password.reset`, via `cli`, the OS account, the number of
+sessions ended — never the password or its hash). The password is never read from
+argv or the environment. `--end-sessions` writes nothing to the record and logs a
+`root_sessions.end` row: it is the follow-up of the fallback below.
+
+**Fallback when the engine cannot run** (a broken install, no Bun): the manual SQL in
+the administration manual (`docs/administration/users_and_permissions.md` → "Changing
+the root password"), then `bun run root:password --end-sessions` as soon as the engine
+runs again — a password changed by SQL alone leaves open root sessions working.
+
+A Time Machine whole-record restore of root's record restores every field EXCEPT the
+password, which stays as stored (answer notice `record.root_password_kept`, activity
+`kept_keys`). Gates: `root_password_cli_native`, `root_tm_restore_strip_password_native`,
+`root_password_write_refusal_native`.
 
 ## 15. Export artifacts (tool_export at scale)
 

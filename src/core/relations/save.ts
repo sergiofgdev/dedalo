@@ -34,6 +34,7 @@
  * matcher over-deleted (stored '7' vs sent 7) against the oracle.
  */
 
+import { config } from '../../config/config.ts';
 import { getComponentModel } from '../components/registry.ts';
 import { compareLocators, isLocatorInArray } from '../concepts/locator.ts';
 import { canonicalizeStoredSectionId } from '../concepts/section_id.ts';
@@ -47,7 +48,12 @@ import {
 import type { MatrixJsonbColumn } from '../db/matrix.ts';
 import { sql, withTransaction } from '../db/postgres.ts';
 import { DedaloError } from '../errors/index.ts';
-import { type Principal, resolvePrincipal } from '../security/permissions.ts';
+import {
+	PRESET_OWNER_COMPONENT,
+	type Principal,
+	resolvePrincipal,
+	TEMP_PRESET_SECTION,
+} from '../security/permissions.ts';
 import type { RecordGrant } from '../security/write_door.ts';
 import {
 	applyDataframeDeletePolicy,
@@ -534,6 +540,13 @@ export async function applyAddNewElement(
 		 * that forgets to state it can only be refused more, never less.
 		 */
 		access?: AddNewElementAccess;
+		/**
+		 * The dd800 run the SAVE belongs to (saveComponentData's
+		 * `bulkProcessId`): the new target record is born INTO it (a run BIRTH
+		 * marker), so a bulk revert of the run deletes it like the host's other
+		 * creations — it never stays behind as an orphan.
+		 */
+		bulkProcessId?: number | null;
 	},
 ): Promise<{ items: unknown[]; sectionId: number } | null> {
 	if (targetSectionTipo === '') return null;
@@ -577,6 +590,7 @@ export async function applyAddNewElement(
 	// `values`), so the record is never momentarily outside the projects ACL.
 	const newSectionId = await createSectionRecord(targetSectionTipo, userId, new Date(), undefined, {
 		filterData,
+		bulkProcessId: options?.bulkProcessId ?? null,
 	});
 	if (!newSectionId) return null;
 
@@ -584,14 +598,12 @@ export async function applyAddNewElement(
 	// DATA-19, 2026-09-03 — PHP logged it at the engine, section::create_record
 	// step 7, which add_new_element reaches like every other create door).
 
-	// append the link locator (dedup like PHP add_locator_to_data). PHP's
-	// save assigns the next ITEM id (1 on an empty portal).
-	const maxId = (items as { id?: unknown }[]).reduce(
-		(max, item) => Math.max(max, Number(item?.id ?? 0) || 0),
-		0,
-	);
+	// append the link locator (dedup like PHP add_locator_to_data). NO item id
+	// here (RCX-306, item_id_law.ts): the save door's safety net mints it from the
+	// component's counter, which never goes back. `max(stored id) + 1` reused the
+	// id of a removed item, and its orphaned dataframe frames (paired by id_key)
+	// re-attached to the new link.
 	const locator = {
-		id: maxId + 1,
 		type: 'dd151',
 		// WC-2026-08-10-section-id-int-canonical: createSectionRecord already
 		// returns the int address — minting it as text was the old string law.
@@ -887,6 +899,7 @@ export type RelationInsertRefusalCode =
 	| 'duplicate'
 	| 'off_target'
 	| 'project_not_member'
+	| 'preset_not_owner'
 	| 'term_not_selectable'
 	| 'selection_limit';
 
@@ -1286,6 +1299,10 @@ async function refuseByPickerConstraint(
 	);
 	if (membershipRefusal !== null) return membershipRefusal;
 
+	// 2c. PRESET OWNER (RCX-120, WC-2026-12-06-preset-owner-locator).
+	const ownerRefusal = await refusePresetOwnerOfAnother(value, context, actor);
+	if (ownerRefusal !== null) return ownerRefusal;
+
 	// 3. SELECTABILITY — the term's own answer, re-asked because a rendered
 	// affordance is not an authorization (picker plan §2a).
 	//
@@ -1532,6 +1549,40 @@ async function refuseProjectOutsideMembership(
 }
 
 /**
+ * Gate 2c — the dd654 OWNER locator of a dd655 editing preset names its WRITER
+ * (RCX-120, WC-2026-12-06-preset-owner-locator). Ownership of a dd655 row is
+ * `dd654 = me OR created_by = me` (search/sql_assembler.ts
+ * buildPresetOwnerFilter) and every principal holds the dd655 rule level 2, so
+ * a dd654 pointing at ANOTHER user planted a row in that user's scope: their
+ * client took it as their own editing preset, applied its filter and saved
+ * their searches into it — readable back by its creator through created_by.
+ * Only the writer's own dd128 locator is accepted; a global admin may set any
+ * (the admin manages presets). Judged as gate 2b's actor (threaded, ambient,
+ * else the attributed user); no identity at all refuses, fail-closed.
+ */
+async function refusePresetOwnerOfAnother(
+	value: Record<string, unknown>,
+	context: RelationInsertContext,
+	actor: Principal | undefined,
+): Promise<{ code: RelationInsertRefusalCode; reason: string } | null> {
+	if (context.componentTipo !== PRESET_OWNER_COMPONENT) return null;
+	if (context.hostSectionTipo !== TEMP_PRESET_SECTION) return null;
+	const judge = await resolveMembershipJudge(actor, context);
+	if (judge?.isGlobalAdmin === true) return null;
+	if (judge !== undefined && namesUser(value, judge.userId)) return null;
+	return { code: 'preset_not_owner', reason: 'an editing preset owner names its writer only' };
+}
+
+/** Is `value` the dd128 (users) locator of `userId`? */
+function namesUser(value: Record<string, unknown>, userId: number): boolean {
+	return compareLocators(
+		value as never,
+		{ section_tipo: config.usersSectionTipo, section_id: userId } as never,
+		['section_tipo', 'section_id'],
+	);
+}
+
+/**
  * Who gate 2b judges: the threaded principal, else the ambient one (already
  * folded into `actor` by the caller), else the user the save is ATTRIBUTED to
  * (`attributedUserId`). Undefined only when no identity exists at all — gate
@@ -1710,8 +1761,8 @@ export interface PortalLocatorRemoval {
  * floor 2 — the dd128-aware PAIR and the record SCOPE) BEFORE any read, lock
  * or write; the effect ({@link removePortalLocatorUnderGrant}) is private and
  * takes the grant, so it cannot be reached with an unauthorized request. The
- * order: address → grammar → section floor 2 → pair 2 → scope → locator →
- * the locked transaction. REFUSES by THROWING (ERRORS_SPEC §4):
+ * order: address → grammar → section floor 2 → pair 2 → scope → model →
+ * locator → the locked transaction. REFUSES by THROWING (ERRORS_SPEC §4):
  *   - `request.invalid_options` — a missing address; once authorized, a
  *     missing / non-object locator;
  *   - `request.invalid`         — a tipo or section_id that is not a target
@@ -1719,7 +1770,11 @@ export interface PortalLocatorRemoval {
  *   - `perm.denied`             — the section below 2 (consultation-capped) or
  *     the (section, portal) pair below 2 (dd128 own-record aware);
  *   - `perm.out_of_scope`       — the record is outside the caller's projects,
- *     or its id is not a record address (non-positive), admins included.
+ *     or its id is not a record address (non-positive), admins included;
+ *   - `request.invalid_model`   — once authorized, a component that stores no
+ *     locators (its model is not a relation-column model, or unknown);
+ *   - `record.derived_slot`     — once authorized, a COVERED observer slot (a
+ *     derived mirror: the unlink would vanish at the next recompute).
  */
 export async function deletePortalLocator(
 	// `isDeveloper` is optional so an existing caller that only knows the
@@ -1756,7 +1811,14 @@ export async function deletePortalLocator(
 		{ section_tipo: sectionTipo, component_tipo: tipo, section_id: sectionId },
 		{ mode: 'write', level: 2, sectionFloor: 2, door: 'relations.delete_portal_locator' },
 	);
-	// 5. The locator — validated only once the caller is authorized (an
+	// 5. THE MODEL (owner ruling 2026-11-27, the dated addendum on
+	// WC-2026-10-01-delete-locator-write-door) — after the door (an unauthorized
+	// caller learns nothing about the model), before anything is read or locked:
+	// this door unlinks LOCATORS, so the component must store in the relation
+	// column; and a COVERED observer slot (a set_dato_external mirror) is derived
+	// data — an unlink would vanish at the next recompute (record.derived_slot).
+	await assertUnlinkableComponent(grant);
+	// 6. The locator — validated only once the caller is authorized (an
 	// unauthorized caller learns nothing about the payload's shape; the
 	// delete_tag precedent).
 	const locator = options.locator;
@@ -1773,6 +1835,34 @@ export async function deletePortalLocator(
 	// tag_id would be destroyed).
 	const properties = Array.isArray(options.ar_properties) ? options.ar_properties : [];
 	return removePortalLocatorUnderGrant(grant, locator, properties);
+}
+
+/**
+ * The unlink door's model law (step 5 of {@link deletePortalLocator}): the
+ * granted component's model is known and stores in the `relation` column, else
+ * `request.invalid_model`; a COVERED observer slot is `record.derived_slot`
+ * (section_record/record_write.ts §3k). Reads only the ontology — no row.
+ */
+async function assertUnlinkableComponent(grant: RecordGrant): Promise<void> {
+	const { componentTipo: tipo, sectionTipo, sectionId } = grant;
+	const { getModelByTipo, getColumnNameByModel, getMatrixTableFromTipo } = await import(
+		'../ontology/resolver.ts'
+	);
+	const model = await getModelByTipo(tipo);
+	if (model === null || getColumnNameByModel(model) !== 'relation') {
+		throw new DedaloError('request.invalid_model', {
+			publicMessage: `delete_locator: '${tipo}' (${model ?? 'unknown model'}) holds no locators`,
+			coordinates: { section_tipo: sectionTipo, tipo, model: model ?? '' },
+		});
+	}
+	const { assertNotCoveredSlot } = await import('../section_record/index.ts');
+	const table = (await getMatrixTableFromTipo(sectionTipo)) ?? 'matrix';
+	await assertNotCoveredSlot(
+		{ table, sectionTipo, sectionId },
+		'relation',
+		tipo,
+		'relations.delete_portal_locator',
+	);
 }
 
 /**
@@ -1913,7 +2003,7 @@ async function removePortalLocatorUnderGrant(
 			// DID refresh the stamps), and nothing enqueued the record for re-index.
 			// The chokepoint merges the stamps into the SAME UPDATE, derives
 			// `relation_search` there too (P1-7 / DATA-12: the ancestor index moves
-			// with the locators — this is one of the three removal doors, so every
+			// with the locators — this is one of the removal doors, so every
 			// relation key is re-indexed), and its post-write hook fires the save
 			// event (deferred to COMMIT), the security reaction (a removed
 			// dd244/dd131 locator is an account transition — the revocation rides the

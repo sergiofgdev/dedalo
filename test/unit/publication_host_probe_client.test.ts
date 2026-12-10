@@ -7,7 +7,10 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { probe_facts } from '../../client/dedalo/core/area_maintenance/widgets/publication_hosts/js/probe_view.js';
+import {
+	media_probe_lines,
+	probe_facts,
+} from '../../client/dedalo/core/area_maintenance/widgets/publication_hosts/js/probe_view.js';
 import { isMediaProbe } from '../../src/core/publication_host/agent_client.ts';
 
 const DIR = join(
@@ -68,6 +71,9 @@ describe('media.probe shape guard: web_traversable', () => {
 		read_only: false,
 		pub_readable: true,
 		web_traversable: true,
+		web_account: 'www-data',
+		publication_dir: true,
+		own_filesystem: true,
 		pub_markers: 3,
 		problems: [],
 	};
@@ -78,11 +84,116 @@ describe('media.probe shape guard: web_traversable', () => {
 		}
 	});
 
+	// Review febefad040 F3: the two facts the panel tells "nothing published" from "not mounted" by.
+	test('publication_dir and own_filesystem: true, false and null are accepted; absent and a non-boolean are refused', () => {
+		for (const field of ['publication_dir', 'own_filesystem'] as const) {
+			for (const value of [true, false, null]) {
+				expect(isMediaProbe({ ...probe, [field]: value })).toBe(true);
+			}
+			const { [field]: _absent, ...older } = probe;
+			expect(isMediaProbe(older)).toBe(false);
+			for (const value of ['yes', 1, 0, {}, undefined]) {
+				expect(isMediaProbe({ ...probe, [field]: value })).toBe(false);
+			}
+		}
+	});
+
+	// C10: the account web_traversable was judged for — a string, or null when not measured.
+	test('web_account: a string and null are accepted; absent and a non-string are refused', () => {
+		for (const web_account of ['www-data', 'apache', null]) {
+			expect(isMediaProbe({ ...probe, web_account })).toBe(true);
+		}
+		const { web_account: _absent, ...older } = probe;
+		expect(isMediaProbe(older)).toBe(false);
+		for (const web_account of [true, 33, {}, undefined]) {
+			expect(isMediaProbe({ ...probe, web_account })).toBe(false);
+		}
+	});
+
 	test('absent (an agent that predates it) and a non-boolean are refused', () => {
 		const { web_traversable: _absent, ...older } = probe;
 		expect(isMediaProbe(older)).toBe(false);
 		for (const web_traversable of ['yes', 1, 0, {}, undefined]) {
 			expect(isMediaProbe({ ...probe, web_traversable })).toBe(false);
 		}
+	});
+});
+
+/**
+ * C10 S3 #5 (C9 F8): Probe media printed `{ "host": …, "probe": { … } }` in the panel. It now
+ * shows the server's sentence and then one labelled line per fact (media_probe_lines), the
+ * problems last — never the JSON.
+ */
+describe('Probe media result: labelled facts, never raw JSON', () => {
+	const probe = {
+		mode: 'shared',
+		root: '/srv/pub_media',
+		present: true,
+		read_only: true,
+		pub_readable: false,
+		web_traversable: false,
+		web_account: 'www-data',
+		publication_dir: true,
+		own_filesystem: null,
+		pub_markers: 3,
+		problems: ["/srv does not let the web server's account www-data pass", 'second'],
+	};
+
+	test('one labelled line per fact, booleans in words, null said as not measured, problems last', () => {
+		expect(media_probe_lines(probe, {})).toEqual([
+			'Media mode: shared',
+			'Media directory on the publication host: /srv/pub_media',
+			'Media directory present: yes',
+			'Media read-only: yes',
+			'Publication folder (.publication) present: yes',
+			'A filesystem is mounted on the media directory: not measured',
+			'Publication markers readable by the agent: no',
+			'Publication markers: 3',
+			'Media reachable by the web server: no (www-data)',
+			'Problems: 2',
+			"- /srv does not let the web server's account www-data pass",
+			'- second',
+		]);
+	});
+
+	test('the catalog labels are used when the dictionary has them', () => {
+		const lines = media_probe_lines(
+			{ ...probe, problems: [] },
+			{
+				publication_hosts_check_media_mode: 'Modo de medios',
+				publication_hosts_draft_media_shared: 'compartido',
+				yes: 'sí',
+				no: 'no',
+				publication_hosts_probe_not_measured: 'no medido',
+				publication_hosts_probe_problems: 'Problemas',
+				publication_hosts_probe_no_problems: 'ninguno',
+			},
+		);
+		expect(lines[0]).toBe('Modo de medios: compartido');
+		expect(lines[2]).toBe('Media directory present: sí');
+		expect(lines[5]).toBe('A filesystem is mounted on the media directory: no medido');
+		expect(lines.at(-1)).toBe('Problemas: ninguno');
+	});
+
+	test('unmeasured web access names no account; a non-probe value yields no lines', () => {
+		const lines = media_probe_lines(
+			{ ...probe, web_traversable: null, web_account: null, root: null },
+			{},
+		);
+		expect(lines).toContain('Media reachable by the web server: not measured');
+		expect(lines).toContain('Media directory on the publication host: not measured');
+		for (const value of [null, undefined, {}, 'x', { probe }])
+			expect(media_probe_lines(value, {})).toEqual([]);
+	});
+
+	test('the Probe media button shows the sentence + the lines, never a JSON dump', () => {
+		const start = render.indexOf('const button_probe = action_button(');
+		const block = render.slice(start, render.indexOf('render_rollback(', start));
+		expect(start).toBeGreaterThan(0);
+		expect(block).toContain("action: 'probe'");
+		expect(block).toContain("response_extension(api_response, 'msg')");
+		expect(block).toContain('media_probe_lines(response_data(api_response)?.probe, get_label)');
+		expect(block).not.toContain('JSON.stringify');
+		expect(block).not.toContain('innerHTML');
 	});
 });

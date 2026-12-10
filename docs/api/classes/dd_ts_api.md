@@ -14,7 +14,7 @@ Registered actions (`src/core/api/handlers/dd_ts_api.ts`): `get_node_data`, `get
 ## Common contract
 
 - **`section_id` is an int.** Every `section_id` in this API's body addresses a tree node, i.e. a matrix record, and is canonicalized at one door. A legacy numeric string still coerces (counted, deprecated); anything that is not an address — a synthetic token, a zero-padded external id — refuses as `section_id.not_an_address`.
-- **Permission** is the section grant on `source.section_tipo`: reads need level ≥ 1, writes level ≥ 2.
+- **Permission** is the section grant on `source.section_tipo`: reads need level ≥ 1, writes level ≥ 2. `save_order` also needs level ≥ 2 on every section its `ar_locators` name, and every one of those records inside the caller's projects, because the order is written on each child's record. `update_parent_data` also needs level ≥ 2 on the new parent's section, the moved record inside the caller's projects, a new parent that exists and whose tree shows the term, and write access to every sibling whose order the move renumbers. `add_child` needs a parent node that exists.
 - **Envelope v2.** Success is `{ ok: true, request_id, data, … }`; the payload the tree client consumes is `data`. A refusal is `{ ok: false, request_id, error: { code, category, message, label_key, retryable } }` carrying the registry's HTTP status — a failure is no longer an HTTP-200 body with `result: false`, and there is no `result` key (the v1 `{ result, msg, errors }` shape was removed on 2026-08-16).
 - **Non-fatal findings** ride as the top-level `errors` extension key (an incomplete `section_map`, for instance). An empty set emits no key at all. A warning never becomes a refusal: `add_child` still creates the node.
 
@@ -25,6 +25,9 @@ Registered actions (`src/core/api/handlers/dd_ts_api.ts`): `get_node_data`, `get
 | `request.invalid_source` | the RQO carries no `source`. |
 | `section_id.not_an_address` | a `section_id` in the body is not a record address. |
 | `perm.denied` | section permission below the action's level. |
+| `perm.out_of_scope` | `save_order` names a child record outside the caller's projects, or `update_parent_data` moves or renumbers one; nothing is written. |
+| `relation.insert_refused` | `update_parent_data` names a new parent no tree shows the term under (`details.constraint` = `off_target`); nothing is moved. |
+| `resource.not_found` | `update_parent_data` names a new parent that is not a record (never created, or deleted while the move waited), or `add_child` a parent node that is not one; nothing is written. |
 | `tree.parent_unresolved` | the section has no `component_relation_parent` to hang the node from. |
 | `tree.cycle` | `update_parent_data` would make a node its own ancestor (self-target included) — also when a concurrent move committed first and the two together would close a loop. |
 | `tree.node_write_failed` | the mutation's transaction rolled back; nothing was written (including a deadlock victim whose retries ran out). |
@@ -170,6 +173,8 @@ Move a node from one parent to another.
 
 `data` is `true`.
 
+Permission: level ≥ 2 on `section_tipo` **and** on `new_parent_section_tipo` (attaching a term under a node changes that node's children), and the moved record inside the caller's projects (`perm.out_of_scope` otherwise). The old parent's record is not gated (the link is removed on the term's record), but its remaining children are renumbered on their own records, so each sibling whose order changes needs level ≥ 2 on its section and must be inside the caller's projects (`perm.denied` / `perm.out_of_scope` otherwise). The new parent must be a node whose tree shows the term: its section's children component pairs with the term's parent component and the two share a matrix table (`relation.insert_refused`, `constraint: off_target` otherwise). The new parent must be an existing record, checked under a lock inside the transaction, so a parent deleted while the move waits is refused too (`resource.not_found`).
+
 !!! warning
     A cycle is refused and nothing is written: moving a node onto itself, or onto one of its own descendants, answers `tree.cycle`. The check runs twice: once before the transaction (the fast answer) and once inside it, on locked rows, so two concurrent moves that would *together* close a loop cannot both commit — the later one answers `tree.cycle`. See [the thesaurus lock law](../../core/thesaurus/index.md#the-lock-law-no-lost-update-no-stored-cycle).
 
@@ -210,12 +215,12 @@ Write the sibling order of a parent's children.
 
 - `source`: object (required)
     - `section_tipo`: string (required) — the children's section.
-    - `ar_locators`: array (required) — the siblings **in their new order**, each `{ section_tipo, section_id }`. The order value is the position in this array; there is no `order` key on a locator.
+    - `ar_locators`: array (required) — the siblings **in their new order**, each `{ section_tipo, section_id }`. The order value is the position in this array; there is no `order` key on a locator. Every distinct `section_tipo` in the list must be writable (level ≥ 2): one read-only section refuses the whole call with `perm.denied` and nothing is written. Each sibling's order is stored on its own section's order component (`section_map.thesaurus.order`). See `WC-2026-11-28-save-order-section-binding`.
     - `parent_section_tipo`: string (required) and `parent_section_id`: int (required) — the parent whose children are being ordered. Both are mandatory: without them the write has no node to lock and no relation to resolve.
 
 ### Returns
 
-`data` is the list of changes actually written, each `{ value, locator }` — a sibling already at its target position is skipped. The new sequence is mirrored into the ontology's `order_number` afterwards.
+`data` is the list of changes actually written, each `{ value, locator }` — a sibling already at its target position is skipped. When the reordered terms are ontology nodes (records of a `<tld>0` section) and the caller is a developer, the new sequence is mirrored into the ontology's `order_number` in the same transaction. Another caller's reorder leaves the ontology node as it was, and the ontology tools report it as `stale`. A thesaurus reorder changes no ontology node.
 
 ### Example request
 

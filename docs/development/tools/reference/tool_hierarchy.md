@@ -32,7 +32,7 @@ The server owns one answer to *"is this hierarchy usable?"* — `inspectHierarch
 
 The last two are the ones that used to break silently. **A locator being *set* is not the same as its target *existing*.** A definition record can carry a general-term locator pointing at `<tld>1`/1 while that record has never been created — the tree then has no root to hang children on, and the hierarchy cannot be used at all. `inspectHierarchy` reports such a locator as `DANGLING → al1/1 does not exist`, and `ensureHierarchy` treats it as absent and creates the root.
 
-Root terms are **resolved or created, never assumed at a fixed id**: every stored locator whose target exists is kept (a general term may hold several roots), and only the dangling, foreign or duplicate ones are dropped — each named in `applied`. When none is valid: an empty section gets a root created; a section with exactly **one** record without a parent (an imported thesaurus) gets that record linked; several such records, or none, write nothing and the check reports `root ambiguous` for the operator to link the right record by hand. A created root is **named after the hierarchy** (`hierarchy5`, every language it holds), and the term component is read from the target section's `section_map` (`hierarchy52` → `{thesaurus: {term: 'hierarchy25', …}}`; the first tipo when it lists several), never hard-coded — a hierarchy on a non-`hierarchy20` section names a different component. Only a `string`-column text component is named; an existing name is never overwritten.
+Root terms are **resolved or created, never assumed at a fixed id**: every stored locator whose target exists is kept (a general term may hold several roots), and only the dangling, foreign or duplicate ones are dropped — each named in `applied`. When none is valid: an empty section gets a root created; a section with exactly **one** record without a parent (an imported thesaurus) gets that record linked; several such records, or none, write nothing and the check reports `root ambiguous` for the operator to link the right record by hand. The hierarchy **import** alone (`activateHierarchy`, `EnsureOptions.ambiguousRootFallback: 'section_id_1'`) links record 1 instead when several records have no parent and record 1 is one of them, returning a review sentence in `warnings`; this tool never passes that option. A created root is **named after the hierarchy** (`hierarchy5`, every language it holds), and the term component is read from the target section's `section_map` (`hierarchy52` → `{thesaurus: {term: 'hierarchy25', …}}`; the first tipo when it lists several), never hard-coded — a hierarchy on a non-`hierarchy20` section names a different component. Only a `string`-column text component is named; an existing name is never overwritten.
 
 ## How it works (server + client)
 
@@ -60,7 +60,10 @@ The write response carries the fresh `state`, so the panel repaints from what ac
 | `section_tipo` | string | yes | that record's section — must be `hierarchy1`; any other value is refused as an unusable target. The gate is asserted on `hierarchy1` itself, not on this value |
 | `force_to_create` | bool | no (default `false`) | **Rebuild from scratch**: delete every `dd_ontology` node of the TLD, its ontology-main row and every `<tld>0` node record (extras included), then re-provision `<tld>0/1/2` — in one transaction, after the ownership check. The `<tld>1` **terms are not touched** |
 
-Response: `{ result, msg, errors[], state, applied[] }`, where `state` is `{section_id, tld, typology, usable, checks: [{id, label, ok, detail}]}`.
+Response (envelope v2), where `state` is `{section_id, tld, typology, usable, checks: [{id, label, ok, detail}]}`:
+
+- `inspect_hierarchy` — `{ ok: true, request_id, data: { state, rebuild: { allowed, reason } } }`.
+- `generate_virtual_section` — on success `{ ok: true, request_id, data: { state, applied[], summary } }`; when the record cannot be made usable, `ok: false` with error code `tool.action_failed` and the extension keys `state` and `errors[]` beside `error` (see the examples below). A refused rebuild answers `ontology.teardown_refused` instead (below).
 
 !!! warning "Rebuild deletes the ontology, not the terms"
     The old label ("existing thesaurus data may be lost") was wrong, and being wrong in the scary direction meant nobody used the one control that fixes a broken ontology. A rebuild removes the TLD's ontology nodes and node records and re-creates them; the thesaurus records in `<tld>1` survive, and the root is re-linked to them afterwards.
@@ -100,27 +103,36 @@ A response on a record that needed repairing:
 
 ```json
 {
-    "result": true,
-    "msg": "Hierarchy 'al' is ready",
-    "errors": [],
-    "applied": [
-        "flagged active",
-        "provisioned the ontology (al0, al1, al2)",
-        "hierarchy45: created the root al1/1",
-        "hierarchy45: named the root al1/1 after the hierarchy"
-    ],
-    "state": { "tld": "al", "usable": true, "checks": [] }
+    "ok": true,
+    "request_id": "…",
+    "data": {
+        "state": { "tld": "al", "usable": true, "checks": [] },
+        "applied": [
+            "flagged active",
+            "provisioned the ontology (al0, al1, al2)",
+            "hierarchy45: created the root al1/1",
+            "hierarchy45: named the root al1/1 after the hierarchy"
+        ],
+        "summary": "Hierarchy 'al' is ready"
+    }
 }
 ```
 
-A refusal — the tool does **not** paper over an operator error:
+A refusal — the tool does **not** paper over an operator error. It answers HTTP 500 with the checklist `state` and the per-check `errors` beside the error, so the panel can re-render it. `tool.action_failed` is an operator-disclosure code, so `error.message` is always the registry's fixed sentence. The specific reason (for example, that the section named in *Real section tipo* (`hierarchy109`) is not a section) reaches the client in `errors` and in the failing check's `detail` in `state.checks`, and the server log records it under the `request_id`. The panel shows it from those keys, never from `message`:
 
 ```json
 {
-    "result": false,
-    "msg": "the source section 'actv1' (hierarchy109) is not a section — fix \"Real section tipo\" first",
-    "applied": [],
-    "state": { "usable": false, "checks": [] }
+    "ok": false,
+    "request_id": "…",
+    "error": {
+        "code": "tool.action_failed",
+        "category": "internal",
+        "message": "The tool action could not be completed",
+        "label_key": "error_tool_action_failed",
+        "retryable": false
+    },
+    "state": { "usable": false, "checks": [] },
+    "errors": [ … ]
 }
 ```
 

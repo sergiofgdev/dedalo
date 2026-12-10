@@ -32,7 +32,7 @@ import { z } from 'zod';
  * directly is the honest replacement: this grammar is what stands between an
  * operator's env var and an interpolated SQL identifier.
  */
-const SQL_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+export const SQL_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export const sqlIdentifier = z.string().regex(SQL_IDENTIFIER, 'must be a plain SQL identifier');
 export const sqlIdentifierList = z
   .string()
@@ -90,14 +90,28 @@ export const envBooleanDefault = (fallback: boolean) =>
 /** `envBoolean`, left undefined when absent or empty (the caller derives the meaning). */
 export const envBooleanOptional = z.preprocess(emptyToUndefined, envBoolean.optional());
 
+/**
+ * BASE_PATH's grammar: empty, or `/seg[/seg…]` — no trailing slash, no empty, `.` or `..`
+ * segment, only unreserved URL characters. EXPORTED FOR THE TESTS (zod 4 does not re-validate
+ * a default, see sqlIdentifier above).
+ */
+export const basePathSchema = z
+  .string()
+  .regex(/^(?:\/[A-Za-z0-9._~-]+)*$/, "must be empty or '/segment[/segment…]' (letters, digits, . _ ~ -), no trailing '/'")
+  .refine(value => !value.split('/').some(segment => segment === '.' || segment === '..'), "must not contain a '.' or '..' segment");
+
 const envSchema = z.object({
   DEPLOYMENT_MODE: z.enum(['apache', 'nginx', 'standalone']).default('apache'),
   PORT: z.coerce.number().default(3100),
   // Loopback by default: the expected deployment is behind Apache or nginx, so binding
   // 0.0.0.0 would publish the origin alongside the proxy rather than behind it.
   HOST: z.string().default('127.0.0.1'),
-  // The subpath the proxy mounts us under; router.ts strips it before matching.
-  BASE_PATH: z.string().default('/publication/server_api/v2'),
+  // The public subpath the API is served under (utils/base-path.ts): stripped from a request
+  // that carries it, and the prefix of every self-link (docs, spec URL, openapi `servers`).
+  // Empty = served from the root. The grammar is not cosmetic: the value is interpolated into
+  // the docs HTML (attributes and an inline script string) and the spec's YAML, so a quote,
+  // a space or a `..` segment would be markup or a different path, not a prefix.
+  BASE_PATH: basePathSchema.default('/publication/server_api/v2'),
   // Whether X-Forwarded-For / X-Real-IP may be believed when identifying the caller. The
   // headers are attacker-controlled, so believing them without a proxy in front is a
   // rate-limit bypass, not a rate limit (audit 2026-08-26, PUB-09) — and the rate limiter
@@ -155,15 +169,29 @@ const envSchema = z.object({
   // hold it; 0 switches Cache-Control to no-cache (revalidate every time), which is the
   // escape hatch for a publication that is being actively re-diffused.
   CACHE_MAX_AGE: z.coerce.number().int().min(0).default(60),
-  // The per-request bound. Every query runs inside a request, so this is what
-  // actually caps a slow statement's blast radius (504 + the connection released).
+  // The per-request bound: past it the client gets a 504, and every statement the request
+  // still sends is limited to what is left of it (db/pool.ts statementBoundMs), so the
+  // database stops too. 0 disables the request deadline.
   REQUEST_TIMEOUT_MS: z.coerce.number().int().min(0).default(10000),
+  // The per-STATEMENT bound, enforced by MariaDB itself (max_statement_time): a statement
+  // running longer is killed, its connection returns to the pool, the caller gets a 504.
+  // The only bound on the MCP endpoint, which the request deadline exempts. 0 disables it.
+  DB_STATEMENT_TIMEOUT_MS: z.coerce.number().int().min(0).default(10000),
 
   // Empty means the API is OPEN — see isAuthRequired below. That is the intended state for
   // a public publication; listing any key flips the whole surface to key-required.
   API_KEYS: z.string().default(''),
   // Requests per minute per client IP (a token bucket; security/rate-limiter.ts).
   RATE_LIMIT_RPM: z.coerce.number().default(100),
+  // IPv6 network length that counts as ONE client. An end site is handed at least a /64, so
+  // its owner rotates the low bits for free; keying on the full address handed out a fresh
+  // bucket per request (RCD-25). 64 is the smallest standard allocation — lower it (56, 48)
+  // to group harder, raise it only for a network you know assigns single addresses.
+  RATE_LIMIT_IPV6_PREFIX: z.preprocess(emptyToUndefined, z.coerce.number().int().min(16).max(128).default(64)),
+  // Most rate-limit buckets held at once — the limiter's memory bound. Beyond it, callers
+  // without a bucket share ONE overflow bucket until the sweep frees room, so a flood of
+  // identities can neither grow the process nor earn a quota each (security/rate-limiter.ts).
+  RATE_LIMIT_MAX_BUCKETS: z.preprocess(emptyToUndefined, z.coerce.number().int().min(1).default(100000)),
   // Wildcard by default because the dataset is public and meant to be read from browsers.
   // A specific origin additionally turns on Access-Control-Allow-Credentials, which the
   // spec forbids alongside `*` (security/cors.ts).
@@ -176,18 +204,23 @@ const envSchema = z.object({
   // no bytes itself — the media lives wherever the publication's web server puts it.
   MEDIA_BASE_URL: z.string().default('/dedalo/media'),
 
-  // The AV/indexation endpoints (/av-indexation-fragment, /records/:id/av-fragments)
-  // join a specific published shape: an interview record, its audiovisual media, its
-  // speakers, and the thesauri that index it. The rest of the API is schema-agnostic;
-  // these routes cannot be, because the join is the feature. The defaults are the
-  // Dédalo oral-history ontology, so a standard publication needs no configuration —
-  // a project that published under other names points these at its own tables.
-  AV_TABLE: sqlIdentifier.default('interview'),
+  // The AV/indexation endpoints (/av-indexation-fragment, /records/:id/av-fragments) read the
+  // shape Dédalo's oral-history diffusion publishes (the one API v1 reads): the AUDIOVISUAL
+  // record carries the transcription, the video path and the subtitles URL, one row per lang;
+  // the INTERVIEW points at its tapes and its speakers through JSON relation columns (arrays of
+  // section_id strings — an interview's id is not its tape's); the SPEAKER table holds names.
+  // A standard publication needs no configuration; one published under other names points
+  // these at its own. AV_THESAURUS_TABLES unset = every table carrying term_id, term and
+  // indexation (thesaurus table names are per install), read from the schema per database.
   AV_MEDIA_TABLE: sqlIdentifier.default('audiovisual'),
-  AV_SPEAKER_TABLE: sqlIdentifier.default('informant'),
   AV_TRANSCRIPTION_COLUMN: sqlIdentifier.default('rsc36'),
-  AV_VIDEO_COLUMN: sqlIdentifier.default('rsc35'),
-  AV_THESAURUS_TABLES: sqlIdentifierList.default('ts_themes,ts_onomastic,ts_chronological'),
+  AV_VIDEO_COLUMN: sqlIdentifier.default('video'),
+  AV_SUBTITLES_COLUMN: sqlIdentifier.default('subtitles'),
+  AV_TABLE: sqlIdentifier.default('interview'),
+  AV_INTERVIEW_MEDIA_COLUMN: sqlIdentifier.default('audiovisual'),
+  AV_INTERVIEW_SPEAKER_COLUMN: sqlIdentifier.default('informant'),
+  AV_SPEAKER_TABLE: sqlIdentifier.default('informant'),
+  AV_THESAURUS_TABLES: z.preprocess(emptyToUndefined, sqlIdentifierList.optional()),
 
   // envBoolean, not z.coerce.boolean(): MCP_ENABLED=false used to parse TRUE, so the
   // documented way to switch the agent surface off did nothing.
@@ -273,12 +306,16 @@ if (dbNames.length === 0) {
   process.exit(1);
 }
 
-/** The AV/indexation join shape (see AV_* in the schema above). */
+/** The AV/indexation shape (see AV_* in the schema above). */
 export const avSchema = {
-  table: config.AV_TABLE,
   mediaTable: config.AV_MEDIA_TABLE,
-  speakerTable: config.AV_SPEAKER_TABLE,
   transcriptionColumn: config.AV_TRANSCRIPTION_COLUMN,
   videoColumn: config.AV_VIDEO_COLUMN,
-  thesaurusTables: parseList(config.AV_THESAURUS_TABLES),
+  subtitlesColumn: config.AV_SUBTITLES_COLUMN,
+  table: config.AV_TABLE,
+  interviewMediaColumn: config.AV_INTERVIEW_MEDIA_COLUMN,
+  interviewSpeakerColumn: config.AV_INTERVIEW_SPEAKER_COLUMN,
+  speakerTable: config.AV_SPEAKER_TABLE,
+  /** null = discovered per database (av-indexation.service thesaurusTables). */
+  thesaurusTables: config.AV_THESAURUS_TABLES === undefined ? null : parseList(config.AV_THESAURUS_TABLES),
 } as const;

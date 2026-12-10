@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readNumber, readString } from '../../config/readers.ts';
+import { isRegexWhitespace, trimEndRegexWhitespace } from '../../core/concepts/linear_text.ts';
+import { CHUNK_TOKENS_CEILING } from '../bounds.ts';
 
 /**
  * Structure-aware SEMANTIC chunking — faithful port of PHP rag_chunker
@@ -77,7 +79,7 @@ interface StructuralUnit {
  * Chunker algorithm version, mixed into source_hash. Bump when the
  * segmentation/enrichment logic changes so a re-index re-embeds every chunk.
  */
-export const CHUNKER_VERSION = 'v1';
+export const CHUNKER_VERSION = 'v2'; // v2: bounded chunks (RCX-031)
 
 // Install-level chunking knobs (PHP rag catalog keys; per-component ontology
 // properties.rag config still overrides via ChunkOpts).
@@ -94,7 +96,9 @@ export function chunk(text: string, opts: ChunkOpts = {}): Chunk[] {
 	if (trimmed === '') return [];
 
 	const strategy = opts.strategy ?? DEFAULT_STRATEGY;
-	const maxTokens = opts.maxTokens ?? DEFAULT_MAX_TOKENS;
+	// A typed bound whatever the source (catalog key or ontology properties.rag):
+	// every emitted chunk is at most this many tokens (RCX-031).
+	const maxTokens = boundedChunkTokens(opts.maxTokens ?? DEFAULT_MAX_TOKENS);
 	const minTokens = opts.minTokens ?? DEFAULT_MIN_TOKENS;
 	const documentTitle = opts.documentTitle ?? '';
 	const embedder = opts.embedder;
@@ -190,11 +194,11 @@ export function parseDocumentUnits(text: string): StructuralUnit[] {
 			continue;
 		}
 
-		const hm = /^\s*\[h([1-6])\]\s*(.+?)\s*$/u.exec(line);
+		const hm = parseHeadingMarker(line);
 		if (hm) {
 			flush();
-			const level = Number.parseInt(hm[1] as string, 10);
-			const title = (hm[2] as string).trim();
+			const level = hm.level;
+			const title = hm.heading.trim();
 			currentHeadingPath = currentHeadingPath.slice(0, level - 1);
 			currentHeadingPath[level - 1] = title;
 			bufferCharStart = charCursor + lineLen;
@@ -320,61 +324,116 @@ export function segmentUnit(
 export function packSegments(segments: string[], maxTokens: number, minTokens: number): string[] {
 	const chunks: string[] = [];
 	let current = '';
-	let currentTok = 0;
 
 	for (const seg of segments) {
-		const segTok = estimateTokens(seg);
-
-		if (segTok > maxTokens) {
+		if (estimateTokens(seg) > maxTokens) {
 			if (current !== '') {
 				chunks.push(current);
 				current = '';
-				currentTok = 0;
 			}
 			for (const piece of hardSplit(seg, maxTokens)) chunks.push(piece);
 			continue;
 		}
-
-		if (currentTok + segTok <= maxTokens || current === '') {
-			current = current === '' ? seg : `${current}\n${seg}`;
-			currentTok += segTok;
+		if (current === '') {
+			current = seg;
+			continue;
+		}
+		// Measure the JOINED candidate, never a sum of per-segment estimates: the
+		// estimate is not additive (the joining newline is a char, and the char
+		// term of many short no-space sentences outgrows their summed maxima).
+		const joined = `${current}\n${seg}`;
+		if (estimateTokens(joined) <= maxTokens) {
+			current = joined;
 		} else {
 			chunks.push(current);
 			current = seg;
-			currentTok = segTok;
 		}
 	}
 	if (current !== '') chunks.push(current);
-
-	// orphan absorption: a final chunk below the floor merges into its prev
-	const n = chunks.length;
-	if (n >= 2 && estimateTokens(chunks[n - 1] as string) < minTokens) {
-		chunks[n - 2] = `${chunks[n - 2] as string}\n${chunks[n - 1] as string}`;
-		chunks.pop();
-	}
-
+	absorbOrphan(chunks, maxTokens, minTokens);
 	return chunks;
 }
 
-/** Last-resort sentence-boundary split of an oversize segment. */
+/**
+ * Orphan absorption: a final chunk below the floor merges into its prev — only
+ * when the merge stays within max_tokens (the bound wins over the floor).
+ */
+function absorbOrphan(chunks: string[], maxTokens: number, minTokens: number): void {
+	const n = chunks.length;
+	if (n < 2 || estimateTokens(chunks[n - 1] as string) >= minTokens) return;
+	const merged = `${chunks[n - 2] as string}\n${chunks[n - 1] as string}`;
+	if (estimateTokens(merged) > maxTokens) return;
+	chunks[n - 2] = merged;
+	chunks.pop();
+}
+
+/**
+ * Last-resort split of an oversize segment: on sentence boundaries, and a
+ * sentence that alone exceeds max_tokens (CJK prose, unpunctuated OCR/ASR) is
+ * cut by `windowCut` — no piece is ever over max_tokens (RCX-031).
+ */
 function hardSplit(text: string, maxTokens: number): string[] {
-	const sentences = splitSentences(text);
+	const pieces = splitSentences(text).flatMap((sentence) =>
+		estimateTokens(sentence) > maxTokens ? windowCut(sentence, maxTokens) : [sentence],
+	);
+	return packPieces(pieces, maxTokens);
+}
+
+/** Greedy space-joined packing of pieces (each ≤ bound) into runs ≤ bound tokens. */
+function packPieces(pieces: readonly string[], bound: number): string[] {
 	const out: string[] = [];
 	let cur = '';
-	let curTok = 0;
-	for (const s of sentences) {
-		const t = estimateTokens(s);
-		if (curTok + t > maxTokens && cur !== '') {
+	for (const piece of pieces) {
+		const next = cur === '' ? piece : `${cur} ${piece}`;
+		if (cur !== '' && estimateTokens(next) > bound) {
 			out.push(cur);
-			cur = s;
-			curTok = t;
+			cur = piece;
 		} else {
-			cur = cur === '' ? s : `${cur} ${s}`;
-			curTok += t;
+			cur = next;
 		}
 	}
 	if (cur !== '') out.push(cur);
 	return out;
+}
+
+/** `text` in runs of at most `size` code points. */
+function codePointWindows(text: string, size: number): string[] {
+	const points = [...text];
+	const out: string[] = [];
+	for (let start = 0; start < points.length; start += size) {
+		out.push(points.slice(start, start + size).join(''));
+	}
+	return out;
+}
+
+/**
+ * Cut `text` into pieces of at most `maxTokens` (estimateTokens): on whitespace
+ * where there is any, and a run with none (a CJK paragraph, a pasted hash) every
+ * `maxTokens × 2` code points — two code points per token keeps a single run
+ * under both of estimateTokens' measures (chars/4, words × 1.3).
+ */
+export function windowCut(text: string, maxTokens: number): string[] {
+	const bound = Math.max(MIN_CHUNK_TOKENS, Math.trunc(maxTokens));
+	const pieces = text
+		.split(/\s+/u)
+		.filter((word) => word !== '')
+		.flatMap((word) => codePointWindows(word, bound * 2));
+	return packPieces(pieces, bound);
+}
+
+/** The first `maxTokens` of `text` (windowCut's first piece) — a budget fit. */
+export function truncateToTokens(text: string, maxTokens: number): string {
+	if (estimateTokens(text) <= maxTokens) return text;
+	return windowCut(text, maxTokens)[0] ?? '';
+}
+
+/** The smallest chunk bound (below it a code-point window cannot satisfy estimateTokens). */
+const MIN_CHUNK_TOKENS = 16;
+
+/** Clamp a configured chunk size to [MIN_CHUNK_TOKENS, CHUNK_TOKENS_CEILING]. */
+export function boundedChunkTokens(requested: number): number {
+	const finite = Number.isFinite(requested) ? Math.trunc(requested) : MIN_CHUNK_TOKENS;
+	return Math.min(Math.max(finite, MIN_CHUNK_TOKENS), CHUNK_TOKENS_CEILING);
 }
 
 /** Contextual-retrieval header + raw chunk: "{title › heading}\n{raw}". */
@@ -382,6 +441,99 @@ export function buildEmbedText(documentTitle: string, headingPath: string, raw: 
 	const headerParts = [documentTitle.trim(), headingPath.trim()].filter((s) => s !== '');
 	if (headerParts.length === 0) return raw;
 	return `${headerParts.join(' › ')}\n${raw}`;
+}
+
+/** The characters a regex `.` does not match (all of them are `\s` too). */
+const LINE_TERMINATORS = '\n\r\u2028\u2029';
+
+/** Index of the first non-`\s` character of `text` at or after `from`. */
+function skipRegexWhitespace(text: string, from: number): number {
+	let index = from;
+	while (index < text.length && isRegexWhitespace(text.charAt(index))) index += 1;
+	return index;
+}
+
+/**
+ * The `(.+?)` of the retired heading pattern when the body is NOT blank: the
+ * body minus its trailing whitespace — unless a line terminator sits inside
+ * it, which `.` cannot cross (no match then).
+ */
+function headingBody(line: string, bodyStart: number): string | null {
+	const body = trimEndRegexWhitespace(line.slice(bodyStart));
+	for (const char of body) if (LINE_TERMINATORS.includes(char)) return null;
+	return body;
+}
+
+/**
+ * The `(.+?)` when the body IS blank: `\s*` gives back characters until `.+?`
+ * can take ONE that is not a line terminator — the last such whitespace
+ * character after the marker (`'[h1]  '` matches, `'[h1]'` and `'[h1]\n'` do not).
+ */
+function blankHeadingBody(line: string, from: number): string | null {
+	for (let index = line.length - 1; index >= from; index -= 1) {
+		if (!LINE_TERMINATORS.includes(line.charAt(index))) return line.charAt(index);
+	}
+	return null;
+}
+
+/**
+ * A `[hN] title` structural marker line: the level and the raw heading (the
+ * caller trims it) — the retired `/^\s*\[h([1-6])\]\s*(.+?)\s*$/u`, captures
+ * included, in one pass (W3 ReDoS lint, G2 class: the `\s*(.+?)\s*$` overlap
+ * was quadratic on a long whitespace run; a document's text is user data).
+ */
+export function parseHeadingMarker(line: string): { level: number; heading: string } | null {
+	const open = skipRegexWhitespace(line, 0);
+	const digit = line.charAt(open + 2);
+	if (!line.startsWith('[h', open) || digit < '1' || digit > '6' || line.charAt(open + 3) !== ']') {
+		return null;
+	}
+	const bodyStart = skipRegexWhitespace(line, open + 4);
+	const heading =
+		bodyStart < line.length ? headingBody(line, bodyStart) : blankHeadingBody(line, open + 4);
+	return heading === null ? null : { level: Number(digit), heading };
+}
+
+/** Sentence terminators that need whitespace after them to end a sentence. */
+const LATIN_TERMINATORS = '.!?';
+/** CJK terminators: they end a sentence where they stand. */
+const CJK_TERMINATORS = '\u3002\uff01\uff1f';
+
+/**
+ * End of the separator the retired `(?<=[.!?])\s+|(?<=[。！？])\s*` (u) matches
+ * at `at`, or -1: a whitespace run after a Latin terminator (at least one
+ * character), any run (possibly empty) after a CJK one.
+ */
+function sentenceSeparatorEnd(text: string, at: number): number {
+	const before = text.charAt(at - 1);
+	const isLatin = at > 0 && LATIN_TERMINATORS.includes(before);
+	const isCjk = at > 0 && CJK_TERMINATORS.includes(before);
+	if (!isLatin && !isCjk) return -1;
+	const end = skipRegexWhitespace(text, at);
+	return end > at || isCjk ? end : -1;
+}
+
+/**
+ * `text.split` on the retired `(?<=[.!?])\s+|(?<=[。！？])\s*` (u) without the lookbehinds the
+ * ReDoS checker cannot model (W3 lint): the spec's split loop, verbatim — an
+ * empty separator right where the previous piece ended is skipped.
+ */
+export function splitAtSentenceEnds(text: string): string[] {
+	const parts: string[] = [];
+	let pieceStart = 0;
+	let at = 0;
+	while (at < text.length) {
+		const end = sentenceSeparatorEnd(text, at);
+		if (end === -1 || end === pieceStart) {
+			at += 1;
+			continue;
+		}
+		parts.push(text.slice(pieceStart, at));
+		pieceStart = end;
+		at = end;
+	}
+	parts.push(text.slice(pieceStart));
+	return parts;
 }
 
 /**
@@ -392,7 +544,9 @@ export function buildEmbedText(documentTitle: string, headingPath: string, raw: 
 export function splitSentences(text: string): string[] {
 	const normalised = text.replace(/\s+/gu, ' ').trim();
 	if (normalised === '') return [];
-	const parts = normalised.split(/(?<=[.!?。！？])\s+/u);
+	// Latin terminators need the following whitespace (decimals, abbreviations);
+	// CJK ones end a sentence where they stand — CJK prose puts no space after them.
+	const parts = splitAtSentenceEnds(normalised);
 	const out = parts.map((p) => p.trim()).filter((p) => p !== '');
 	return out.length === 0 ? [normalised] : out;
 }

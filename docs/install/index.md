@@ -35,7 +35,7 @@ The Production route installs from a **release archive** — or from a git check
 | a release archive (Production) | the official code server publishes each release at `https://master7.dedalo.dev/dedalo/install/code/<version>/<version>.zip`, and its sha256 beside it, at the same address with `.sha256` added. The releases are also listed at `https://github.com/dedalia-org/dedalo/releases` |
 | a checkout (Docker, Trial, Developer — or Production at a release tag) | `git clone https://github.com/dedalia-org/dedalo.git`, then `git checkout v<version>` for a release. Keep the git remote: a Docker update builds from the release's tag. Under `sudo`, the bootstrap installs the installer's dependencies as the checkout's owner: root never writes in it |
 
-Unpack the archive and run `install.sh` from it, or let the bootstrap fetch and check it for you:
+Unpack the archive and run `install.sh` from it, or let the bootstrap fetch and check it for you. `install.sh` is a copy you downloaded, never the one inside the instance folder.
 
 ```shell
 sudo sh install.sh --release https://master7.dedalo.dev/dedalo/install/code/<version>/<version>.zip \
@@ -65,7 +65,7 @@ A Debian installed with a root password has no `sudo`, and these pages assume it
 
 ## One command
 
-Every install starts the same way, from the release (or the checkout) of Dédalo:
+Every install starts the same way, from the release (or the checkout) of Dédalo. `install.sh` is a copy you downloaded, never the one inside the instance folder.
 
 ```shell
 sudo sh install.sh        # production: it changes the host, so it runs as root
@@ -147,6 +147,8 @@ The installer never installs Docker and never changes the firewall: it checks Do
 - **[Several instances on one host](multi_instance.md)** — the named-instance model and what instances share.
 - **[Install by hand](manual_install.md)** — the Production route without the installer: every host step as the commands and files it consists of, for administrators who install by hand, and for migrated v6 hosts.
 - **[Publication host agent](publication_host.md)** — optional: serve the public website and the Publication APIs from a separate server.
+  - [One machine, from the panel](publication_host_one_machine.md) · [Two machines](publication_host_two_machines.md) · [Manual install reference](publication_host_manual.md) · [Troubleshooting](publication_host_troubleshooting.md)
+  - Shared: [How it fits together](publication_host_concepts.md) · [Guided install reference](publication_host_init.md) · [RHEL, Rocky and Alma](publication_host_rhel.md) · [Running a publication host](publication_host_operations.md)
 - **[H.264 streaming module](install_h264_module.md)** — serve audiovisual fragments by time range.
 
 ### Installation helpers

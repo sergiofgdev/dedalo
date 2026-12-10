@@ -86,9 +86,17 @@
  *      WC-2026-11-04-ontology-machine-names; machine_name_save.ts): a key write
  *      onto an ontology node record (`<tld>0`, or a localontology0 override)
  *      touching the name / flag / label / model keys runs INSIDE one transaction
- *      with its own row lock and verdict: the save entries REFUSE a write that
- *      would introduce a machine-name violation (typed `ontology.machine_name_*`,
- *      400), the atomic append likewise; the RESTORE entries (persistRestoredKeys,
+ *      with its own row lock and verdict, in the MODE its entry declares
+ *      (KeyWriteMode.machineNames, owner decisions D4–D7): `stage` — the user
+ *      save entry (persistRecordKeys) and the atomic append COMMIT a write that
+ *      introduces a STAGED kind (without_flag / required / flag_mismatch), the
+ *      record registered for the post-commit `ontology.machine_name_staged`
+ *      notice, and REFUSE a hard one (invalid, the D5 emptying, every override
+ *      kind); `strict` — the removal and observer entries (a record delete's
+ *      inverse strip of ontology6 included) refuse EVERY introduced violation
+ *      (typed `ontology.machine_name_*`, 400, rolled back), as does any write
+ *      run inside machine_name_save.ts withStrictMachineNameRules (the
+ *      converter); `convert` — the RESTORE entries (persistRestoredKeys,
  *      persistRecordColumns, the birth) are never refused — the restored state
  *      passes through the conversion kernel (ontology/machine_name_rules.ts).
  *      Armed only on an ontology that defines ontology43 + ontology44.
@@ -116,6 +124,25 @@
  *      caller is admitted, root included. The one write let through is the
  *      login-time cost upgrade (same password, re-hashed), recognised by its own
  *      scope. Gate: test/unit/root_password_write_refusal_native.test.ts.
+ *   3k. A COVERED OBSERVER SLOT IS NOT HAND-EDITED (owner ruling 2026-11-27 —
+ *      the dated addendum on WC-2026-09-30-record-write-obligation-ledger): a
+ *      set_dato_external mirror is derived data. A hand write
+ *      (persistRecordKeys) is judged under the row lock (coveredSlotWriteKept):
+ *      the same items BY ADDRESS, the save path's own rewrites set aside; a
+ *      pure reorder lands only on a 'stored'-order law (a 'desired'-order law
+ *      owns the order) — else `record.derived_slot`, nothing is written; the
+ *      atomic append and the portal unlink refuse it outright. The machinery's
+ *      own doors (mirror, re-save, restore, removal law, birth) are unchanged.
+ *      Gate: test/unit/covered_slot_write_refusal_native.test.ts.
+ *   3l. A USERNAME NAMES ONE ACCOUNT (RCD-19 sibling —
+ *      WC-2026-11-28-username-unique-on-save; username_rule.ts): a write onto a
+ *      users record (dd128) that ADDS a dd132 value another dd128 record holds is
+ *      refused (`resource.conflict`, 409, nothing written) by EVERY entry — the
+ *      key entries (own transaction: added targets, then the owner row, then the
+ *      value's claim lock), the atomic append, the whole-record write, the birth
+ *      and the INSERT doors' birth judge (assertBirthLocatorTargetsLive). Login
+ *      fails closed on a shared name, so a collision written was a lockout.
+ *      Gate: test/unit/username_unique_save_native.test.ts.
  *   4. THE COMPONENT_IMAGE SVG ENVELOPE — a `media`-column write persists any
  *      `svg_file_data` its items carry to the .svg overlay file BEFORE the row
  *      write (PHP component_image::save → create_svg_file, which likewise
@@ -131,8 +158,10 @@
  * for the mapping of the concept onto TS.
  */
 
+import { incrementCounter } from '../api/counters.ts';
 import { canonicalEquals, canonicalJson } from '../concepts/canonical_json.ts';
 import { ACTIVITY_SECTION_TIPO, AUDIT_TIPOS } from '../concepts/section.ts';
+import { canonicalizeStoredSectionId } from '../concepts/section_id.ts';
 import { type MatrixJsonbColumn, readMatrixRecord } from '../db/matrix.ts';
 import {
 	appendMatrixKeyItems,
@@ -171,7 +200,9 @@ import {
 	type WriteReceipt,
 } from './obligation_ledger.ts';
 import { projectOntologyRecordLifecycle } from './ontology_projection.ts';
+import { ownedCopy } from './owned_value.ts';
 import { fireRagRecordEvent, fireSaveEvent } from './save_event.ts';
+import { assertUsernamesFree, isUsernameKey, usernameItemsOfColumns } from './username_rule.ts';
 
 /** The record a write targets. The table comes from the ontology (getMatrixTableFromTipo). */
 export interface RecordWriteTarget {
@@ -192,7 +223,22 @@ export type SavePathItem = MatrixKeyWrite;
  * the savePath) or PHP itself skips it (system/maintenance writes that must
  * not touch the modified metadata, e.g. cache regeneration).
  */
-export type AuditStamp = { userId: number; now?: Date } | false;
+/** The two halves of the modified-audit pair — the only keys `AuditStamp.only` may name. */
+export type ModifiedAuditTipo = (typeof AUDIT_TIPOS)['modifiedByUser' | 'modifiedDate'];
+
+export type AuditStamp =
+	| {
+			userId: number;
+			now?: Date;
+			/**
+			 * Stamp ONLY this half of the pair (`AUDIT_TIPOS.modifiedByUser` |
+			 * `.modifiedDate`): a write that carries the OTHER half from its own source
+			 * (the CSV import's one-sided modified column, RCX-231) — the missing half is
+			 * the writer's, in the SAME update as the value. Absent: both halves.
+			 */
+			only?: ModifiedAuditTipo;
+	  }
+	| false;
 
 /**
  * WHO the derived writes run as, and where the interactive caller wants the
@@ -213,6 +259,18 @@ export interface WriteDerivation {
 	 * the value it handed in. Key entries only.
 	 */
 	onWritten?: (written: readonly SavePathItem[]) => void;
+	/**
+	 * §3j — WHOLE-RECORD writes only (persistRecordColumns): on the ROOT user record
+	 * (dd128/-1), keep the LIVE password (dd133) instead of writing the image's — the
+	 * Time Machine whole-record restore of root (S07-Q7, owner ruling 2026-11-27,
+	 * WC-2026-11-27-root-account-operator: "strip dd133, restore the rest"). Read
+	 * under the row lock, so a racing operator reset is never undone. Ignored on
+	 * every other target; without it a whole-record write that changes root's
+	 * password is refused exactly as before.
+	 */
+	keepRootPassword?: true;
+	/** Told the component keys `keepRootPassword` actually kept (the image differed from live). */
+	onKept?: (keys: readonly string[]) => void;
 }
 
 /**
@@ -226,7 +284,7 @@ export function buildModifiedAuditWrites(sectionTipo: string, audit: AuditStamp)
 		return [];
 	}
 	const now = audit.now ?? new Date();
-	return [
+	const writes: SavePathItem[] = [
 		{
 			column: 'relation',
 			key: AUDIT_TIPOS.modifiedByUser,
@@ -238,6 +296,25 @@ export function buildModifiedAuditWrites(sectionTipo: string, audit: AuditStamp)
 			value: [auditDateItem(now)],
 		},
 	];
+	return audit.only === undefined ? writes : modifiedHalf(writes, audit.only, sectionTipo);
+}
+
+/** The one stamp `only` names (AuditStamp.only). */
+function modifiedHalf(
+	writes: readonly SavePathItem[],
+	only: unknown,
+	sectionTipo: string,
+): SavePathItem[] {
+	const half = writes.filter((write) => write.key === only);
+	// a value outside the pair would filter BOTH stamps away: an unstamped save that never
+	// said skipModifiedStamp (review fold 15299b0d88..24b2d7e0e0 #4) — refused, typed
+	if (half.length !== 1) {
+		throw new DedaloError('internal.invariant', {
+			message: `buildModifiedAuditWrites: 'only' must name one half of the modified pair (${AUDIT_TIPOS.modifiedByUser} | ${AUDIT_TIPOS.modifiedDate}), got '${String(only)}'`,
+			coordinates: { section_tipo: sectionTipo },
+		});
+	}
+	return half;
 }
 
 /**
@@ -258,8 +335,12 @@ export async function persistRecordKeys(
 		door: 'persistRecordKeys',
 		law: 'save',
 		ledger: true,
-		coveredSlots: 'change',
+		// §3k — a hand write of a COVERED observer slot changes no item (a pure
+		// reorder, or the same value), or it is refused (record.derived_slot).
+		coveredSlots: 'refuse',
 		targets: 'verify',
+		// §3g — a user's component save: a staged machine-name kind commits (D4).
+		machineNames: 'stage',
 	});
 }
 
@@ -289,6 +370,7 @@ export async function persistRestoredKeys(
 		law: 'save',
 		ledger: true,
 		coveredSlots: 'recompute',
+		machineNames: 'convert',
 		targets: {
 			exempt:
 				'a restore writes a PAST value verbatim (Time Machine); a locator to a since-deleted ' +
@@ -300,10 +382,11 @@ export async function persistRestoredKeys(
 /**
  * THE REMOVAL-LAW entry (§3e): identical to persistRecordKeys, except that EVERY
  * relation key it writes is re-indexed (P1-7 — the removal doors' law), not only
- * an autocomplete_hi one. Exactly three doors may take it — the portal locator
+ * an autocomplete_hi one. Exactly four doors may take it — the portal locator
  * delete (relations/save.ts deletePortalLocator), the record delete's
- * inverse-reference strip and the data wipe (delete_record.ts) — enumerated by
- * write_obligations_tripwire leg B4.
+ * inverse-reference strip and the data wipe (delete_record.ts), and the
+ * dataframe orphan fix's frame strip (relations/dataframe.ts stripSlotOrphans,
+ * RCX-276) — enumerated by write_obligations_tripwire leg B4.
  */
 export async function persistRelationRemovalKeys(
 	target: RecordWriteTarget,
@@ -316,6 +399,8 @@ export async function persistRelationRemovalKeys(
 		law: 'removal',
 		ledger: true,
 		coveredSlots: 'change',
+		// §3g — D7: an automated removal (a delete's inverse strip) never stages.
+		machineNames: 'strict',
 		targets: { exempt: 'the removal doors only remove locators: nothing is added' },
 	});
 }
@@ -339,6 +424,7 @@ export async function persistObserverMirrorKeys(
 		law: 'save',
 		ledger: false,
 		coveredSlots: 'change',
+		machineNames: 'strict',
 		targets: {
 			exempt:
 				'a mirror is DERIVED from truth: a referencer deleted meanwhile triggers its own ' +
@@ -375,6 +461,7 @@ export async function persistObserverResaveKeys(
 		law: 'save',
 		ledger: false,
 		coveredSlots: 'change',
+		machineNames: 'strict',
 		targets: 'verify',
 	});
 }
@@ -385,17 +472,27 @@ interface KeyWriteMode {
 	/** false = cascade-owned (no ledger entry, no before-image read). */
 	ledger: boolean;
 	/**
-	 * What a written COVERED OBSERVER slot declares: `change` — like any key (an
-	 * ordinary save of a mirror is the curator's value, owner decision pending in
-	 * WC-2026-09-30-record-write-obligation-ledger); `recompute` — a restored past
-	 * derivation: never propagated, recomputed after COMMIT (persistRestoredKeys).
+	 * What a written COVERED OBSERVER slot declares: `change` — like any key (the
+	 * observer machinery's own doors: the mirror recompute, the re-save, the
+	 * removal law's strip/wipe — a derivation, or a removal the death recompute
+	 * re-derives); `recompute` — a restored past derivation: never propagated,
+	 * recomputed after COMMIT (persistRestoredKeys); `refuse` — a HAND write
+	 * (persistRecordKeys, §3k): judged under the row lock, refused
+	 * (`record.derived_slot`) unless its item multiset equals the stored one.
 	 */
-	coveredSlots: 'change' | 'recompute';
+	coveredSlots: 'change' | 'recompute' | 'refuse';
 	/**
 	 * §3h — whether an ADDED locator's target is locked and judged (`verify`), or
 	 * the entry is exempt, with the reason stated where the census reads it.
 	 */
 	targets: 'verify' | { exempt: string };
+	/**
+	 * §3g — how the machine-name verdict applies to this entry: `stage` (a user's
+	 * save: staged kinds commit, hard kinds refused), `strict` (automation, D7:
+	 * every introduced violation refused), `convert` (a restore: never refused,
+	 * converted). Inside withStrictMachineNameRules every `stage` is strict.
+	 */
+	machineNames: 'stage' | 'strict' | 'convert';
 }
 
 /** The COVERED OBSERVER slots among a savePath's relation keys (a restored past derivation). */
@@ -427,18 +524,189 @@ async function planKeyObligations(
 	observed: SavePathItem[];
 	indexed: SavePathItem[];
 	recomputed: string[];
+	guarded: string[];
 	targeted: SavePathItem[];
 }> {
 	// A restored covered slot is RECOMPUTED, never declared as a change (see mode.coveredSlots).
 	const recomputed =
 		mode.ledger && mode.coveredSlots === 'recompute' ? await coveredSlotKeys(savePath) : [];
+	// §3k — a hand-written covered slot is JUDGED under the row lock.
+	const guarded = mode.coveredSlots === 'refuse' ? await coveredSlotKeys(savePath) : [];
 	const observed = mode.ledger ? await observedItems(savePath, recomputed) : [];
 	return {
 		observed,
 		indexed: await indexedRelationItems(savePath, mode.law),
 		recomputed,
+		guarded,
 		targeted: targetedItems(savePath, mode),
 	};
+}
+
+/**
+ * §3k — THE DERIVED-SLOT REFUSAL (owner ruling 2026-11-27, the dated addenda on
+ * WC-2026-09-30-record-write-obligation-ledger). A COVERED observer slot is
+ * derived data: the recompute rebuilds it from truth, so a hand edit it would
+ * not keep must never land (it would silently vanish). Each guarded key's
+ * value AS IT WILL BE STORED (after the save rules) is judged against the
+ * stored value under the row lock by coveredSlotWriteKept, in the law's merge
+ * order (EXTERNAL_LAW_ORDER): what the next recompute keeps passes; anything
+ * else throws `record.derived_slot`, counted `record_derived_slot_refused`, and
+ * the transaction rolls back (no value, no TM row, no activity row).
+ */
+async function assertGuardedKeys(
+	target: RecordWriteTarget,
+	guarded: readonly string[],
+	savePath: readonly SavePathItem[],
+	door: string,
+	befores: ReadonlyMap<string, unknown[]>,
+): Promise<void> {
+	const { coveredObserverOrder } = await import('../section/record/observers.ts');
+	for (const item of savePath) {
+		if (!isGuardedRelationItem(item, guarded)) continue;
+		const before =
+			befores.get(keySlot(item.column, item.key)) ?? (await lockedKeyImage(target, item, door));
+		// A guarded key IS covered; a law that stopped classifying mid-request reads as the strict order.
+		const order = (await coveredObserverOrder(item.key)) ?? 'desired';
+		if (coveredSlotWriteKept(before, asItems(item.value), order)) continue;
+		throw derivedSlotRefusal(target, item.key, door);
+	}
+}
+
+/** A save-path item writing a guarded (covered) relation key. */
+function isGuardedRelationItem(item: SavePathItem, guarded: readonly string[]): boolean {
+	return item.column === 'relation' && guarded.includes(item.key);
+}
+
+/**
+ * Keys the save path REWRITES on every item, whatever the caller sent — never a
+ * curator's statement, so never judged: `from_component_tipo` (forced to the
+ * slot) and the client-only keys (`paginated_key`, `close_modal`).
+ */
+const DERIVED_SLOT_REWRITTEN_KEYS: readonly string[] = [
+	'from_component_tipo',
+	'paginated_key',
+	'close_modal',
+];
+
+/**
+ * Keys the save path FILLS on an item that lacks them (the item `id` stamp, the
+ * relation `type`, a translatable slot's `lang`): judged only when the STORED
+ * item carries one — a PHP-era item without them is not changed by the fill.
+ */
+const DERIVED_SLOT_FILLED_KEYS: readonly string[] = ['id', 'type', 'lang'];
+
+/**
+ * Whether a hand write of a covered slot only states what the next recompute
+ * KEEPS. Items are matched by ADDRESS (section_tipo + canonical section_id —
+ * the merge identity, external_laws/merge.ts mirrorKey), first occurrence each
+ * (the merge keeps the first; the set_data door drops later duplicates):
+ *   - the same addresses, each item unchanged (canonical bytes, the save-path
+ *     keys above set aside, section_id canonical — a legacy string id is the
+ *     same address) — an add, a remove, a swap or an edited item is refused;
+ *   - order: a 'stored' law keeps the stored order, so a pure PERMUTATION
+ *     lands; a 'desired' law rebuilds the bag in ITS order (the order is the
+ *     value), so a reorder would vanish and is refused.
+ */
+export function coveredSlotWriteKept(
+	stored: readonly unknown[],
+	written: readonly unknown[],
+	order: 'stored' | 'desired',
+): boolean {
+	const before = itemsByAddress(stored);
+	const after = itemsByAddress(written);
+	if (before.size !== after.size) return false;
+	const afterAddresses = [...after.keys()];
+	let position = 0;
+	for (const [address, storedItem] of before) {
+		if (!storedItemKept(address, storedItem, after, afterAddresses[position], order)) return false;
+		position++;
+	}
+	return true;
+}
+
+/**
+ * One stored item survives the write: (a 'desired' law) the written bag holds
+ * its address at the same position, and the item written there is unchanged.
+ */
+function storedItemKept(
+	address: string,
+	storedItem: unknown,
+	after: ReadonlyMap<string, unknown>,
+	writtenAddressAtPosition: string | undefined,
+	order: 'stored' | 'desired',
+): boolean {
+	if (order === 'desired' && writtenAddressAtPosition !== address) return false;
+	const writtenItem = after.get(address);
+	return writtenItem !== undefined && sameDerivedItem(storedItem, writtenItem);
+}
+
+/** A slot's items keyed by address, first occurrence each, in order. */
+function itemsByAddress(items: readonly unknown[]): Map<string, unknown> {
+	const byAddress = new Map<string, unknown>();
+	for (const item of items) {
+		const address = derivedItemAddress(item);
+		if (!byAddress.has(address)) byAddress.set(address, item);
+	}
+	return byAddress;
+}
+
+/** The merge identity of an item (a non-locator item is its own canonical bytes). */
+function derivedItemAddress(item: unknown): string {
+	if (item === null || typeof item !== 'object' || Array.isArray(item)) return canonicalJson(item);
+	const locator = item as { section_tipo?: unknown; section_id?: unknown };
+	return `${String(locator.section_tipo)}|${String(canonicalizeStoredSectionId(locator.section_id))}`;
+}
+
+/** One stored item vs the item written at its address, the save path's own rewrites set aside. */
+function sameDerivedItem(stored: unknown, written: unknown): boolean {
+	if (!isPlainItem(stored) || !isPlainItem(written))
+		return canonicalJson(stored) === canonicalJson(written);
+	const project = (item: Record<string, unknown>) => {
+		const projected: Record<string, unknown> = { ...item };
+		for (const key of DERIVED_SLOT_REWRITTEN_KEYS) delete projected[key];
+		for (const key of DERIVED_SLOT_FILLED_KEYS) {
+			if (!Object.hasOwn(stored, key)) delete projected[key];
+		}
+		if ('section_id' in projected) {
+			projected.section_id = canonicalizeStoredSectionId(projected.section_id);
+		}
+		return canonicalJson(projected);
+	};
+	return project(stored) === project(written);
+}
+
+function isPlainItem(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** §3k — the typed refusal of a hand write that changes a covered slot's items (counted). */
+function derivedSlotRefusal(target: RecordWriteTarget, tipo: string, door: string): DedaloError {
+	incrementCounter('record_derived_slot_refused');
+	return new DedaloError('record.derived_slot', {
+		message: `${door}: write refused to the COVERED observer slot '${tipo}' @ ${target.sectionTipo}/${target.sectionId} — derived data (recomputed from the records that reference it); only a reorder of its stored items may be written by hand, and only when its law keeps the stored order`,
+		coordinates: {
+			section_tipo: target.sectionTipo,
+			section_id: target.sectionId,
+			tipo,
+		},
+	});
+}
+
+/**
+ * §3k at the doors that never reach writeKeys with a stored value to compare —
+ * the atomic append (an append exists to ADD) and the portal unlink (a removal):
+ * a covered relation key is refused outright. Exported for the unlink door
+ * (relations/save.ts deletePortalLocator).
+ */
+export async function assertNotCoveredSlot(
+	target: RecordWriteTarget,
+	column: MatrixJsonbColumn,
+	tipo: string,
+	door: string,
+): Promise<void> {
+	if (column !== 'relation') return;
+	const { isCoveredObserverTipo } = await import('../section/record/observers.ts');
+	if (await isCoveredObserverTipo(tipo)) throw derivedSlotRefusal(target, tipo, door);
 }
 
 /**
@@ -760,11 +1028,14 @@ async function applySaveRulesToBag(
  */
 async function writeKeyEntry(
 	target: RecordWriteTarget,
-	givenPath: readonly SavePathItem[],
+	callerPath: readonly SavePathItem[],
 	audit: AuditStamp,
 	derived: WriteDerivation,
 	mode: KeyWriteMode,
 ): Promise<void> {
+	// THE COPY-ON-WRITE LAW (RCX-026, owned_value.ts): the rules below work on the
+	// door's own copy — the caller's values are never written.
+	const givenPath = ownedCopy(callerPath);
 	assertSavePathNotEmpty(target, givenPath, mode.door);
 	// 3j. ROOT'S PASSWORD — before anything is read, locked or hashed further.
 	await refuseRootPasswordChange(
@@ -784,12 +1055,37 @@ async function writeKeyEntry(
 		await withTransaction(async () => {
 			// §3h — the ADDED targets' locks before the verdict's row lock (the one order).
 			await lockAddedTargetsAhead(target, targetedItems(ruledPath, mode));
-			const savePath = await machineNameRuledPath(target, ruledPath, mode.door);
+			const savePath = await machineNameRuledPath(target, ruledPath, mode);
 			await writeKeys(target, savePath, audit, derived, mode);
 		});
 		return;
 	}
-	await writeKeys(target, ruledPath, audit, derived, mode);
+	await writeUsernameRuledKeys(target, ruledPath, mode, () =>
+		writeKeys(target, ruledPath, audit, derived, mode),
+	);
+}
+
+/**
+ * §3l — a key write that names a users record's username (dd128 dd132) runs in
+ * ONE transaction with its verdict: the added targets locked first (§3h's one
+ * order), then the owner row (the stored names — what the write does not ADD),
+ * then the claim of every added name (username_rule.ts); a refusal rolls the
+ * write back. Every other write: `write` as is.
+ */
+async function writeUsernameRuledKeys(
+	target: RecordWriteTarget,
+	savePath: readonly SavePathItem[],
+	mode: KeyWriteMode,
+	write: () => Promise<void>,
+): Promise<void> {
+	const item = savePath.find((entry) => isUsernameKey(target.sectionTipo, entry.column, entry.key));
+	if (item === undefined) return write();
+	await withTransaction(async () => {
+		await lockAddedTargetsAhead(target, targetedItems(savePath, mode));
+		const stored = await lockedKeyImage(target, item, mode.door);
+		await assertUsernamesFree(target, item.value, stored, mode.door);
+		await write();
+	});
 }
 
 /** §3g scope: an ontology node record write the rules read, on an ontology that defines them. */
@@ -803,17 +1099,18 @@ async function machineNameRulesApply(
 }
 
 /**
- * §3g verdict, inside the write's transaction: a RESTORE entry's path through the
- * conversion kernel (never refused); every other entry's path checked as given
- * (a refusal throws a typed `ontology.machine_name_*`).
+ * §3g verdict, inside the write's transaction: a `convert` entry's path through
+ * the conversion kernel (never refused); every other entry's path judged as
+ * given in its declared mode (a refusal throws a typed `ontology.machine_name_*`;
+ * a staged write commits and is registered for its notice).
  */
 async function machineNameRuledPath(
 	target: RecordWriteTarget,
 	savePath: readonly SavePathItem[],
-	door: string,
+	mode: KeyWriteMode,
 ): Promise<readonly SavePathItem[]> {
-	if (door === 'persistRestoredKeys') return convertRestoredKeys(target, savePath, door);
-	await assertMachineNameWrite(target, savePath);
+	if (mode.machineNames === 'convert') return convertRestoredKeys(target, savePath, mode.door);
+	await assertMachineNameWrite(target, savePath, mode.machineNames);
 	return savePath;
 }
 
@@ -823,12 +1120,18 @@ async function machineNameRuledPath(
  * target to lock, a parent link's cycle check, an image_id stem to judge.
  */
 function needsTransactionPath(
-	plan: { observed: readonly unknown[]; indexed: readonly unknown[]; targeted: readonly unknown[] },
+	plan: {
+		observed: readonly unknown[];
+		indexed: readonly unknown[];
+		targeted: readonly unknown[];
+		guarded: readonly unknown[];
+	},
 	parentLink: boolean,
 	stemRuled: boolean,
 ): boolean {
 	return (
 		plan.observed.length > 0 ||
+		plan.guarded.length > 0 ||
 		plan.indexed.length > 0 ||
 		plan.targeted.length > 0 ||
 		parentLink ||
@@ -881,13 +1184,17 @@ async function stemRuledPath(
  * (`relation.target_deleted` — the insert rolls back with the counter, as a
  * `tree.cycle` refusal does). MUST run inside the insert's transaction. The
  * chokepoint's own birth entry (persistRecordBirth — an undelete, history
- * verbatim) stays exempt as persistRestoredKeys is.
+ * verbatim) stays exempt as persistRestoredKeys is. The same birth judge
+ * carries §3l (a born users record's username is claimed — username_rule.ts),
+ * so the two INSERT doors have no second rule to remember.
  */
 export async function assertBirthLocatorTargetsLive(
 	target: RecordWriteTarget,
 	values: MatrixWriteValues,
 	door: string,
 ): Promise<void> {
+	// §3l — the born row's username (dd128 only), claimed under the insert's row lock.
+	await assertUsernamesFree(target, usernameItemsOfColumns(values), undefined, door);
 	const bag = relationBagOf(values);
 	if (bag === null) return;
 	for (const [key, value] of Object.entries(bag)) {
@@ -958,6 +1265,7 @@ async function writeKeys(
 		await lockAddedTargetsAhead(target, plan.targeted);
 		const befores = new Map<string, unknown[]>();
 		const changes = await observedChanges(target, plan.observed, mode.door, befores);
+		await assertGuardedKeys(target, plan.guarded, storedPath, mode.door, befores);
 		await assertTargetedKeys(target, plan.targeted, mode.door, befores);
 		if (parentLink) await assertParentLinkKeys(target, savePath, 'replace');
 		await assertStemRuledKeys(target, stemRuled, mode.door);
@@ -1016,17 +1324,22 @@ export async function persistAppendedKeyItems(
 	target: RecordWriteTarget,
 	column: MatrixJsonbColumn,
 	key: string,
-	inserts: readonly unknown[],
+	callerInserts: readonly unknown[],
 	audit: AuditStamp,
 	derived: WriteDerivation,
 ): Promise<void> {
+	// THE COPY-ON-WRITE LAW (RCX-026, owned_value.ts).
+	const inserts = ownedCopy(callerInserts);
 	await refuseRootPasswordChange(target, [key], 'persistAppendedKeyItems');
+	// §3k — an append ADDS: a covered observer slot is never appended to by hand.
+	await assertNotCoveredSlot(target, column, key, 'persistAppendedKeyItems');
 	await assertAppendableKey(target, column, key);
 	await withTransaction(async () => {
 		// §3h — the inserts' targets locked FIRST, before anything locks the row.
 		const targeted = await lockAppendTargets(column, inserts);
-		// §3g — the machine-name rules over the stored value plus the inserts.
-		await assertMachineNameAppend(target, column, key, inserts);
+		// §3g — the machine-name rules over the stored value plus the inserts; the
+		//    append is a user's component save (save_component), so it stages (D4).
+		await assertMachineNameAppend(target, column, key, inserts, 'stage');
 		await assertParentLinkKeys(target, [{ column, key, value: inserts }], 'append');
 		const appended = await appendMatrixKeyItems(
 			target.table,
@@ -1037,6 +1350,10 @@ export async function persistAppendedKeyItems(
 			inserts,
 		);
 		assertRecordStillExists(appended, target, 'persistAppendedKeyItems');
+		// §3l — an appended username is an added one (the append's UPDATE holds the row).
+		if (isUsernameKey(target.sectionTipo, column, key)) {
+			await assertUsernamesFree(target, inserts, undefined, 'persistAppendedKeyItems');
+		}
 		const { changes, indexWrites } = await appendDerivations(
 			target,
 			column,
@@ -1094,6 +1411,8 @@ async function appendDerivations(
 		ledger: true,
 		coveredSlots: 'change',
 		targets: 'verify',
+		// §3g — the append's own verdict ran already (assertMachineNameAppend, 'stage').
+		machineNames: 'stage',
 	});
 	if (plan.observed.length === 0 && plan.indexed.length === 0 && !targeted) {
 		return { changes: [], indexWrites: [] };
@@ -1275,6 +1594,42 @@ async function refuseRootPasswordColumns(
 	if (!isRootUserTarget(target)) return;
 	await refuseRootPasswordChange(target, changedComponentKeys(values, liveColumns), door);
 }
+
+/**
+ * §3j — the Time Machine whole-record restore of root (`derived.keepRootPassword`):
+ * replace the image's dd133 with the LIVE one (or drop the key when live has none),
+ * so the restore writes every other field and leaves the password as stored. Mutates
+ * `values` (the chokepoint's own copy). Answers the kept keys: `['dd133']` when the
+ * image differed from live, else `[]`. A write whose image carries no `string` column
+ * leaves that column untouched — nothing to keep.
+ */
+function keepLiveRootPassword(
+	target: RecordWriteTarget,
+	values: MatrixWriteValues,
+	liveColumns: Record<string, unknown>,
+	derived: WriteDerivation,
+): readonly string[] {
+	if (derived.keepRootPassword !== true || !isRootUserTarget(target)) return [];
+	if (!('string' in values)) return [];
+	const image = bagOf(values.string);
+	const live = bagOf(liveColumns.string);
+	const differs =
+		JSON.stringify(image[ROOT_PASSWORD_KEY]) !== JSON.stringify(live[ROOT_PASSWORD_KEY]);
+	if (!differs) return [];
+	const kept: Record<string, unknown> = { ...image };
+	if (ROOT_PASSWORD_KEY in live) kept[ROOT_PASSWORD_KEY] = live[ROOT_PASSWORD_KEY];
+	else delete kept[ROOT_PASSWORD_KEY];
+	values.string = kept as MatrixWriteValues['string'];
+	return [ROOT_PASSWORD_KEY];
+}
+
+/** Tell the caller (`derived.onKept`) which keys §3j kept — only when it kept any. */
+function notifyKept(derived: WriteDerivation, keptKeys: readonly string[]): void {
+	if (keptKeys.length > 0) derived.onKept?.(keptKeys);
+}
+
+/** dd133 — the password key §3j keeps on a whole-record restore of root. */
+const ROOT_PASSWORD_KEY = 'dd133';
 
 /**
  * The security sections. A plain tipo compare so the hot path of every ordinary write
@@ -1468,7 +1823,7 @@ async function coveredSlotsOf(
  * the main is queued for a recompute from truth. `relation` untouched by the
  * write ⇒ nothing to pin. Returns the pinned mains.
  */
-async function pinCoveredObserverSlots(
+export async function pinCoveredObserverSlots(
 	values: MatrixWriteValues,
 	live: Record<string, unknown>,
 ): Promise<string[]> {
@@ -1517,7 +1872,7 @@ export async function dropCoveredObserverUnits(
  * before the index existed (PHP-era history) carries none, and falling back to
  * `{}` would silently drop every other key.
  */
-async function rederiveHiIndex(
+export async function rederiveHiIndex(
 	values: MatrixWriteValues,
 	liveColumns: Record<string, unknown> | null,
 ): Promise<void> {
@@ -1687,11 +2042,13 @@ async function askChangedKeysDoor(
  */
 export async function persistRecordColumns(
 	target: RecordWriteTarget,
-	columns: MatrixWriteValues,
+	callerColumns: MatrixWriteValues,
 	audit: AuditStamp,
 	derived: WriteDerivation,
 	door?: ChangedKeysDoor,
 ): Promise<'updated' | 'inserted'> {
+	// THE COPY-ON-WRITE LAW (RCX-026, owned_value.ts).
+	const columns = ownedCopy(callerColumns);
 	if (
 		Object.keys(columns).length === 0 &&
 		buildModifiedAuditWrites(target.sectionTipo, audit).length === 0
@@ -1731,7 +2088,16 @@ export async function persistRecordColumns(
 		await rederiveHiIndex(values, liveColumns);
 		// 3j. ROOT'S PASSWORD — judged against the LIVE row, under its lock: a
 		//    whole-record write that leaves dd133 as stored is not a password write.
+		//    The Time Machine's restore of root keeps the live one (S07-Q7) first.
+		const keptKeys = keepLiveRootPassword(target, values, liveColumns, derived);
 		await refuseRootPasswordColumns(target, values, liveColumns, 'persistRecordColumns');
+		// §3l — the names the image ADDS against the live row, under its lock.
+		await assertUsernamesFree(
+			target,
+			usernameItemsOfColumns(values),
+			usernameItemsOfColumns(liveColumns),
+			'persistRecordColumns',
+		);
 		await askChangedKeysDoor(door, target, audit, values, liveColumns);
 		mergeAuditStamps(values, target.sectionTipo, audit);
 		const changes = wholeRecordChanges(values, liveColumns, pinned);
@@ -1753,6 +2119,7 @@ export async function persistRecordColumns(
 			},
 			receipt: derived.receipt,
 		});
+		notifyKept(derived, keptKeys);
 		return 'updated';
 	});
 }
@@ -1852,6 +2219,26 @@ async function declaredCoveredSlots(sectionTipo: string): Promise<string[]> {
 }
 
 /**
+ * THE COVERED SLOTS OF A VERBATIM WHOLE-ROW WRITE (the archive restore — it
+ * binds the archive's bytes and never reaches persist*): every covered slot the
+ * row's relation bag carries ∪ every one its section declares — the set the
+ * chokepoint's own birth recomputes (writeBirth). A mirror is derived state: the
+ * archive's copy is whoever referenced the record THEN, so these slots are
+ * recomputed from truth after COMMIT (selfRecompute) and are never edges.
+ */
+export async function wholeRowCoveredSlots(
+	sectionTipo: string,
+	relation: unknown,
+): Promise<string[]> {
+	return [
+		...new Set([
+			...(await coveredSlotsOf(bagOf(relation))),
+			...(await declaredCoveredSlots(sectionTipo)),
+		]),
+	];
+}
+
+/**
  * The COVERED OBSERVER slots a section declares whose value law reads the
  * RECORD'S OWN DATA (external_laws/: `source_overwrite` — the copy of the bag
  * its own pointer names; `observed_data` — the locators of its own text's
@@ -1922,7 +2309,9 @@ async function writeBirth(
 	derived: WriteDerivation,
 	door: string,
 ): Promise<MatrixWriteValues | null> {
-	const values: MatrixWriteValues = { ...columns };
+	// THE COPY-ON-WRITE LAW (RCX-026, owned_value.ts): a deep copy — the born-sorted
+	// rule below reorders arrays in place.
+	const values: MatrixWriteValues = ownedCopy(columns);
 	// 3j. ROOT'S PASSWORD — a birth at root's address may not carry one (nothing
 	//    is stored to compare with: every key the columns hold is a change).
 	await refuseRootPasswordColumns(target, values, {}, door);
@@ -1954,6 +2343,8 @@ async function writeBirth(
 		return null;
 	}
 	await assertRelationBagAcyclic(target, values.relation, 'birth');
+	// §3l — a born username (an undelete of a user) is claimed under the insert's row lock.
+	await assertUsernamesFree(target, usernameItemsOfColumns(values), undefined, door);
 	// THE ONTOLOGY NODE comes back with its record (ONT-3): an undelete of a
 	// `<tld>0` record re-projects `<tld><id>` (only into a projected tld, never
 	// into another tld's namespace), an override's undelete re-projects the node

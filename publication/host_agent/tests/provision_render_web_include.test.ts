@@ -12,6 +12,8 @@ import { derive } from '../src/provision/layout';
 import {
   MEDIA_RULES_FILE_PREFIX,
   PHP_HANDLER_PATTERN,
+  V1_DENIED_DIRS,
+  V1_JSON_ROUTE,
   apacheWebInclude,
   nginxWebInclude,
   webIncludePath,
@@ -66,8 +68,8 @@ describe('Apache', () => {
     expect(lines).toContain('Alias /dedalo/publication/server_api/v1 /srv/dedalo_publication/publication_api/v1/current');
     expect(lines).toContain('<Directory /srv/dedalo_publication/publication_api/v1>');
     expect(lines).toContain('<Location /dedalo/publication/server_api/v2/>');
-    expect(lines).toContain('ProxyPass        http://127.0.0.1:3100/');
-    expect(lines).toContain('ProxyPassReverse http://127.0.0.1:3100/');
+    expect(lines).toContain('ProxyPass        http://127.0.0.1:3100/dedalo/publication/server_api/v2/');
+    expect(lines).toContain('ProxyPassReverse http://127.0.0.1:3100/dedalo/publication/server_api/v2/');
     expect(at('IncludeOptional')).toBeLessThan(at('Alias'));
     expect(at('Alias')).toBeLessThan(at('<Location'));
     for (const directive of ['Options FollowSymLinks', 'AllowOverride None', 'Require all granted']) expect(lines).toContain(directive);
@@ -121,6 +123,38 @@ describe('Apache', () => {
     expect(apacheWebInclude(REMI)).toContain('proxy:unix:/var/opt/remi/php83/run/php-fpm/dedalo-test-v1.sock|fcgi://localhost');
   });
 
+  test("the v1 release's json/.htaccess router and config_api/.htaccess denial are in the include (no .htaccess is read)", () => {
+    const at = (needle: string) => lines.indexOf(needle);
+    const json = at('<Directory /srv/dedalo_publication/publication_api/v1/current/json>');
+    expect(json).toBeGreaterThan(at('</Directory>'));
+    expect(lines.slice(json + 1, json + 7)).toEqual([
+      'RewriteEngine On',
+      'RewriteBase /dedalo/publication/server_api/v1/json/',
+      'RewriteCond %{REQUEST_FILENAME} !-d',
+      'RewriteCond %{REQUEST_FILENAME} !-f',
+      `RewriteRule ${V1_JSON_ROUTE.pattern} ${V1_JSON_ROUTE.target} [QSA,L]`,
+      '</Directory>',
+    ]);
+    expect(V1_DENIED_DIRS).toEqual(['config_api']);
+    const denied = at('<Directory /srv/dedalo_publication/publication_api/v1/current/config_api>');
+    expect(lines.slice(denied + 1, denied + 3)).toEqual(['Require all denied', '</Directory>']);
+    // AllowOverride stays None: a pushed release never reconfigures the web server.
+    expect(lines.filter(line => line.startsWith('AllowOverride'))).toEqual(['AllowOverride None']);
+  });
+
+  // C10 S2: `<v2>` without its slash fell through to the site (404); a real Apache proves the 301 in
+  // test/unit/publication_host_v2_slash_redirect.test.ts.
+  test('the bare v2 path is redirected to <v2>/ (exact match only), before the proxy', () => {
+    const at = (needle: string) => lines.findIndex(line => line.startsWith(needle));
+    expect(lines).toContain('RedirectMatch 301 ^/dedalo/publication/server_api/v2$ /dedalo/publication/server_api/v2/');
+    expect(at('RedirectMatch')).toBeLessThan(at('<Location'));
+    const custom = apacheWebInclude(derive({
+      ...unixDeclaration(),
+      site: { domain: 'museum.example.org', api_paths: { v1: '/api/v1', v2: '/api/v.2' }, fpm: { flavor: 'debian', version: '8.2' } },
+    }));
+    expect(custom).toContain('RedirectMatch 301 ^/api/v\\.2$ /api/v.2/');
+  });
+
   test('declared API paths are used', () => {
     const custom = derive({
       ...unixDeclaration(),
@@ -144,10 +178,28 @@ describe('nginx', () => {
     expect(lines).toContain(`location ~ ${PHP_HANDLER_PATTERN} {`);
     expect(lines).toContain('fastcgi_param SCRIPT_FILENAME $request_filename;');
     expect(lines).toContain('fastcgi_pass unix:/run/php/dedalo-test-v1.sock;');
-    expect(lines).toContain('location /dedalo/publication/server_api/v2/ {');
-    expect(lines).toContain('proxy_pass http://127.0.0.1:3100/;');
+    expect(lines).toContain('location ^~ /dedalo/publication/server_api/v2/ {');
+    expect(lines).toContain('proxy_pass http://127.0.0.1:3100/dedalo/publication/server_api/v2/;');
     for (const header of ['Host $host', 'X-Forwarded-For $proxy_add_x_forwarded_for', 'X-Forwarded-Proto $scheme']) {
       expect(lines).toContain(`proxy_set_header ${header};`);
+    }
+  });
+
+  test("the v1 json router (rewrite, the query kept) and the config_api denial, inside the v1 location", () => {
+    const start = lines.indexOf('location ^~ /dedalo/publication/server_api/v1/ {');
+    const rewrite = lines.indexOf(
+      'rewrite ^/dedalo/publication/server_api/v1/json/(\\w+)/?$ /dedalo/publication/server_api/v1/json/index.php?dedalo_get=$1 last;',
+    );
+    const deny = lines.indexOf('location ^~ /dedalo/publication/server_api/v1/config_api/ {');
+    const handler = lines.indexOf(`location ~ ${PHP_HANDLER_PATTERN} {`);
+    expect(start < rewrite && rewrite < deny && deny < handler).toBe(true);
+    expect(lines[deny + 1]).toBe('deny all;');
+    // The rewritten name is the router's: one word, an optional slash, nothing else.
+    const route = new RegExp(`^/dedalo/publication/server_api/v1/json/${V1_JSON_ROUTE.pattern.slice(1)}`);
+    expect('/dedalo/publication/server_api/v1/json/tables_info'.replace(route, 'index.php?dedalo_get=$1')).toBe('index.php?dedalo_get=tables_info');
+    expect(route.test('/dedalo/publication/server_api/v1/json/tables_info/')).toBe(true);
+    for (const miss of ['/dedalo/publication/server_api/v1/json/index.php', '/dedalo/publication/server_api/v1/json/a/b', '/dedalo/publication/server_api/v1/json/']) {
+      expect(route.test(miss)).toBe(false);
     }
   });
 

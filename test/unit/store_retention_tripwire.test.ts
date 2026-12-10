@@ -38,6 +38,7 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { CONFIG_CATALOG } from '../../src/config/catalog/index.ts';
 import { listRetentions, REGISTERED_NAMES } from '../../src/core/retention/registry.ts';
 import { engineSourceFilesRelative } from '../helpers/engine_source_corpus.ts';
 import '../../src/core/retention/prune.ts';
@@ -174,9 +175,158 @@ describe('store retention tripwire (audit 2026-08-26 P2-9)', () => {
 		}
 	});
 
+	// RCX-184: the operator doc of the scheduler must name every window that DELETES
+	// at defaults — it once said "nothing to do at defaults" while three did.
+	test('every window that prunes at defaults is named in the scheduler doc', () => {
+		const doc = CONFIG_CATALOG.DEDALO_RETENTION_SCHEDULER_ENABLED?.doc ?? '';
+		const defaultDays = (key: string, live: () => number): number => {
+			const entry = CONFIG_CATALOG[key];
+			return entry === undefined ? live() : Number(entry.default ?? 0);
+		};
+		const active = definitions.filter(
+			(d) => d.policy.kind === 'window' && defaultDays(d.policy.configKey, d.policy.windowDays) > 0,
+		);
+		expect(active.length).toBeGreaterThan(0);
+		const unnamed = active.filter((d) => !doc.includes(`\`${d.name}\``)).map((d) => d.name);
+		expect(unnamed, `named nowhere in the doc: ${unnamed.join(', ')}`).toEqual([]);
+	});
+
 	test('REGISTERED_NAMES is the closed set the catalog produces', () => {
 		const registered = definitions.map((definition) => definition.name).sort();
 		const declared = [...REGISTERED_NAMES].sort();
 		expect(registered).toEqual(declared);
+	});
+});
+
+/**
+ * RCX-188 census (W8 review2 #2) — `sessionWallClockCutoff` (db_timestamp.ts)
+ * states that EVERY age-window predicate converts its bound instant there. The
+ * event tables stamp `"timestamp" timestamp without time zone DEFAULT now()`:
+ * session wall clock. A raw `"timestamp" < $1` bound to an ISO instant drops the
+ * `Z` and prunes hours early on a session west of UTC. So every comparison of a
+ * `timestamp` column against a placeholder (`$n` or `${…}`) under the engine
+ * corpus must route that placeholder through `sessionWallClockCutoff(`, or sit
+ * in the exemption list with the reason its bound is ALREADY session wall clock.
+ */
+/**
+ * A placeholder: `$n` or `${…}` (one level of nested braces), with an optional
+ * `::type` cast. Captured so the converter can be seen inside it.
+ */
+const PLACEHOLDER = String.raw`(\$\{(?:[^{}]|\{[^{}]*\})*\}|\$\d+)(?:::[a-z ]+?\b)?`;
+const COLUMN = String.raw`(?:"timestamp"|\btimestamp\b)`;
+const OPERATOR = '(?:<=|>=|<|>)';
+/**
+ * The three shapes a bound comparison takes (W8b #2): column-op-placeholder,
+ * placeholder-op-column (reversed operands), and `column BETWEEN p AND p`.
+ * Every captured group is one placeholder operand = one site.
+ */
+const TIMESTAMP_COMPARISONS: readonly RegExp[] = [
+	new RegExp(String.raw`${COLUMN}\s*${OPERATOR}\s*${PLACEHOLDER}`, 'gi'),
+	new RegExp(String.raw`${PLACEHOLDER}\s*${OPERATOR}\s*${COLUMN}`, 'gi'),
+	new RegExp(String.raw`${COLUMN}\s+BETWEEN\s+${PLACEHOLDER}\s+AND\s+${PLACEHOLDER}`, 'gi'),
+];
+
+/**
+ * file → { count, reason }. COUNT-EXACT and SHRINK-ONLY: a second raw site in an
+ * exempt file is red, and so is a vanished one (stale entry).
+ */
+const WALL_CLOCK_BOUND_EXEMPT: Readonly<Record<string, { count: number; reason: string }>> = {
+	'src/core/db/time_machine.ts': {
+		count: 1,
+		reason:
+			'slotHasTimeMachineRowSince binds `dbTimestamp(since)::timestamp` — the SAME wall-clock string writer that stamps TM rows, so both sides are one clock; no instant is compared.',
+	},
+};
+
+/** Every placeholder operand of a timestamp comparison, per non-comment line. */
+function comparisonOperands(text: string): string[] {
+	const operands: string[] = [];
+	for (const line of text.split('\n')) {
+		if (COMMENT_LINE.test(line)) continue;
+		for (const shape of TIMESTAMP_COMPARISONS) {
+			for (const m of line.matchAll(shape)) {
+				for (const operand of m.slice(1)) if (operand !== undefined) operands.push(operand);
+			}
+		}
+	}
+	return operands;
+}
+
+/** Raw (unconverted) comparison sites in one source text. */
+function rawTimestampComparisons(text: string): number {
+	return comparisonOperands(text).filter((o) => !o.includes('sessionWallClockCutoff')).length;
+}
+
+function convertedTimestampComparisons(text: string): number {
+	return comparisonOperands(text).filter((o) => o.includes('sessionWallClockCutoff')).length;
+}
+
+/** Files whose raw-site count differs from their exempt count (0 when not exempt). */
+function offendersOf(files: readonly { file: string; text: string }[]): string[] {
+	return files.flatMap(({ file, text }) => {
+		const raw = rawTimestampComparisons(text);
+		const exempt = WALL_CLOCK_BOUND_EXEMPT[file]?.count ?? 0;
+		return raw > exempt ? [`${file}: ${raw} raw (exempt ${exempt})`] : [];
+	});
+}
+
+describe('age-window cutoffs compare in the column clock (RCX-188 census)', () => {
+	const corpus = engineSourceFilesRelative().map((file) => ({
+		file,
+		text: readFileSync(join(REPO_ROOT, file), 'utf8'),
+	}));
+
+	test('planted controls: a raw bound comparison is seen, a converted one is not', () => {
+		expect(rawTimestampComparisons('WHERE "timestamp" < $1')).toBe(1);
+		expect(rawTimestampComparisons('WHERE timestamp >= ${cutoff}')).toBe(1);
+		expect(rawTimestampComparisons('WHERE "timestamp" < ${sessionWallClockCutoff(\'$1\')}')).toBe(
+			0,
+		);
+		expect(
+			convertedTimestampComparisons('WHERE "timestamp" < ${sessionWallClockCutoff(\'$1\')}'),
+		).toBe(1);
+	});
+
+	test('planted controls: reversed operands and BETWEEN are seen (W8b #2)', () => {
+		expect(rawTimestampComparisons('WHERE $1 > "timestamp"')).toBe(1);
+		expect(rawTimestampComparisons('WHERE ${cutoff} >= "timestamp"')).toBe(1);
+		expect(rawTimestampComparisons('WHERE $1::timestamptz > timestamp')).toBe(1);
+		expect(rawTimestampComparisons('WHERE "timestamp" BETWEEN $1 AND $2')).toBe(2);
+		expect(rawTimestampComparisons('WHERE "timestamp" BETWEEN ${a} AND ${f({ b: 1 })}')).toBe(2);
+		expect(rawTimestampComparisons('WHERE ${sessionWallClockCutoff(cutoff)} > "timestamp"')).toBe(
+			0,
+		);
+		expect(
+			convertedTimestampComparisons('WHERE ${sessionWallClockCutoff(cutoff)} > "timestamp"'),
+		).toBe(1);
+		// not a timestamp column: no site
+		expect(rawTimestampComparisons('WHERE $1 > created_at AND section_id < $2')).toBe(0);
+	});
+
+	test('planted control: a second raw site in an exempt file is an offender', () => {
+		const file = 'src/core/db/time_machine.ts';
+		const live = corpus.find((c) => c.file === file)?.text ?? '';
+		expect(offendersOf([{ file, text: live }])).toEqual([]);
+		const planted = `${live}\nconst q = \`DELETE FROM matrix_time_machine WHERE "timestamp" < $1\`;\n`;
+		expect(offendersOf([{ file, text: planted }])).toEqual([`${file}: 2 raw (exempt 1)`]);
+	});
+
+	test('anti-vacuity: the two RCX-188 prunes are seen converted (floor 2)', () => {
+		const converted = corpus.reduce((n, { text }) => n + convertedTimestampComparisons(text), 0);
+		expect(converted).toBeGreaterThanOrEqual(2);
+	});
+
+	test('no raw timestamp-vs-placeholder comparison beyond the count-exact exemptions', () => {
+		expect(offendersOf(corpus)).toEqual([]);
+	});
+
+	test('every exemption is live at its exact count and reasoned', () => {
+		for (const [file, { count, reason }] of Object.entries(WALL_CLOCK_BOUND_EXEMPT)) {
+			const entry = corpus.find((c) => c.file === file);
+			expect(entry, `${file} left the corpus`).toBeDefined();
+			expect(rawTimestampComparisons(entry?.text ?? '')).toBe(count);
+			expect(count).toBeGreaterThan(0);
+			expect(reason.length).toBeGreaterThan(20);
+		}
 	});
 });

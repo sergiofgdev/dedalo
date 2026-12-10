@@ -25,7 +25,7 @@ const TREE = resolve(import.meta.dir, '..');
 
 if (!existsSync(join(TREE, 'node_modules'))) {
 	console.error(
-		`\n✖ install refused: this checkout has no dependencies (no node_modules). Run \`bun install\` in ${TREE} first (developer quickstart, step 3) — or start the installer with \`sh install.sh\`, which installs them.\n`,
+		`\n✖ install refused: this checkout has no dependencies (no node_modules). Run \`bun install\` in ${TREE} first (developer quickstart, step 3) — or start the installer from the \`install.sh\` you downloaded, which installs them.\n`,
 	);
 	process.exit(3);
 }

@@ -17,6 +17,8 @@
  */
 
 import { sql } from '../../src/core/db/postgres.ts';
+import { getTldFromTipo } from '../../src/core/ontology/tld.ts';
+import { RESERVED_TLD } from '../../src/core/test_data/situations/situation.ts';
 import { assertTestDatabase } from '../../src/core/test_data/test_database_marker.ts';
 
 const WHERE = `section_tipo = 'dd542' AND string->'dd546'->0->>'value' = $1`;
@@ -54,4 +56,87 @@ export async function sweepActivityRows(
 	await assertTestDatabase('sweepActivityRows');
 	const { where, params } = filterOf(sectionTipo, ids);
 	await sql.unsafe(`DELETE FROM matrix_activity WHERE ${where}`, params);
+}
+
+/**
+ * BY RECORD ADDRESS, whatever the action: every activity row whose dd551
+ * payload names `sectionTipo`/one of `ids` — the NEW row create_record writes,
+ * a SAVE's row (its WHERE is the COMPONENT tipo, so the dd546 filter above
+ * misses it; its section rides in the payload) and a DELETE's. For a gate that
+ * mints records in a SHARED section and must leave no trace of THEM.
+ */
+const OF_RECORD = `section_tipo = 'dd542'
+	AND misc->'dd551'->0->'value'->>'section_tipo' = $1
+	AND (misc->'dd551'->0->'value'->>'section_id') = ANY(string_to_array($2, ','))`;
+
+/** How many activity rows name one of these records (by payload address). */
+export async function countRecordActivityRows(
+	sectionTipo: string,
+	ids: readonly number[],
+): Promise<number> {
+	if (ids.length === 0) return 0;
+	const rows = (await sql.unsafe(
+		`SELECT count(*)::int AS n FROM matrix_activity WHERE ${OF_RECORD}`,
+		[sectionTipo, ids.map(String).join(',')],
+	)) as { n: number }[];
+	return rows[0]?.n ?? 0;
+}
+
+/**
+ * Delete the activity rows naming one of these records (by payload address) on
+ * the SUITE database. Returns how many it deleted — a gate whose records are
+ * KNOWN to log floors the predicate with it (a residue count by the same
+ * predicate is 0 when the predicate matches nothing: W5 review 3 #11).
+ */
+export async function sweepRecordActivityRows(
+	sectionTipo: string,
+	ids: readonly number[],
+): Promise<number> {
+	if (ids.length === 0) return 0;
+	await assertTestDatabase('sweepRecordActivityRows');
+	const deleted = (await sql.unsafe(`DELETE FROM matrix_activity WHERE ${OF_RECORD} RETURNING id`, [
+		sectionTipo,
+		ids.map(String).join(','),
+	])) as unknown[];
+	return deleted.length;
+}
+
+/**
+ * EVERY activity row of a SCRATCH (`zz*`) section the gate owns, whatever the
+ * action and whatever the record id: the NEW rows (WHERE = the section) and
+ * every row whose dd551 payload names the section (a SAVE's, a DELETE's). For a
+ * gate whose records come and go at ids it does not track one by one.
+ */
+const OF_SECTION = `section_tipo = 'dd542'
+	AND (string->'dd546'->0->>'value' = $1
+	     OR misc->'dd551'->0->'value'->>'section_tipo' = $1)`;
+
+function assertScratchSection(sectionTipo: string): void {
+	if (!RESERVED_TLD.test(getTldFromTipo(sectionTipo) ?? '')) {
+		throw new Error(`activity sweep by section is for zz scratch sections only ('${sectionTipo}')`);
+	}
+}
+
+/** How many activity rows name the scratch section `sectionTipo`, by WHERE or by payload. */
+export async function countScratchSectionActivityRows(sectionTipo: string): Promise<number> {
+	assertScratchSection(sectionTipo);
+	const rows = (await sql.unsafe(
+		`SELECT count(*)::int AS n FROM matrix_activity WHERE ${OF_SECTION}`,
+		[sectionTipo],
+	)) as { n: number }[];
+	return rows[0]?.n ?? 0;
+}
+
+/**
+ * Delete every activity row naming the scratch section `sectionTipo` on the
+ * SUITE database. Returns how many it deleted (the predicate's floor, as above).
+ */
+export async function sweepScratchSectionActivityRows(sectionTipo: string): Promise<number> {
+	assertScratchSection(sectionTipo);
+	await assertTestDatabase('sweepScratchSectionActivityRows');
+	const deleted = (await sql.unsafe(
+		`DELETE FROM matrix_activity WHERE ${OF_SECTION} RETURNING id`,
+		[sectionTipo],
+	)) as unknown[];
+	return deleted.length;
 }

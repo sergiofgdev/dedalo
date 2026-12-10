@@ -25,7 +25,7 @@
 
 import { getServerState } from '../resolve/server_state.ts';
 import { type Principal, resolvePrincipal, SUPERUSER_ID } from './permissions.ts';
-import { getSession, SESSION_COOKIE, type Session } from './session_store.ts';
+import { getSession, SESSION_COOKIE, type Session, sessionTokenIsLive } from './session_store.ts';
 
 /**
  * One named cookie's value out of a raw Cookie header, or undefined. THE one
@@ -51,7 +51,12 @@ export function readCookie(cookieHeader: string, name: string): string | undefin
  * (getServerState reads ts_state.json), so it bites the instant root sets it.
  */
 export function refusedUnderMaintenance(userId: number): boolean {
-	return userId !== SUPERUSER_ID && getServerState().maintenance_mode === true;
+	return userId !== SUPERUSER_ID && maintenanceModeHeld();
+}
+
+/** Is the system held in maintenance mode right now (live, uncached)? */
+export function maintenanceModeHeld(): boolean {
+	return getServerState().maintenance_mode === true;
 }
 
 /**
@@ -78,8 +83,9 @@ export function liveSessionFromCookie(cookieHeader: string | null): Session | nu
  * The session and its raw token for the RQO DISPATCHER's request context — and for
  * nothing else. NO maintenance verdict here on purpose: the dispatcher applies
  * Gate 2b itself (dispatch.ts runAuthGates), where the refusal is the typed
- * `auth.maintenance` the client renders, and where the few pre-auth actions
- * (login, the environment bootstrap) stay reachable. Every other route reads
+ * `auth.maintenance` the client renders, and where the anonymous pre-auth reads
+ * and the caller's own login/logout (dispatch.ts MAINTENANCE_OWN_SESSION_ACTIONS)
+ * stay reachable. Every other route reads
  * {@link liveSessionFromCookie}.
  */
 export function dispatchSessionFromCookie(cookieHeader: string | null): {
@@ -89,6 +95,22 @@ export function dispatchSessionFromCookie(cookieHeader: string | null): {
 	const token = readCookie(cookieHeader ?? '', SESSION_COOKIE);
 	if (token === undefined) return { session: null, token: null };
 	return { session: getSession(token), token };
+}
+
+/**
+ * Who is sending an API body, for its byte cap ONLY (RCX-001 / D2): `anonymous`
+ * (no session cookie), `live` (the cookie names a live session), or `dead` (it
+ * names a revoked/expired/unknown one — the client must be told to log in again,
+ * not that its save is too big). READ-ONLY (sessionTokenIsLive) and NEVER the
+ * dispatch identity: server.ts reads {@link dispatchSessionFromCookie} AFTER the
+ * body, so a session revoked mid-upload is not dispatched (712d168dc7 review #1/#2).
+ */
+export type BodyCallerClass = 'anonymous' | 'live' | 'dead';
+
+export function bodyCallerClass(cookieHeader: string | null): BodyCallerClass {
+	const token = readCookie(cookieHeader ?? '', SESSION_COOKIE);
+	if (token === undefined || token === '') return 'anonymous';
+	return sessionTokenIsLive(token) ? 'live' : 'dead';
 }
 
 /**

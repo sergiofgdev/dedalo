@@ -29,6 +29,7 @@
  * migration runs on.
  */
 
+import { trimEndChars } from '../core/concepts/linear_text.ts';
 import { EXCLUDED_ELEMENTS_LOCATION, parseElementTipoList } from './element_tipo_list.ts';
 import { PHP_KEY_ALIASES, RETIRED_ENV_KEYS } from './env.ts';
 
@@ -56,7 +57,7 @@ export interface MigrationRule {
 }
 
 // ---------------------------------------------------------------------------
-// SAME — the v6 constant name IS the v7 env key (92).
+// SAME — the v6 constant name IS the v7 env key, WITH the v6 meaning (91).
 // ---------------------------------------------------------------------------
 
 const SAME_KEYS: readonly string[] = [
@@ -86,7 +87,6 @@ const SAME_KEYS: readonly string[] = [
 	'DEDALO_LOCK_COMPONENTS',
 	'DEDALO_NOTIFICATIONS',
 	'DEDALO_AR_EXCLUDE_COMPONENTS',
-	'DEDALO_GEO_PROVIDER',
 	// media — image
 	'DEDALO_IMAGE_FOLDER',
 	'DEDALO_IMAGE_EXTENSION',
@@ -154,8 +154,7 @@ const SAME_KEYS: readonly string[] = [
 	'MEDIA_HTACCESS_ADDONS',
 	'DEDALO_UPLOAD_SERVICE_CHUNK_FILES',
 	'DEDALO_UPLOAD_SERVICE_MAX_CONCURRENT',
-	// ops / backup
-	'DEDALO_BACKUP_PATH',
+	// ops / backup (DEDALO_BACKUP_PATH changed meaning: RESHAPED/DROPPED below)
 	'DEDALO_BACKUP_TIME_RANGE',
 	'UPDATE_LOG_FILE',
 	// ontology io + code update
@@ -208,7 +207,7 @@ const asBinary =
 	};
 
 /** v6 ships a directory with a trailing slash; v7 wants it bare. */
-const asDir = (value: unknown): unknown => String(value ?? '').replace(/\/+$/, '');
+const asDir = (value: unknown): unknown => trimEndChars(String(value ?? ''), '/');
 
 /**
  * A stock v6 config.php ships API_WEB_USER_CODE_MULTIPLE as ONE placeholder entry
@@ -247,6 +246,11 @@ const RESHAPED: Readonly<Record<string, MigrationRule>> = {
 	// Binary paths: v6 = a directory ('/usr/bin/'), v7 = the executable itself.
 	MAGICK_PATH: { cls: 'RESHAPED', target: 'DEDALO_MAGICK_PATH', transform: asBinary('magick') },
 	DB_BIN_PATH: { cls: 'RESHAPED', target: 'DEDALO_PG_BIN_PATH', transform: asDir },
+
+	// RCX-217: v6 DEDALO_BACKUP_PATH_DB (stock: DEDALO_BACKUP_PATH . '/db') is where the
+	// database dumps go — v7's DEDALO_BACKUP_DIR. A runtime v6 root (dirname()) folds to
+	// runtime and is reported NOT MIGRATABLE, never guessed.
+	DEDALO_BACKUP_PATH_DB: { cls: 'RESHAPED', target: 'DEDALO_BACKUP_DIR', transform: asDir },
 };
 
 // ---------------------------------------------------------------------------
@@ -262,6 +266,23 @@ const dropped = (names: readonly string[], reason: string): Record<string, Migra
 	Object.fromEntries(names.map((n) => [n, { cls: 'DROPPED' as const, reason }]));
 
 const DROPPED: Readonly<Record<string, MigrationRule>> = {
+	// Retired 2026-12-07 (WC-2026-12-07-map-sources-delivery): the core hard-codes no
+	// third-party base map. OpenStreetMap is the built-in; ArcGIS, DARE or any other
+	// provider is an ontology map-source default (properties.map_sources, delivery
+	// relay|direct) an administrator adds.
+	DEDALO_GEO_PROVIDER: {
+		cls: 'DROPPED',
+		reason:
+			'retired: OpenStreetMap is the one built-in base map; other providers (ArcGIS, DARE…) are ontology map_sources defaults (docs/core/system/map_tile_proxy.md)',
+	},
+	// RCX-217: the v7 key of this NAME is the code-update staging root (pinned by the
+	// installer's supervisors; normally unset) — a v6 backup volume carried into it
+	// blocks code updates and never moves a dump. The dumps migrate via _DB above.
+	DEDALO_BACKUP_PATH: {
+		cls: 'DROPPED',
+		reason:
+			'meaning changed: v7 DEDALO_BACKUP_PATH is the code-update staging root (leave unset); database dumps → DEDALO_BACKUP_DIR (from DEDALO_BACKUP_PATH_DB)',
+	},
 	// Paths and URLs the engine derives from its own location / the request.
 	...dropped(
 		[
@@ -302,7 +323,6 @@ const DROPPED: Readonly<Record<string, MigrationRule>> = {
 			// the widget derives it from the repo root (HIERARCHY_IMPORT_DIR) —
 			// src/core/area_maintenance/widgets/export_hierarchy.ts.
 			'EXPORT_HIERARCHY_PATH',
-			'DEDALO_BACKUP_PATH_DB',
 			'DEDALO_BACKUP_PATH_ONTOLOGY',
 			'DEDALO_BACKUP_PATH_TEMP',
 			'DEDALO_BACKUP_PATH_STRUCTURE',
@@ -677,6 +697,9 @@ export const V6_MIGRATION: Readonly<Record<string, MigrationRule>> = build();
  * the moment to document it.
  */
 export const NEW_IN_V7: readonly string[] = [
+	// RCX-217: the NAME existed in v6 (the backup root), the meaning is new — the
+	// code-update staging root. The v6 define is DROPPED with that reason.
+	'DEDALO_BACKUP_PATH',
 	// identity: the installation colour (src/config/instance_color.ts)
 	'DEDALO_INSTANCE_COLOR',
 	// server / runtime
@@ -686,6 +709,10 @@ export const NEW_IN_V7: readonly string[] = [
 	'SERVER_TCP_TLS_CERT_FILE',
 	'SERVER_TCP_TLS_KEY_FILE',
 	'SERVER_MAX_BODY_BYTES',
+	// RCX-001 / D2: the API JSON body caps, per caller class, checked BEFORE the parse.
+	'SERVER_MAX_JSON_BODY_ANON_BYTES',
+	'SERVER_MAX_JSON_BODY_AUTH_BYTES',
+	'SERVER_JSON_BODY_READ_TIMEOUT_MS',
 	'SERVER_IDLE_TIMEOUT_S',
 	'SERVER_SHUTDOWN_GRACE_MS',
 	'TRUSTED_PROXY_HOPS',
@@ -705,6 +732,9 @@ export const NEW_IN_V7: readonly string[] = [
 	'DEDALO_CLIENT_PUBLISH_DIR',
 	// written into the server drop-in by the production installer (C32, 2026-11-13)
 	'DEDALO_WRITABLE_ROOTS_MANIFEST',
+	// written by whoever renders the web server's body limits — the server drop-in and the
+	// container stacks (owner ruling 2026-12-06); read by check_config
+	'DEDALO_PROXY_BODY_LIMITS',
 	'DEDALO_CONTAINER_IMAGE',
 	'DEDALO_CONTAINER_IMAGE_MODE',
 	// postgres pool
@@ -846,6 +876,9 @@ export const NEW_IN_V7: readonly string[] = [
 	'DEDALO_EXPORT_ARTIFACTS_MIN_FREE_BYTES',
 	'DEDALO_EXPORT_PREVIEW_PAGE_SIZE',
 	'DEDALO_EXPORT_JOBS_PER_USER',
+	'DEDALO_EXPORT_RECORD_MAX_CHARS',
+	'DEDALO_PUBLICATION_MEDIA_MANIFEST_MAX_ENTRIES',
+	'DEDALO_PUBLICATION_MEDIA_MANIFEST_MAX_CHARS',
 	'DEDALO_MEDIA_PROCESSES_DIR',
 	// The test-media seam: repoints the media root AND arms the marker guard
 	// (src/core/media/test_media_root.ts). NEW_IN_V7 by construction — v6 had no
@@ -912,6 +945,7 @@ export const NEW_IN_V7: readonly string[] = [
 	'DEDALO_EXTERNAL_BREAKER_COOLDOWN_MS',
 	'DEDALO_EXTERNAL_MAX_ENTRY_CHARS',
 	'DEDALO_EXTERNAL_MAX_ENTRIES',
+	'DEDALO_EXTERNAL_ROW_CACHE_BYTES',
 	'DEDALO_EXTERNAL_ZENON_API_KEY',
 	// install
 	'DEDALO_INSTALL_PRIVATE_DIR',
@@ -926,6 +960,8 @@ export const NEW_IN_V7: readonly string[] = [
 	'DEDALO_INSTALL_RELEASE_IDENTITY',
 	// The developer route's trust-store seam (2026-10-17): v6 installed no certificate authority. New in v7.
 	'DEDALO_TEST_TRUST_STORE_OFF',
+	// The harvesting door's transport-override arming (2026-12-06, RC deep W11): v6 had no harvesting door. New in v7.
+	'DEDALO_TEST_HARVEST_TRANSPORT',
 	// The update probe's plain-http LAN master seam (2026-10-30, U-24 https-only masters). New in v7.
 	'DEDALO_UPDATE_HTTP_SOURCES_DEV',
 	// diffusion (the native engine)
@@ -984,6 +1020,10 @@ export const NEW_IN_V7: readonly string[] = [
 	'DEDALO_RAG_IMAGE_HYBRID',
 	'DEDALO_RAG_NEAR_DUPLICATE_SIMILARITY',
 	'DEDALO_RAG_CHARACTERIZE_TOP_K',
+	// AI request bounds (RC audit 2026-11-29 W10, RCX-028/033; src/ai/bounds.ts).
+	'DEDALO_RAG_SIMILAR_MAX_SEEDS',
+	'DEDALO_AGENT_MAX_TOOL_CALLS_PER_TURN',
+	'DEDALO_AGENT_TOOL_CONCURRENCY',
 	// In-browser inference (transcription, translation): where the model weights
 	// live, and whether a public hub may be used at all. No v6 equivalent — v6 had
 	// no local AI. See engineering/TRANSCRIPTION.md.

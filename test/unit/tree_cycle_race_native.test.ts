@@ -1443,8 +1443,9 @@ const RAW_WRITERS: Readonly<Record<string, ParentWriteClass>> = {
 	'src/core/relations/save.ts#removeDataframeDataById': {
 		no_parent_link: 'strips dataframe frames of a removed main item — a removal',
 	},
-	'src/core/relations/dataframe.ts#fixDataframeOrphanEntries': {
-		no_parent_link: 'removes orphan dataframe frames — a removal',
+	'src/core/security/root_password_reset.ts#writeRootHash': {
+		no_parent_link:
+			'writes root’s password key (dd133, the `string` column): the operator reset’s Argon2id hash',
 	},
 	'src/core/security/legacy_password_migration.ts#writeHash': {
 		no_parent_link:
@@ -1461,7 +1462,7 @@ const RAW_WRITERS: Readonly<Record<string, ParentWriteClass>> = {
 		no_parent_link:
 			'the HIERARCHY INVARIANT writer: registry keys (active, general term, sections)',
 	},
-	'src/core/ontology/hierarchy_state.ts#nameRootTerm': {
+	'src/core/ontology/hierarchy_state.ts#writeProvisionedRootName': {
 		no_parent_link: 'writes a root term record’s TERM (string) key',
 	},
 	'src/core/retention/prune.ts#registerRetentionCatalog': {
@@ -1478,6 +1479,10 @@ const RAW_WRITERS: Readonly<Record<string, ParentWriteClass>> = {
 	},
 	'src/core/ontology/data_io_import.ts#normalizeOntologyTld': {
 		no_parent_link: 'stamps the ontology7 TLD (string) key',
+	},
+	'src/core/section_record/pending_task_store.ts#writeTaskRow': {
+		no_parent_link:
+			'writes only dd1604 Pending-task rows (matrix_pending_task, capability-gated): state / attempts / last-error (string, number, date), the task address (dd1609 tipo, dd1610 id) and the payload (misc) — no `relation` column key, so no parent link — or deletes the task',
 	},
 	'src/core/section/record/create_record.ts#createSectionRecord': {
 		unchecked:

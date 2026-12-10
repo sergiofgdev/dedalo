@@ -34,9 +34,9 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import { legacyTransientUnitGlob } from '../src/drivers/agent_identity';
-import { apply, type ExecResult, type PathFacts, type ProvisionIo, turnHomeListings } from '../src/provision/apply';
+import { apply, check, type ExecResult, type PathFacts, type ProvisionIo, turnHomeListings } from '../src/provision/apply';
 import { derive, markerContent, type InstanceLayout, type InstanceManifest } from '../src/provision/layout';
-import { type Action, changesTheHost, type HostState, markedRoots, markerPath, observedPaths, plan } from '../src/provision/plan';
+import { type Action, assertPlanIsCoherent, changesTheHost, declaredTrees, describe as describeAction, type HostState, markedRoots, markerPath, observedPaths, plan } from '../src/provision/plan';
 import { ledgerOrdinals } from '../src/provision/identities';
 import { removalPlan } from '../src/provision/remove';
 import { renderAll } from '../src/provision/render';
@@ -203,8 +203,9 @@ function makeIo(s: Omit<Synthetic, 'io'>): ProvisionIo {
     },
     mintToken: () => 'zzz-minted-zzz',
     hashPassword: (password: string) => `$2y$fake$${password.length}`,
-    exec(argv: readonly string[]): ExecResult {
-      record('exec', [...argv]);
+    exec(argv: readonly string[], inDir?: string): ExecResult {
+      if (inDir === undefined) record('exec', [...argv]);
+      else record('exec', [...argv], inDir);
       const host = s.host;
       const name = argv[argv.length - 1] as string;
       if (argv[0] === 'groupadd') host.groups.set(name, { name, gid: host.nextGid++, members: [] });
@@ -248,8 +249,11 @@ function makeIo(s: Omit<Synthetic, 'io'>): ProvisionIo {
       // never the name: a uid with no passwd entry (GitLab runs the CI image as bare 1001)
       // has username 'unknown', and `find -user unknown` dies.
       if (argv[0] === 'find') {
+        // Never over this process's own directory: a walk handed no directory is a failed command here.
+        if (inDir === undefined) return { code: 2, stdout: '', stderr: 'find: this fake runs a tree walk only IN a directory' };
         const real = argv.map((arg, index) => (index > 0 && argv[index - 1] === '-user' && arg === SVC ? String(userInfo().uid) : arg));
-        const ran = spawnSync(real[0] as string, real.slice(1), { encoding: 'utf8' });
+        // IN the workspace (ExecAction.in): the command's `.` — the fake host's copy of that directory.
+        const ran = spawnSync(real[0] as string, real.slice(1), { encoding: 'utf8', cwd: inDir === undefined ? undefined : on(inDir) });
         return { code: ran.status ?? 1, stdout: ran.stdout ?? '', stderr: ran.stderr ?? '' };
       }
       // `pgrep -U <owner>`: 1 = no process of that uid is left (the quiesce proof).
@@ -481,6 +485,195 @@ describe('G18 — provision apply, in the spec §5 order', () => {
     expect(execs(s).filter(({ op }) => /^(userdel|groupdel|deluser|delgroup)\b/.test(argvOf(op)))).toEqual([]);
   });
 
+  /**
+   * RCX-113, THE COMMAND SIDE. `io.exec` runs a root command, and a path in its argv is resolved
+   * by that command, by path, as root: the upgrade's `chown -R -h -P --from=<owner> <id>
+   * <workspace>` named a tree the daemon and the agent identities own — a component swapped for
+   * a link sent the recursive chown wherever it pointed. THE LAW (plan.ts assertPlanIsCoherent,
+   * law 5): no command names a declared tree by path; one that works over a tree runs IN it
+   * (`in`, reached pinned by apply) and says `.`. The trees are DERIVED (declaredTrees), and
+   * the law is asked of the real plans here, then shown to bite on a planted action.
+   */
+  test('no command of a plan names a declared tree by path: the tree walks run IN the workspace and say "."', () => {
+    // Each real plan WITH ITS OWN synthetic's layout: every synthetic takes its own mkdtemp
+    // prefix, so trees derived from another synthetic share no prefixed path with this plan
+    // and a census against them could only ever be green (review4 5e86d55b61 S2).
+    const real: { plan: Action[]; layout: InstanceLayout; prefix: string }[] = [];
+    for (const era of [legacyHost, svcEraHost]) {
+      const s = synthetic(['alpha', 'beta']);
+      era(s);
+      real.push({ plan: plan(s.layout, s.manifest, observe(s)), layout: s.layout, prefix: s.prefix });
+    }
+    const s = synthetic(['alpha', 'beta']);
+    legacyHost(s);
+    const actions = plan(s.layout, s.manifest, observe(s));
+    const trees = declaredTrees(actions, s.layout);
+    // The trees are the declaration's, read off the layout and the plan — and they are there.
+    // (Asked of the layout ALONE first: a webspace is a declared tree before any plan makes it.)
+    const declared = [...Object.values(s.layout.roots), ...s.layout.sites.map(site => site.webspace), s.layout.agentStateRoot];
+    expect(declared.length).toBeGreaterThanOrEqual(5);
+    for (const root of declared) expect(declaredTrees([], s.layout)).toContain(root);
+    for (const root of declared) expect(trees).toContain(root);
+    const made = actions.filter((action): action is Extract<Action, { kind: 'dir' }> => action.kind === 'dir' && action.owner !== 'root');
+    expect(made.length).toBeGreaterThan(0);
+    for (const action of made) expect(trees).toContain(action.path);
+
+    // The real plans: every tree walk is there, runs IN its workspace, and names it '.'.
+    const walks = real.flatMap(r => r.plan).filter((action): action is Extract<Action, { kind: 'exec' }> => action.kind === 'exec' && (action.step === 'normalise_ownership' || action.step === 'normalise_modes'));
+    expect(walks.filter(action => action.step === 'normalise_ownership').length).toBeGreaterThanOrEqual(2);
+    expect(walks.filter(action => action.step === 'normalise_modes').length).toBeGreaterThanOrEqual(2);
+    for (const walk of walks) {
+      expect(walk.in ?? '', walk.argv.join(' ')).toMatch(/\/workspaces\/(alpha|beta)$/);
+      expect(walk.argv, walk.step).toContain('.');
+      expect(walk.argv.filter(word => word.includes('/') && word !== './.builder'), walk.argv.join(' ')).toEqual([]);
+      expect(walk.absentOk).toBe(walk.in);
+    }
+    // Measured independently of the law's own code: no argv word of any command, in any plan,
+    // is at or under a tree THAT PLAN's instance declares (its own synthetic's layout).
+    for (const { plan: own, layout, prefix } of real) {
+      const ownTrees = declaredTrees(own, layout);
+      // FLOOR — the census can see this plan at all: its trees carry this plan's own prefix, and
+      // a directory the plan's own walks run IN sits under one of them.
+      const prefixed = ownTrees.filter(tree => tree.startsWith(`${prefix}/`));
+      expect(prefixed.length).toBeGreaterThanOrEqual(5);
+      const carried = own.flatMap(action => (action.kind === 'exec' && action.in !== undefined ? [action.in] : action.kind === 'dir' ? [action.path] : []));
+      expect(carried.filter(path => prefixed.some(tree => path === tree || path.startsWith(`${tree}/`))).length).toBeGreaterThanOrEqual(2);
+      const commands = own.filter(action => action.kind === 'exec' || action.kind === 'user' || action.kind === 'group') as { argv: readonly string[] }[];
+      expect(commands.length).toBeGreaterThan(10);
+      const under = (word: string): boolean => ownTrees.some(tree => word === tree || word.includes(`${tree}/`) || word.endsWith(`=${tree}`));
+      expect(commands.flatMap(command => command.argv.filter(under))).toEqual([]);
+    }
+
+    // …and the law BITES: the old spelling, and each other way of naming a tree, refuses the plan.
+    const walk = actions.find(action => action.kind === 'exec' && action.step === 'normalise_ownership') as Extract<Action, { kind: 'exec' }>;
+    const alpha = join(s.layout.roots.workspaces, 'alpha');
+    // In the walk's own place, so no other law (the phase order) is what refuses.
+    const planted = (argv: string[]): Action[] => actions.map(action => (action === walk ? { ...walk, argv } : action));
+    const webspace = s.layout.sites[0]?.webspace as string;
+    for (const argv of [
+      ['chown', '-R', '-h', '-P', '--from=legacy', 'x', alpha], // the argv this law retired
+      ['find', '-P', s.layout.roots.workspaces, '-maxdepth', '0'], // a root itself
+      ['install', '-d', join(webspace, 'x')], // under a webspace
+      ['chown', `--reference=${join(s.layout.agentStateRoot, 's1')}`, 'x'], // as a flag's value
+      ['chmod', 'g+w', `/nowhere/..${alpha}`], // not normalised
+      ['chmod', 'g+w', join((made[0] as { path: string }).path, 'x')], // under a directory this plan hands to an account
+    ]) {
+      expect(() => assertPlanIsCoherent(planted(argv), s.layout), argv.join(' ')).toThrow(/names '.*', a path under a tree this instance declares/);
+    }
+    // …and on the IDENTITY commands too, each in its own action's place (review4 S3-2): law 5
+    // reads `user` and `group` argvs as well as `exec`, and a narrowed filter must go red here.
+    const user = actions.find(action => action.kind === 'user') as Extract<Action, { kind: 'user' }>;
+    const group = actions.find(action => action.kind === 'group') as Extract<Action, { kind: 'group' }>;
+    expect([user?.kind, group?.kind]).toEqual(['user', 'group']);
+    const plantedIn = (target: Action, argv: string[]): Action[] => actions.map(action => (action === target ? ({ ...target, argv } as Action) : action));
+    // The action's OWN argv with one word changed, so no other law (a missing --gid) refuses first.
+    const homeAt = user.argv.indexOf('--home-dir');
+    expect(homeAt).toBeGreaterThan(0);
+    const withHome = (home: string[]): string[] => [...user.argv.slice(0, homeAt), ...home, ...user.argv.slice(homeAt + 2)];
+    for (const [target, argv] of [
+      [user, withHome(['--home-dir', join(s.layout.agentStateRoot, 'x')])], // HOME under the agent state
+      [user, withHome([`--home-dir=${join(webspace, 'x')}`])], // as a flag's value, under a webspace
+      [group, [...group.argv.slice(0, -1), '--prefix', alpha, group.name]], // a group command naming a workspace (groupadd -P)
+      [user, [...user.argv.slice(0, -1), '-K', `HOME_X=${join(s.layout.agentStateRoot, 'x')}`, user.name]], // a bare KEY=<path> (useradd -K)
+      [user, [...user.argv.slice(0, -1), `--key=HOME_X=${join(webspace, 'x')}`, user.name]], // nested --flag=KEY=<path>
+    ] as const) {
+      expect(() => assertPlanIsCoherent(plantedIn(target, [...argv]), s.layout), `${target.kind}: ${argv.join(' ')}`).toThrow(/names '.*', a path under a tree this instance declares/);
+    }
+    // What the operator reads says WHERE: the plan line, the check report, apply's own detail.
+    expect(describeAction(walk)).toContain(`chown -R -h -P --from=${LEGACY}`);
+    expect(describeAction(walk)).toContain(` . (in ${walk.in})`);
+    const report = check(actions);
+    expect(report.execDirs?.length).toBe(report.execs.length);
+    expect(report.execs.map((argv, index) => [argv.includes('.') && (argv[0] === 'chown' || argv[0] === 'find'), report.execDirs?.[index] != null]).filter(([walks, hasDir]) => walks !== hasDir)).toEqual([]);
+    expect(report.execDirs?.filter(dir => dir !== null).sort()).toEqual(actions.flatMap(action => (action.kind === 'exec' && action.in !== undefined ? [action.in] : [])).sort());
+    // A path that is nobody's but root's stays sayable (systemd-tmpfiles' own file), and so does '.'.
+    assertPlanIsCoherent(planted(['systemd-tmpfiles', '--create', '/etc/tmpfiles.d/x.conf']), s.layout);
+    assertPlanIsCoherent(actions, s.layout);
+  });
+
+  /**
+   * apply's absentOk skip, END TO END over the pinned door's 126 (review4 5e86d55b61 S3-3). Since
+   * RCX-113 a walk over an ABSENT workspace fails in hostIo's inPinnedDirectory (exit 126, the
+   * refusal as its message) before the command runs: apply must read that as "nothing to walk
+   * yet" only because the workspace is absent — never a 126 over a PRESENT one (a link refusal),
+   * which must halt the run. The fake door mirrors hostIo: an `in` that is not a real directory
+   * on the fake host is 126 and nothing runs.
+   */
+  test('a walk over an absent workspace (exit 126 from the pinned door) is skipped and says so; over a present one it halts', () => {
+    const pinnedDoor = (s: Synthetic, refuse: (inDir: string) => boolean): string[] => {
+      const reached: string[] = [];
+      const exec = s.io.exec.bind(s.io);
+      s.io = {
+        ...s.io,
+        exec(argv: readonly string[], inDir?: string): ExecResult {
+          if (inDir !== undefined) {
+            let real: ReturnType<typeof lstatSync> | null = null;
+            try {
+              real = lstatSync(onHost(s.prefix, inDir));
+            } catch {}
+            if (real === null || !real.isDirectory() || refuse(inDir)) {
+              reached.push(inDir);
+              s.ops.push({ op: 'exec', args: [[...argv], inDir] });
+              return { code: 126, stdout: '', stderr: `refusing to reach '${inDir}' one real directory at a time: not a directory here` };
+            }
+          }
+          return exec(argv, inDir);
+        },
+      };
+      return reached;
+    };
+    const walkSteps = new Set(['normalise_ownership', 'normalise_modes']);
+    const inOf = (outcome: { action: Action }) => (outcome.action.kind === 'exec' ? outcome.action.in : undefined);
+
+    // ABSENT: the pre-LEAD-1b upgrade plans a walk over EVERY declared site's workspace (its
+    // owner is to be changed whether or not the museum made it yet); 'alpha' is there, 'beta' not.
+    const s = synthetic(['alpha', 'beta']);
+    legacyHost(s);
+    const beta = join(s.layout.roots.workspaces, 'beta');
+    const alpha = join(s.layout.roots.workspaces, 'alpha');
+    mkdirSync(onHost(s.prefix, alpha), { recursive: true });
+    expect([existsSync(onHost(s.prefix, beta)), existsSync(onHost(s.prefix, alpha))]).toEqual([false, true]);
+    const refused = pinnedDoor(s, () => false);
+    const report = apply(plan(s.layout, s.manifest, observe(s)), s.io);
+    const walks = report.outcomes.filter(outcome => outcome.action.kind === 'exec' && walkSteps.has(outcome.action.step));
+    const betaWalks = walks.filter(outcome => inOf(outcome) === beta);
+    const alphaWalks = walks.filter(outcome => inOf(outcome) === alpha);
+    expect(betaWalks.length).toBeGreaterThanOrEqual(1); // floor: the absent site's walk WAS planned and reached apply
+    expect({
+      ok: report.ok,
+      failure: report.failure?.detail ?? null,
+      // The 126 was really returned (the door was reached), for beta only.
+      refused: [...new Set(refused)],
+      betaWalks: betaWalks.map(outcome => [outcome.status, outcome.detail]),
+      alphaDone: alphaWalks.length === betaWalks.length && alphaWalks.every(outcome => outcome.status === 'done'),
+      // The run continued past the skip: the daemon was started after it.
+      daemonStarted: report.outcomes.some(outcome => outcome.status === 'done' && outcome.action.kind === 'exec' && new RegExp(`^systemctl (start|restart|enable --now) ${escapeRegExp(s.layout.unitName)}$`).test(outcome.action.argv.join(' '))),
+    }).toEqual({
+      ok: true,
+      failure: null,
+      refused: [beta],
+      betaWalks: betaWalks.map(outcome => ['skipped', `${beta} does not exist yet — nothing to ${outcome.action.kind === 'exec' ? outcome.action.step : '?'}`]),
+      alphaDone: true,
+      daemonStarted: true,
+    });
+
+    // PRESENT, refused (a link swapped in above it, say): the same 126 halts — never read as absent.
+    const t = synthetic(['alpha', 'beta']);
+    legacyHost(t);
+    const tAlpha = join(t.layout.roots.workspaces, 'alpha');
+    mkdirSync(onHost(t.prefix, tAlpha), { recursive: true });
+    pinnedDoor(t, inDir => inDir === tAlpha);
+    const halted = apply(plan(t.layout, t.manifest, observe(t)), t.io);
+    const at = halted.outcomes.findIndex(outcome => outcome.status === 'failed');
+    expect({
+      ok: halted.ok,
+      failedIn: halted.failure ? inOf(halted.failure) : null,
+      step: halted.failure?.action.kind === 'exec' ? halted.failure.action.step : null,
+      says126: /refusing to reach/.test(halted.failure?.detail ?? ''),
+      nothingAfter: halted.outcomes.slice(at + 1).every(outcome => outcome.status !== 'done'),
+    }).toEqual({ ok: false, failedIn: tAlpha, step: 'normalise_ownership', says126: true, nothingAfter: true });
+  });
+
   test('upgrade: stop → legacy runs stopped → proof → normalise ownership → units → rule → env → start → lock legacy → archive HOME (beside itself)', async () => {
     const s = synthetic(['alpha', 'beta']);
     legacyHost(s);
@@ -509,7 +702,8 @@ describe('G18 — provision apply, in the spec §5 order', () => {
       // ONLY the earlier owner's files.
       normaliseTargets: normalise.map(({ op }) => {
         const argv = op.args[0] as string[];
-        return { argv: argv.slice(0, 5).join(' '), owner: argv[5], root: argv[6] };
+        // The tree is the directory the command runs IN; its operand is `.`, never the path.
+        return { argv: argv.slice(0, 5).join(' '), owner: argv[5], operand: argv[6], root: op.args[1] };
       }),
       unitsAfterStop: unitWrites.every(index => index > stop),
       ruleBeforeStart: rule >= 0 && rule < start,
@@ -525,8 +719,8 @@ describe('G18 — provision apply, in the spec §5 order', () => {
       normaliseWhileStopped: true,
       legacyRunsStoppedFirst: true,
       normaliseTargets: [
-        { argv: `chown -R -h -P --from=${LEGACY}`, owner: id1, root: join(s.layout.roots.workspaces, 'alpha') },
-        { argv: `chown -R -h -P --from=${LEGACY}`, owner: id2, root: join(s.layout.roots.workspaces, 'beta') },
+        { argv: `chown -R -h -P --from=${LEGACY}`, owner: id1, operand: '.', root: join(s.layout.roots.workspaces, 'alpha') },
+        { argv: `chown -R -h -P --from=${LEGACY}`, owner: id2, operand: '.', root: join(s.layout.roots.workspaces, 'beta') },
       ],
       unitsAfterStop: true,
       ruleBeforeStart: true,
@@ -614,8 +808,9 @@ describe('G18 — provision apply, in the spec §5 order', () => {
     const alphaRoot = join(s.layout.roots.workspaces, 'alpha');
     expect({
       finds: finds.map(({ op }) => op.args[0]),
+      ranIn: finds.map(({ op }) => op.args[1]),
       whileStopped: finds.every(({ index }) => stop >= 0 && index > stop && index < start),
-    }).toEqual({ finds: svcModesArgvs(alphaRoot, SVC), whileStopped: true });
+    }).toEqual({ finds: svcModesArgvs(SVC), ranIn: [alphaRoot, alphaRoot], whileStopped: true });
     expect({ before, after: modes() }).toEqual({
       before,
       after: {

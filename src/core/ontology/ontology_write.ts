@@ -35,6 +35,7 @@
 import { canonicalizeStoredSectionId } from '../concepts/section_id.ts';
 import {
 	type DdOntologyNode,
+	lockOntologyProjection,
 	lockOntologyRegistryMint,
 	readDdOntologyRow,
 	updateDdOntologyColumns,
@@ -48,9 +49,11 @@ import { getLangSectionIdByCode } from '../relations/select_lang.ts';
 import { createSectionRecord } from '../section/record/create_record.ts';
 import {
 	ForeignOntologyNodeRefused,
+	OntologyNodeConfigHeld,
 	ontologyNodeAddress,
 	projectOntologyNode,
 } from '../section_record/ontology_projection.ts';
+import type { Principal } from '../security/permissions.ts';
 import { isCoreOntologyTld } from './core_tlds.ts';
 import { ONTOLOGY_LABEL_FALLBACK_LANG } from './labels.ts';
 import {
@@ -97,7 +100,6 @@ import {
 	SI_NO_YES,
 	YES_NO_SECTION,
 } from './ontology_tipos.ts';
-import { getTermIdFromLocator } from './parser.ts';
 import { type ReleaseTldDefinition, releaseTldDefinition } from './release_definition.ts';
 import { getMatrixTableFromTipo } from './resolver.ts';
 import {
@@ -120,6 +122,25 @@ export interface OntologyWriteResponse {
 	total?: number;
 	processed_count?: number;
 	total_insert?: number;
+	/**
+	 * setRecordsInDdOntology only: one operator line per record whose node is HELD
+	 * (section_record/ontology_projection.ts, HELD NODES — machine-name configuration
+	 * incomplete: its last good row kept, or none written). A held record is neither
+	 * processed nor an error (owner decision D1: its own channel). Absent when none.
+	 * STRUCTURED: the address is its own fields (a consumer links the record from them,
+	 * never by parsing prose); `msg` names only the count.
+	 */
+	held?: HeldRecord[];
+}
+
+/** One held record of a setRecords batch (see OntologyWriteResponse.held). */
+export interface HeldRecord {
+	section_tipo: string;
+	section_id: number;
+	/** The held node tipo. */
+	node: string;
+	/** The operator sentence, WITHOUT the address (`node '…' held — …`). */
+	detail: string;
 }
 
 // --- small item builders (byte-shape helpers) --------------------------------
@@ -280,9 +301,10 @@ export async function getMainNameData(
  * tipo, or null when the record declares no tld (or is absent).
  *
  * THROWS `ontology.invalid_node` — never a silent null — when `sectionTipo` is
- * not an ontology node section (`localontology0`, `ontology35`, `test3`, …) or the
- * record parses into another tld's namespace: createParentGrouper discards the
- * return value and hierarchy provisioning must roll back loudly.
+ * not an ontology node section (`localontology0`, `ontology35`, `test3`, …), the
+ * record parses into another tld's namespace, or its node is HELD (machine-name
+ * configuration incomplete — OntologyNodeConfigHeld): createParentGrouper
+ * discards the return value and hierarchy provisioning must roll back loudly.
  */
 export async function insertDdOntologyRecord(
 	sectionTipo: string,
@@ -1090,7 +1112,9 @@ function scopedRecordIds(target: SetRecordsTarget): number[] | null {
  *
  * ONT-2: only a governed `<tld>0` section is accepted (refused otherwise, before
  * any scope work), and each record goes through the guarded primitive — one that
- * parses into another tld's namespace is an error line, nothing written for it.
+ * parses into another tld's namespace is an error line, nothing written for it;
+ * one whose machine-name configuration is incomplete is HELD (`held`, its last
+ * good row kept — section_record/ontology_projection.ts HELD NODES).
  * The registry section (ontology35) is NOT a projection: its door is
  * ontology_state.syncOntologyActivation — a drifted tld that still holds rows is
  * re-derived, a converged one has only its root re-planted, a tld with no rows is
@@ -1150,41 +1174,87 @@ export async function setRecordsInDdOntology(
 	}
 
 	let processed = 0;
+	const held: HeldRecord[] = [];
 	for (const sectionId of ids) {
-		let termId: string | null = null;
-		try {
-			termId = await insertDdOntologyRecord(target.sectionTipo, sectionId);
-		} catch (error) {
-			// A record parsing outside its own namespace (ONT-2): named, nothing
-			// written, the rest of the batch still runs (partial success). ONLY that
-			// refusal: a grammar / DB-constraint `ontology.invalid_node` stays fatal.
-			if (error instanceof ForeignOntologyNodeRefused) {
-				response.errors.push(error.line);
-				continue;
-			}
-			throw error;
-		}
-
-		if (termId === null || termId === '') {
-			response.errors.push(
-				`Failed to process dd_ontology record for section_tipo: ${target.sectionTipo}, section_id: ${sectionId}`,
-			);
-		} else {
-			processed++;
-		}
+		const step = await projectBatchRecord(target.sectionTipo, sectionId);
+		if (step.kind === 'processed') processed++;
+		else if (step.kind === 'held') held.push(step.record);
+		else response.errors.push(step.line);
 	}
 
 	response.processed_count = processed;
+	if (held.length > 0) response.held = held;
+	settleBatchMessage(response, target.sectionTipo, processed, held.length);
+	return response;
+}
+
+/** One record of a setRecords batch: processed, held, or an error line. */
+type BatchStep =
+	| { kind: 'processed' }
+	| { kind: 'held'; record: HeldRecord }
+	| { kind: 'error'; line: string };
+
+/**
+ * Project one record of a setRecords batch through the guarded primitive. TOLERATED
+ * (named, nothing written, the rest of the batch still runs): a record parsing outside
+ * its own namespace (ONT-2) — an error line — and a node whose machine-name
+ * configuration is incomplete (HELD, ontology_projection.ts — its own channel, owner
+ * decision D1: the node keeps its last good row). ONLY those two refusals: a grammar /
+ * DB-constraint `ontology.invalid_node` stays fatal.
+ */
+async function projectBatchRecord(sectionTipo: string, sectionId: number): Promise<BatchStep> {
+	let termId: string | null;
+	try {
+		termId = await insertDdOntologyRecord(sectionTipo, sectionId);
+	} catch (error) {
+		if (error instanceof ForeignOntologyNodeRefused) return { kind: 'error', line: error.line };
+		if (error instanceof OntologyNodeConfigHeld) {
+			return {
+				kind: 'held',
+				record: {
+					section_tipo: error.address.sectionTipo,
+					section_id: error.address.sectionId,
+					node: error.node,
+					detail: error.detail,
+				},
+			};
+		}
+		throw error;
+	}
+	if (termId === null || termId === '') {
+		return {
+			kind: 'error',
+			line: `Failed to process dd_ontology record for section_tipo: ${sectionTipo}, section_id: ${sectionId}`,
+		};
+	}
+	return { kind: 'processed' };
+}
+
+/**
+ * The batch's ok + message (partial success): ok when no error line, or when at
+ * least one record processed. Held records never fail the batch (D1) — the message
+ * names how many were held and why, so a held-only run is never a bare "OK".
+ */
+function settleBatchMessage(
+	response: OntologyWriteResponse,
+	sectionTipo: string,
+	processed: number,
+	heldCount: number,
+): void {
+	// The count only: the records themselves are `response.held` (structured).
+	const heldTail =
+		heldCount === 0
+			? ''
+			: ` — ${heldCount} node(s) held (machine-name configuration incomplete; not applied until complete)`;
 	if (response.errors.length === 0) {
 		response.ok = true;
-		response.msg = `OK. Request completed successfully for ${target.sectionTipo}`;
+		response.msg = `OK. Request completed successfully for ${sectionTipo}${heldTail}`;
 	} else if (processed > 0) {
 		response.ok = true;
-		response.msg = `Partial success. Some records processed for ${target.sectionTipo}`;
+		response.msg = `Partial success. Some records processed for ${sectionTipo}${heldTail}`;
 	} else {
-		response.msg = `Request failed for ${target.sectionTipo}`;
+		response.msg = `Request failed for ${sectionTipo}${heldTail}`;
 	}
-	return response;
 }
 
 // --- regenerate — RETIRED 2026-07-15 -----------------------------------------
@@ -1201,37 +1271,57 @@ export async function setRecordsInDdOntology(
  * reordered parent are touched; missing/mismatched/unchanged rows are skipped.
  * Returns the number of rows actually updated.
  *
- * EXPORTED WITH THIS EXACT SIGNATURE — the tree's save_order (Workstream A5)
- * imports it; do not change the shape.
+ * ADDRESSING (RCD-43, INV-A): the parent and every child are addressed by the
+ * projection rule — only a governed record `<tld>0/<id>` names the node
+ * `<tld><id>` (ontologyNodeAddress). A thesaurus record `es1/3` composes the
+ * same string `es3` as an ontology node (whose dd_ontology parent is `es1`, the
+ * string the thesaurus root `es1/1` composes too), so composing the term-id
+ * (getTermIdFromLocator) overwrote ontology order on a thesaurus reorder. Any
+ * locator outside a `<tld>0` section mirrors nothing. Gate:
+ * test/unit/ontology_order_mirror_address_native.test.ts.
+ *
+ * WHO AND WHEN (RCX-262): writing into the live dd_ontology is the
+ * projection's developer-only law (section_record/ontology_projection.ts): a
+ * non-developer's reorder mirrors NOTHING — its order lives in the records and
+ * inspectOntology reports the node `stale` for tool_ontology, as the lifecycle
+ * hook leaves it. A developer's mirror runs INSIDE the caller's transaction (the
+ * tree reorder's, ts_api.ts saveOrder), under the projection lock of every
+ * mirrored tld — so a whole-tld re-derive (rebuildOntology, which parses under
+ * that lock) and this write are ordered and the parse never upserts a stale
+ * order over it. Gate: test/unit/ontology_order_mirror_address_native.test.ts.
  */
 export async function syncOrderToDdOntology(
 	changed: { value: number; locator: { section_tipo: string; section_id: number } }[],
 	parentSectionTipo: string,
 	parentSectionId: number,
+	principal: Principal,
 ): Promise<number> {
-	if (changed.length === 0) {
-		return 0;
-	}
-	const parentTermId = await getTermIdFromLocator({
-		section_tipo: parentSectionTipo,
-		section_id: parentSectionId,
+	if (changed.length === 0 || !principal.isDeveloper) return 0;
+	const parent = ontologyNodeAddress(parentSectionTipo, parentSectionId);
+	if (parent === null) return 0;
+	const children = changed.flatMap((item) => {
+		const address = ontologyNodeAddress(item.locator.section_tipo, item.locator.section_id);
+		return address === null ? [] : [{ tipo: address.tipo, tld: address.tld, value: item.value }];
 	});
-	if (parentTermId === null || parentTermId === '') {
-		return 0;
-	}
-	let updated = 0;
-	for (const item of changed) {
-		const childTermId = await getTermIdFromLocator(item.locator);
-		if (childTermId === null || childTermId === '') continue;
-		const row = await readDdOntologyRow(childTermId);
-		if (row === null) continue; // not an ontology node
-		if ((row.parent ?? null) !== parentTermId) continue;
-		if (Number(row.order_number ?? 0) === Number(item.value)) continue;
-		if (
-			await updateDdOntologyColumns(childTermId, { order_number: Math.trunc(Number(item.value)) })
-		) {
-			updated++;
+	if (children.length === 0) return 0;
+	return withTransaction(async () => {
+		await lockOntologyProjection([parent.tld, ...children.map((child) => child.tld)]);
+		let updated = 0;
+		for (const child of children) {
+			if (await mirrorOneOrder(child.tipo, parent.tipo, child.value)) updated++;
 		}
-	}
-	return updated;
+		return updated;
+	});
+}
+
+/** One child's order into its dd_ontology row — only under `parentTermId`, only when it changed. */
+async function mirrorOneOrder(
+	childTermId: string,
+	parentTermId: string,
+	value: number,
+): Promise<boolean> {
+	const row = await readDdOntologyRow(childTermId);
+	if (row === null || (row.parent ?? null) !== parentTermId) return false;
+	if (Number(row.order_number ?? 0) === Number(value)) return false;
+	return updateDdOntologyColumns(childTermId, { order_number: Math.trunc(Number(value)) });
 }

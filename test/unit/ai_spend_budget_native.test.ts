@@ -53,6 +53,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { WITHHELD_ANSWER } from '../../src/ai/agent/egress_door.ts';
 import { setField } from '../../src/ai/mcp/tools/fields_write.ts';
 import { ragApiActions } from '../../src/ai/rag/api.ts';
 import type { MultimodalEmbeddingProvider } from '../../src/ai/rag/multimodal_embedding_provider.ts';
@@ -160,12 +161,27 @@ const OTHER_KEYS = [
 /** The provider stand-in reports this usage on every turn (3 in + 2 out). */
 const TURN_TOKENS = 5;
 
+/** A request carrying this reports its real input size (RCX-030 legs). */
+const HONEST_MARK = 'zzspend-honest';
+
+/** A resent history of ~250 KB (just under HISTORY_MAX_BYTES), 60 entries. */
+function largeHistory(): { role: 'user' | 'assistant'; text: string }[] {
+	return Array.from({ length: 60 }, (_, index) => ({
+		role: index % 2 === 0 ? ('user' as const) : ('assistant' as const),
+		text: `${HONEST_MARK} ${index} ${'x'.repeat(4_150)}`,
+	}));
+}
+
 let ids: AuthzIdentities;
 let root: Principal;
 let resolverUser: Principal;
 let seedId = 0;
 let provider: ReturnType<typeof Bun.serve> | null = null;
 let providerCalls = 0;
+/** Every chat-turn body the stand-in received, raw (the seal round-trip leg reads it). */
+const chatBodies: string[] = [];
+/** What the stand-in answers for the EXTERNAL catalog model. */
+const EXTERNAL_ANSWER = 'ZZSPEND-EXTERNAL-EARLIER-ANSWER';
 /** Embedding calls the stand-in answered (text sidecar `/embed`, multimodal `/text` + `/image`). */
 let embedCalls = 0;
 /** The stand-in's embedding paths (sidecar contracts: embedding_provider.ts, multimodal_embedding_provider.ts). */
@@ -298,11 +314,28 @@ describe.if(DB_READY)('TOOLS-4 — AI spend is granted and metered', () => {
 					return Response.json({ embeddings: items.map(() => [1, 0, 0, 0, 0, 0, 0, 0]) });
 				}
 				providerCalls++;
-				const body = (await request.json().catch(() => ({}))) as { stream?: boolean };
-				const usage = { prompt_tokens: 3, completion_tokens: 2, total_tokens: TURN_TOKENS };
+				const raw = await request.text();
+				chatBodies.push(raw);
+				const body = (() => {
+					try {
+						return JSON.parse(raw) as { stream?: boolean };
+					} catch {
+						return {};
+					}
+				})();
+				// An HONEST stand-in for the RCX-030 legs: the input it reports grows
+				// with what was sent (≈ 4 bytes per token), as a real provider's does.
+				const answer = raw.includes('"zzspend-ext"') ? EXTERNAL_ANSWER : 'zzspend';
+				const honest = raw.includes(HONEST_MARK);
+				const promptTokens = honest ? Math.ceil(raw.length / 4) : 3;
+				const usage = {
+					prompt_tokens: promptTokens,
+					completion_tokens: 2,
+					total_tokens: promptTokens + 2,
+				};
 				if (body.stream === true) {
 					const chunk = {
-						choices: [{ index: 0, delta: { content: 'zzspend' }, finish_reason: 'stop' }],
+						choices: [{ index: 0, delta: { content: answer }, finish_reason: 'stop' }],
 						usage,
 					};
 					return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
@@ -311,7 +344,7 @@ describe.if(DB_READY)('TOOLS-4 — AI spend is granted and metered', () => {
 				}
 				return Response.json({
 					choices: [
-						{ index: 0, message: { role: 'assistant', content: 'zzspend' }, finish_reason: 'stop' },
+						{ index: 0, message: { role: 'assistant', content: answer }, finish_reason: 'stop' },
 					],
 					usage,
 				});
@@ -328,6 +361,15 @@ describe.if(DB_READY)('TOOLS-4 — AI spend is granted and metered', () => {
 				model: 'zzspend-native',
 				endpoint: `http://127.0.0.1:${provider.port}/v1/chat/completions`,
 				egress: 'local',
+				max_tokens: 1000,
+			},
+			{
+				id: 'zzspendext',
+				label: 'zzspend external stub',
+				provider: 'openai_compatible',
+				model: 'zzspend-ext',
+				endpoint: `http://127.0.0.1:${provider.port}/v1/chat/completions`,
+				egress: 'external',
 				max_tokens: 1000,
 			},
 		]);
@@ -849,6 +891,100 @@ describe.if(DB_READY)('TOOLS-4 — AI spend is granted and metered', () => {
 				code: 'ai.budget_exhausted',
 			});
 			expect(providerCalls).toBe(before);
+		});
+
+		test('RCX-030: a turn whose INPUT ceiling does not fit is refused before the provider', async () => {
+			// One turn's output (max_tokens 1000) fits; the ~250 KB history does not.
+			await budgets({ tokens: 50_000 });
+			await sweepAiSpendLedger([AUTHZ_TOOL_GRANTED_USER_ID]);
+			const before = providerCalls;
+			const result = await call(
+				'dd_mcp_api',
+				'agent_chat',
+				{ question: `${HONEST_MARK} q`, model: 'zzspendmodel', history: largeHistory() },
+				ids.toolGranted,
+			);
+			expect({ status: result.status, code: errorCode(result.body) }).toEqual({
+				status: 429,
+				code: 'ai.budget_exhausted',
+			});
+			expect(providerCalls).toBe(before);
+			expect((await readAiSpend(ids.toolGranted)).tokens).toBe(0);
+		});
+
+		test('RCX-030: concurrent runs with a large resent history never pass the day limit', async () => {
+			// Sized so the PRE-fix door (output-only reservations) overspends: 6 runs
+			// each REPORTING ~65k input are ~390k, past 300k. Each run's reserved
+			// ceiling is ~262k (the history's bytes), so the fixed door admits one.
+			const limit = 300_000;
+			await budgets({ tokens: limit });
+			await sweepAiSpendLedger([AUTHZ_TOOL_GRANTED_USER_ID]);
+			const before = providerCalls;
+			const results = await Promise.all(
+				Array.from({ length: 6 }, (_, index) =>
+					call(
+						'dd_mcp_api',
+						'agent_chat',
+						{
+							question: `${HONEST_MARK} run ${index}`,
+							model: 'zzspendmodel',
+							history: largeHistory(),
+						},
+						ids.toolGranted,
+					),
+				),
+			);
+			const served = results.filter((result) => result.status === 200).length;
+			const spent = (await readAiSpend(ids.toolGranted)).tokens;
+			// Each served run reported ~65k input tokens: the ledger holds them all…
+			expect(served).toBeGreaterThan(0);
+			expect(spent).toBeGreaterThan(served * 60_000);
+			// …and never more than the limit, however many were in flight.
+			expect(spent).toBeLessThanOrEqual(limit);
+			expect(providerCalls - before).toBe(served);
+			for (const result of results) {
+				if (result.status !== 200) expect(errorCode(result.body)).toBe('ai.budget_exhausted');
+			}
+		});
+
+		test("RCX-027: an EXTERNAL run's sealed answer, resent verbatim, reaches the next external turn", async () => {
+			await budgets({});
+			const first = await call(
+				'dd_mcp_api',
+				'agent_chat',
+				{ question: 'zzspend seal one', model: 'zzspendext' },
+				ids.toolGranted,
+			);
+			expect(first.status).toBe(200);
+			const history = (first.body as { data: { history: { role: string; seal?: string }[] } }).data
+				.history;
+			const sealed = history.find((entry) => entry.role === 'assistant');
+			expect(sealed?.seal).toMatch(/^[0-9a-f]{64}$/);
+
+			const resend = async (entries: unknown[]): Promise<string> => {
+				const at = chatBodies.length;
+				const result = await call(
+					'dd_mcp_api',
+					'agent_chat',
+					{ question: 'zzspend seal two', model: 'zzspendext', history: entries },
+					ids.toolGranted,
+				);
+				expect(result.status).toBe(200);
+				return chatBodies.slice(at).join('\n');
+			};
+			// The wire round-trip: the earlier answer itself goes back to the model.
+			const verbatim = await resend(JSON.parse(JSON.stringify(history)));
+			expect(verbatim).toContain(EXTERNAL_ANSWER);
+			expect(verbatim).not.toContain(WITHHELD_ANSWER);
+			// Control: one flipped seal character → the answer is withheld.
+			const tampered = history.map((entry) =>
+				entry.seal === undefined
+					? entry
+					: { ...entry, seal: `${entry.seal[0] === 'a' ? 'b' : 'a'}${entry.seal.slice(1)}` },
+			);
+			const forged = await resend(tampered);
+			expect(forged).toContain(WITHHELD_ANSWER);
+			expect(forged).not.toContain(EXTERNAL_ANSWER);
 		});
 
 		test('the ledger is DB state: clearing the principal / permission caches resets nothing', async () => {

@@ -54,9 +54,13 @@ The import never stops at the first problem: a reference it can read is written,
 - **Attachments** — a PDF that was not uploaded with the export, or whose cover could not be rendered.
 - **Notices** — what was not imported and why: Zotero fields the map does not name (listed once), the end of a date range when the target date is not a range, a Zotero "season" that is not a time of day.
 
+One exception to "never stops": the exports of one import may add up to 64 MB. A larger import is refused before anything is read or written, with a message giving its size and the limit — import the exports in smaller batches.
+
 ## How a reference finds its record
 
-A reference is matched by its **Zotero key** (the last part of its Zotero URI, stored in the code field): found → that record is updated; not found → a new record is created. If two references of one import carry the same key, or two records already hold it, nothing is imported and the report says so — fix the file or the duplicate codes first.
+A reference is matched by its **Zotero identity**: its key together with the library it belongs to — the item's Zotero URI (`http://zotero.org/users/…/items/<key>` or `…/groups/…/items/<key>`), stored in the code field. Found → that record is updated; not found → a new record is created. The same key in two libraries (your personal library and a group library, for instance) names two different references, and gives two records. If two references of one import carry the same key in the same library, or two records already hold it, nothing is imported and the report says so — fix the file or the duplicate codes first.
+
+A record that holds only the bare key, without its library — imported by an earlier version of Dédalo — is matched by the key from whichever library is imported first, as long as no record holds the item's full identity. From then on it holds that library's URI and belongs to that library: the same key from another library creates a new record. If one import brings the same key from two libraries and both would reach that one record, nothing is imported and the report names the record: import the libraries in separate runs.
 
 The key is looked for in the **whole section**, not only among the records of your projects: a Zotero key belongs to one record, whoever may edit it. If the record that holds a reference's key is one you may not change, the reference is refused — no second record is created with the same key — and a warning names that record by its number. Ask whoever manages the record for access, or ask them to import the reference. An administrator, who may change every record, is not affected.
 

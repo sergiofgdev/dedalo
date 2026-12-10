@@ -66,8 +66,9 @@
 import { getImportAppendPolicy, isDerivedModel } from '../components/registry.ts';
 import { BULK_PROCESS_TIPOS } from '../concepts/section.ts';
 import { INT4_MAX } from '../concepts/section_id.ts';
+import { assertExplicitIdHeadroom, type LargeRaiseConfirmation } from '../db/explicit_id_guard.ts';
 import { readExistingSectionIds } from '../db/matrix.ts';
-import { withTransaction } from '../db/postgres.ts';
+import { acquireValueClaimLock, withTransaction } from '../db/postgres.ts';
 import { DedaloError } from '../errors/dedalo_error.ts';
 import { isDedaloError } from '../errors/index.ts';
 import type { ErrorCode } from '../errors/registry.ts';
@@ -88,7 +89,7 @@ import {
 } from '../security/write_door.ts';
 import { withLiveBulkRun } from './bulk_run_registry.ts';
 import { type ConformFailure, conformImportData, groupItemsByLang } from './import_data.ts';
-import { isFieldWriteRefusal } from './import_field_refusal.ts';
+import { coveredSlotImportRefusal, isFieldWriteRefusal } from './import_field_refusal.ts';
 import {
 	IRI_LABEL_MODEL,
 	IRI_LABEL_SLOT,
@@ -101,6 +102,8 @@ import {
 	resolveIriLabels,
 } from './import_iri_label.ts';
 import { lockLinkNames, resolveLinkFields } from './import_link.ts';
+import { assertSectionMembers } from './import_section_members.ts';
+import { largeRaiseConfirmed } from './large_raise_confirm.ts';
 
 export interface MappedField {
 	component_tipo: string;
@@ -143,6 +146,12 @@ export interface LinkField {
 export interface RecordAddress {
 	/** The section_id: a canonical positive int4 (the door validated the text). */
 	sectionId: number;
+	/**
+	 * A large counter raise to this address is confirmed (RCX-079): SET BY
+	 * importMappedRecords ONLY, from its `confirmLargeRaise` option judged against
+	 * the principal (large_raise_confirm.ts) — a door's own value is overwritten.
+	 */
+	largeRaiseConfirmed?: LargeRaiseConfirmation;
 	/**
 	 * Asked INSIDE the record's transaction when a record ALREADY LIVES at the
 	 * address (this write did not bear it), before any field is written — and
@@ -191,9 +200,50 @@ export interface MappedRecord {
 	 * report (it is not a `failed` line).
 	 */
 	unscopedMatch?: true;
+	/**
+	 * The door's guard on the record a lookup MATCHED (`sectionId`), asked INSIDE
+	 * the record's transaction before any field — after the record door when the
+	 * match is `unscopedMatch` — with the same contract as
+	 * {@link RecordAddress.refusalFor}: the refusal sentence (`resource.conflict`,
+	 * reported as `RecordResult.refusal`, the record rolled back) or null to write.
+	 * The match was made at PLAN time; this is where a door re-checks under the row
+	 * lock that the record is still the one it matched (Zotero: a concurrent run of
+	 * another library may have bound a legacy record since — U08 review).
+	 */
+	matchGuard?: RecordAddress['refusalFor'];
+	/**
+	 * The identifier this record carries, as the plan's lookup found it
+	 * (import_code_lookup.ts `resolveMappedCodes` and its whole-section twin).
+	 * A record planned as a CREATE or an ADDRESS claims it FIRST in its
+	 * transaction and asks the lookup again under the claim (`claimedRecord`,
+	 * RCD-22): the plan was made outside any transaction, so a concurrent run may
+	 * have created the holder since. Ignored on a record the plan matched (its
+	 * row lock serialises it, and `matchGuard` re-checks it).
+	 */
+	codeClaim?: CodeClaim;
 	fields: MappedField[];
 	/** Links resolved in the record's transaction (absent = none). */
 	links?: LinkField[];
+}
+
+/**
+ * One record's identifier claim (`MappedRecord.codeClaim`): the code component
+ * it lives in, every spelling of it, and the plan's own lookup to ask again.
+ */
+export interface CodeClaim {
+	/** The section whose code component holds the identifier (the one imported into). */
+	sectionTipo: string;
+	/** The code component. */
+	componentTipo: string;
+	/** Every spelling the lookup matched (the identifier and its `altCodes`): each claimed. */
+	codes: readonly string[];
+	/** The plan's lookup, asked again: the record holding the identifier now, or null. */
+	holder: () => Promise<number | null>;
+	/**
+	 * The lookup saw the WHOLE section: a holder found under the claim is an
+	 * `unscopedMatch` (asked of the record door as a record before any field).
+	 */
+	unscoped?: true;
 }
 
 /** What happened to one input record, in input order. */
@@ -302,13 +352,15 @@ async function fieldRefusal(
 ): Promise<string | null> {
 	try {
 		await authorizeImportField(principal, sectionTipo, componentTipo, matchedId, frameOf);
-		return null;
 	} catch (error) {
 		if (isFieldWriteRefusal(error)) {
 			return `IGNORED: not writable by the importer (${error.code}) — the field was NOT written`;
 		}
 		throw error;
 	}
+	// A frame (frameOf) never writes the main's data: only a main field can be a
+	// covered observer slot (reported and skipped — coveredSlotImportRefusal).
+	return frameOf === undefined ? coveredSlotImportRefusal(componentTipo) : null;
 }
 
 /** Ask the write door for one field: the section pair for a NEW record, the record door for a matched one. */
@@ -407,6 +459,14 @@ async function matchedTarget(
 		const denied = await recordDoorRefusal(principal, sectionTipo, sectionId, MATCH_DOOR);
 		if (denied !== null) throw refusedRecord(denied, sectionTipo, issues);
 	}
+	if (record.matchGuard !== undefined) {
+		const table = await matrixTableOf(sectionTipo);
+		const conflict = await record.matchGuard({ table, sectionTipo, sectionId });
+		if (conflict !== null) {
+			const refusal: RecordRefusal = { code: 'resource.conflict', message: conflict, sectionId };
+			throw refusedRecord(refusal, sectionTipo, issues);
+		}
+	}
 	return { sectionId, matchedId: sectionId };
 }
 
@@ -425,6 +485,18 @@ function refusedRecord(
 		publicMessage: refusal.message,
 		coordinates: { section_tipo: sectionTipo, section_id: refusal.sectionId },
 	});
+}
+
+/** Every address stamped with the run's judged confirmation (a door's own value never counts). */
+function withRaiseConfirmation(
+	records: readonly MappedRecord[],
+	confirmed: LargeRaiseConfirmation,
+): readonly MappedRecord[] {
+	return records.map((record) =>
+		record.address === undefined
+			? record
+			: { ...record, address: { ...record.address, largeRaiseConfirmed: confirmed } },
+	);
 }
 
 /**
@@ -455,7 +527,14 @@ async function addressedTarget(
 	const existed = (await readExistingSectionIds(table, sectionTipo, [sectionId])).has(sectionId);
 	if (
 		!existed &&
-		(await createAtAddress(table, sectionTipo, sectionId, principal, bulkProcessId))
+		(await createAtAddress(
+			table,
+			sectionTipo,
+			sectionId,
+			principal,
+			bulkProcessId,
+			address.largeRaiseConfirmed,
+		))
 	) {
 		return { sectionId, matchedId: null };
 	}
@@ -536,8 +615,16 @@ async function createAtAddress(
 	sectionId: number,
 	principal: Principal,
 	bulkProcessId: number,
+	largeRaiseConfirmed: LargeRaiseConfirmation | undefined,
 ): Promise<boolean> {
 	await authorizeCreate(principal, sectionTipo);
+	// RCX-079: the address is USER INPUT (a call-number) — it may not raise the
+	// section's counter past the headroom (explicit_id_guard.ts, W5's door)
+	// unless a global admin confirmed the raise (large_raise_confirm.ts).
+	await assertExplicitIdHeadroom(table, sectionTipo, sectionId, {
+		door: 'import_execute.address',
+		confirmedLargeRaise: largeRaiseConfirmed,
+	});
 	// conflictTolerant: the id may have been taken since the existence read; the
 	// insert is then a no-op and writes no birth marker (the CSV door's posture).
 	await createSectionRecord(sectionTipo, principal.userId, new Date(), sectionId, {
@@ -609,13 +696,16 @@ async function writeMappedRecord(
 	issues: RecordIssues,
 ): Promise<RecordOutcome> {
 	const failed = issues.failed;
-	// FIRST, before the create and every field write: the record's iri label
-	// locks, once each, in sorted fold order (T0-12 — no crossed-order deadlock),
-	// THEN its link-name locks, sorted too. One global order (labels, then
-	// links, then records) leaves no cycle between two records of two runs.
-	const locks = await lockRecordLabels(record, sectionTipo, dataLang);
-	await lockRecordLinks(record);
-	const written = await recordTargetFor(record, sectionTipo, principal, bulkProcessId, issues);
+	// FIRST, before the create and every field write: the record's identifier
+	// claim (RCD-22 — its spellings, sorted, and the plan's lookup asked again),
+	// THEN its iri label locks, once each, in sorted fold order (T0-12 — no
+	// crossed-order deadlock), THEN its link-name locks, sorted too. One global
+	// order (identifiers, labels, links, then records) leaves no cycle between
+	// two records of two runs.
+	const claimed = await claimedRecord(record, sectionTipo, issues);
+	const locks = await lockRecordLabels(claimed, sectionTipo, dataLang);
+	await lockRecordLinks(claimed);
+	const written = await recordTargetFor(claimed, sectionTipo, principal, bulkProcessId, issues);
 	const { sectionId, matchedId } = written;
 	const wasCreated = matchedId === null;
 	const userId = principal.userId;
@@ -739,6 +829,75 @@ async function writeMappedRecord(
 		});
 	}
 	return { sectionId, wasCreated, failed };
+}
+
+/**
+ * THE IDENTIFIER CLAIM (audit RCD-22). The plan turned the record's identifier
+ * into an address OUTSIDE any transaction, so "no holder" may be stale: a
+ * concurrent run of the same export creates the holder in between, and a
+ * create here would be a SECOND record with one key — after which every run
+ * carrying it is refused as ambiguous. So a record planned as a CREATE or an
+ * ADDRESS claims every spelling of its identifier (the value-claim lock, sorted)
+ * and asks the plan's lookup again UNDER the claim: a concurrent claimant has
+ * committed by then (READ COMMITTED sees its holder) or has not started.
+ * A record the plan MATCHED is returned as it is.
+ */
+async function claimedRecord(
+	record: MappedRecord,
+	sectionTipo: string,
+	issues: RecordIssues,
+): Promise<MappedRecord> {
+	const claim = record.codeClaim;
+	if (claim === undefined || record.sectionId !== null) return record;
+	await lockCodeClaim(claim);
+	return reconciledRecord(record, claim, await claim.holder(), { sectionTipo, issues });
+}
+
+/**
+ * Take a code claim's value-claim locks — every spelling once, SORTED (one global
+ * order: no crossed-order deadlock between two claimants of overlapping spellings).
+ * The ONE door every creator keyed by a code queues on: the mapped importers here,
+ * and the bibliography acquisition's Publication create (publication_claim.ts) —
+ * a private key beside it is a second queue, i.e. two records for one key.
+ * Inside the claiming transaction (the primitive refuses outside one).
+ */
+export async function lockCodeClaim(
+	claim: Pick<CodeClaim, 'sectionTipo' | 'componentTipo' | 'codes'>,
+): Promise<void> {
+	// RCX-082: the claim keys the STORED component — a component_alias and its
+	// target are one key, so two runs naming the same identifier through either
+	// spelling queue on ONE lock.
+	const dataTipo = await resolveDataTipo(claim.componentTipo);
+	for (const code of [...new Set(claim.codes)].sort()) {
+		await acquireValueClaimLock(claim.sectionTipo, dataTipo, code);
+	}
+}
+
+/**
+ * The record as the claimed lookup found it: no holder → as planned; a holder
+ * and no address → written INTO the holder, as the update a sequential run
+ * makes (an `unscopedMatch` when the lookup saw the whole section); an address
+ * whose identifier is held by ANOTHER record → refused (`resource.conflict`),
+ * never a second holder.
+ */
+function reconciledRecord(
+	record: MappedRecord,
+	claim: CodeClaim,
+	holder: number | null,
+	scope: { sectionTipo: string; issues: RecordIssues },
+): MappedRecord {
+	if (holder === null) return record;
+	const address = record.address;
+	if (address === undefined) {
+		return { ...record, sectionId: holder, ...(claim.unscoped ? { unscopedMatch: true } : {}) };
+	}
+	if (holder === address.sectionId) return record;
+	const message = `the identifier '${claim.codes[0]}' this item carries is held by record ${holder} — created since this import looked — not by record ${address.sectionId}, the record it is addressed at. The import cannot tell which record the item means, so it was not imported. Correct the address, or resolve the two records first.`;
+	throw refusedRecord(
+		{ code: 'resource.conflict', message, sectionId: address.sectionId },
+		scope.sectionTipo,
+		scope.issues,
+	);
 }
 
 /** The record's link-name locks (import_link.ts), after its label locks. */
@@ -1014,6 +1173,14 @@ async function assertNoDerivedField(
 	}
 }
 
+/** Every component tipo a run writes INTO its records: the fields and the link slots. */
+function writtenTipos(records: readonly MappedRecord[]): string[] {
+	return records.flatMap((record) => [
+		...record.fields.map((field) => field.component_tipo),
+		...(record.links ?? []).map((link) => link.component_tipo),
+	]);
+}
+
 /** The id a mapped record names before it is written: its address, else its matched id. */
 function addressOf(record: MappedRecord): number | null {
 	return record.address?.sectionId ?? record.sectionId;
@@ -1202,12 +1369,22 @@ async function writeInOwnTransaction(
  * (assertAddressDoor).
  */
 export async function importMappedRecords(
-	records: readonly MappedRecord[],
+	input: readonly MappedRecord[],
 	sectionTipo: string,
 	principal: Principal,
-	options: { bulkLabel?: string; sourceFile?: string; addressDoor?: string } = {},
+	options: {
+		bulkLabel?: string;
+		sourceFile?: string;
+		addressDoor?: string;
+		/** The request's large-raise confirmation, UNJUDGED: honoured for a global admin only. */
+		confirmLargeRaise?: unknown;
+	} = {},
 ): Promise<ImportReport> {
 	const userId = principal.userId;
+	const records = withRaiseConfirmation(
+		input,
+		largeRaiseConfirmed(principal, options.confirmLargeRaise),
+	);
 
 	// NOTHING TO WRITE, NOTHING TO ATTRIBUTE (P0-7 review). Every caller can reach
 	// here with an empty mapped set — a MARC21 batch whose every staged file
@@ -1232,6 +1409,12 @@ export async function importMappedRecords(
 	// DERIVED FIELDS ARE REFUSED, THE RUN BEFORE ANY WRITE (the CSV door's
 	// posture). Ahead of the dd800 mint, so a refused run files no event.
 	await assertNoDerivedField(records, sectionTipo);
+
+	// EVERY FIELD A MEMBER OF THE TARGET SECTION (RCD-50) — the run, before the
+	// dd800 mint and any write. The write door cannot see it (a global admin
+	// holds level 3 on every tipo): a MARC map entry onto another section's
+	// component would land as an invisible key in this section's records.
+	await assertSectionMembers(writtenTipos(records), sectionTipo, principal, 'importMappedRecords');
 
 	// REFUSE rather than proceed: a throw here reaches the caller before a single
 	// data row is touched, which is the whole point of creating it first.

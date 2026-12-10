@@ -107,6 +107,8 @@ const NON_PRIMITIVE_EXPORTS: Record<string, string> = {
 		'the membership REFUSAL over isInstalledDataLang (review MED-3, 2026-11-22): throws request.invalid_options for a data language the installation does not declare, answers the lang otherwise. Reads config, writes nothing — the save door and change_lang call it BEFORE any write.',
 	ontologyTldRefusal: 'builds a refusal message from an ontology node; writes nothing.',
 	normalizeItemId: 'a value normalizer over an in-memory item; writes nothing.',
+	cloneItemCounters:
+		'the duplicate’s per-component item counters (RCX-309), computed IN MEMORY from the source meta and the copied items/frames; the duplicate primitive persists what it returns. Writes nothing.',
 	getIdFromKey: 'parses an id out of a key string; writes nothing.',
 	applyUpdate: 'the in-memory merge that PRODUCES the value a primitive then persists.',
 	buildModifiedAuditWrites: 'builds the audit column payload; the caller persists it.',
@@ -122,8 +124,18 @@ const NON_PRIMITIVE_EXPORTS: Record<string, string> = {
 		'the NEW-record birth-column law (CLOSURE_PLAN Step 2): drops the covered observer units (mirror + its frames) out of a whole-record column set, applies the key save rules (declared-order keys sorted) and re-derives its `_hi` relation_search, IN MEMORY — the create/duplicate primitives persist what it returns; it writes nothing.',
 	applyKeySaveRules:
 		'THE key save rules (portal order model, WC-2026-10-31-portal-order-model): the value a key write will store — a declared-order relation key sorted by its declared columns (a system-scoped rank SEARCH over the linked records, read-only), every other key returned as given. Pure in effect: it writes nothing; writeKeys and the birth law persist what it returns, and the observer re-save compares it with the stored value before taking its own door.',
+	assertNotCoveredSlot:
+		'§3k at the append and unlink doors (owner ruling 2026-11-27): a REFUSAL predicate — throws record.derived_slot when the key is a covered observer slot, answers nothing otherwise. Reads the ontology, writes nothing; the door that calls it then takes its own primitive.',
+	coveredSlotWriteKept:
+		"§3k the derived-slot judge (U11 review): a PURE comparison of a stored covered slot with the value a hand write would store — by address, in the law's merge order. Writes nothing; assertGuardedKeys throws on its false.",
 	ownDataCoveredSlots:
 		'a section census (the covered copy-law slots it declares — source_overwrite / observed_data), READ-ONLY: the create/duplicate births add it to their selfRecompute; it writes nothing.',
+	wholeRowCoveredSlots:
+		'a READ-ONLY census of a whole-row write’s covered observer slots (the relation bag’s ∪ the section-declared): the archive restore hands it to its declaration as selfRecompute; it writes nothing.',
+	pinCoveredObserverSlots:
+		'the covered-unit half of the replace law, IN MEMORY: sets each covered observer unit (main AND its frames) of a column set to its LIVE image (the archive restore’s overwrite calls it before its write, W5 review 3 #1); it writes nothing.',
+	rederiveHiIndex:
+		'IN MEMORY: re-derives the `_hi` ancestor index of a column set from its relation value (reads the thesaurus chain; the archive restore pairs it with the pin, W5 review 4 #1); it writes nothing.',
 	dropCoveredObserverUnits:
 		'the covered-unit half of the birth law, IN MEMORY: removes each covered observer mirror AND its own dataframe frames from a column set (the duplicate calls it before its frame-target re-mint); it writes nothing.',
 	requestCoveredSlotRecompute:
@@ -214,6 +226,11 @@ const CENSUS: Record<string, CensusRow> = {
 		reason:
 			'the thesaurus tree mutators (persistTreeKeys, CLOSURE_PLAN Step 5): every key they write is HARD-BOUND to a section’s component_relation_parent (getParentTipo), its section_map order number, or add_child’s section_map thesaurus defaults — the users section declares no parent component (relation_children_write_through_native asserts getParentTipo(dd128) is null), so no dd128 component is reachable. Their one caller, ts_object/ts_api.ts, gates at the section level (its own row).',
 	},
+	'src/core/ontology/tld_repair.ts': {
+		verdict: 'not-dd128',
+		reason:
+			'the ontology7 repair of tool_ontology_parser repair_tlds (RCX-261): every write is HARD-BOUND to matrix_ontology `<tld>0` node records (the census SQL names the section) and to ontology7 (ONTOLOGY_TLD, a module constant), saved through saveComponentData by the developer principal the tool door already required — no dd128 component is reachable.',
+	},
 	'src/core/tools/import_iri_label.ts': {
 		verdict: 'not-dd128',
 		reason:
@@ -274,9 +291,19 @@ const CENSUS: Record<string, CensusRow> = {
 		reason:
 			'record delete primitive; it carries its own non-positive-id refusal (both modes) and no component tipo.',
 	},
+	'src/core/section/record/delete_door.ts': {
+		verdict: 'engine',
+		reason:
+			'the ONE record-delete orchestration (RCD-05): registry cascade, children refusal, the delete primitives, Activity row, then the revocation seam (revokeDeletedAccountAccess) for every deleted record. Whole-record, no component tipo; every target was already authorized by the CALLER’s record door (dd_core_api delete, MCP dedalo_delete_record), which the census lists as delegates.',
+	},
 	'src/core/section/record/duplicate_record.ts': {
 		verdict: 'engine',
 		reason: 'record duplication primitive; whole-record, no component tipo.',
+	},
+	'src/core/media/tools/files_info_persist.ts': {
+		verdict: 'engine',
+		reason:
+			'the media write-back (writeAuditedItems, ab146cd5f8): an upload’s items reach the record chokepoint (persistRecordKeys) as ONE media-column key — `media -> <componentTipo>`, the MEDIA_COLUMN hard-bound in the module — with the uploader as the audit actor only, no principal; the upload doors that call it (tool_upload, import_files, media ingest) authorize the record first. A media key is never one of the downgrade components (dd1725/dd244/dd515/dd132/dd330).',
 	},
 	'src/core/relations/dataframe.ts': {
 		verdict: 'engine',
@@ -316,6 +343,11 @@ const CENSUS: Record<string, CensusRow> = {
 		verdict: 'system',
 		reason: 'a code-update data transform, run by the updater as userId -1.',
 	},
+	'src/core/update/transform/move_identification.ts': {
+		verdict: 'system',
+		reason:
+			"move_locator's provenance stamp (RCX-148): inside the move's destructive_shared maintenance unit (superuser + maintenance mode, D5) it creates the definition's ONE reference record and stamps the records the move itself just landed — targets fixed by the shipped definition file, not by a request; the stamp is part of an irreversible move the superuser already authorised at the door.",
+	},
 	'src/core/install/hierarchy_activate.ts': {
 		verdict: 'system',
 		reason: 'installer/activation path — no request, no principal.',
@@ -327,6 +359,11 @@ const CENSUS: Record<string, CensusRow> = {
 	'src/core/ontology/hierarchy_provision.ts': {
 		verdict: 'system',
 		reason: 'hierarchy provisioning; ontology/hierarchy sections only.',
+	},
+	'src/core/ontology/hierarchy_state.ts': {
+		verdict: 'not-dd128',
+		reason:
+			'ensure names a root (RCX-111): its one saveComponentData writes the TERM component of the section_map `thesaurus` scope of the section a registry row declares (nameRootTerm refuses a section without one, and only a string term) — dd128 declares no thesaurus scope, so no dd128 component is reachable; the save is also asked of authorizeRecordAccess (write, level 2, record scope) as the acting principal, which applies the own-record rule.',
 	},
 	'src/core/ontology/data_io.ts': {
 		verdict: 'system',
@@ -440,7 +477,7 @@ const CENSUS: Record<string, CensusRow> = {
 	'tools/tool_bibliography_acquisition/server/index.ts': {
 		verdict: 'not-dd128',
 		reason:
-			'commit_publications writes only HARD-BOUND sections and components named by module constants, never by the payload: PUBLICATION_TIPO (the publication), PEOPLE_SECTION_TIPO (People), SERIES_SECTION_TIPO (Series). Each is declared in its `targets` list — the section AND every (section, component) pair it writes, DOCUMENT_TIPO (the PDF) included — and src/core/tools/security.ts gates every entry through authorizeSectionTarget (level 2, the dd128-aware pair) before the handler runs. Existing People/Series and the fixed dd810/dd292 terms are only LOCATOR targets, never written.',
+			'commit_publications writes only HARD-BOUND sections and components named by module constants, never by the payload: targets.publication (the publication), targets.peopleSection (People), targets.seriesSection (Series). Each is declared in its `targets` list — the section AND every (section, component) pair it writes, targets.document (the PDF) included — and src/core/tools/security.ts gates every entry through authorizeSectionTarget (level 2, the dd128-aware pair) before the handler runs. Existing People/Series and the fixed dd810/dd292 terms are only LOCATOR targets, never written. Every tipo lives in ONE object (lib/domain/targets.ts BIBLIOGRAPHY_ACQUISITION_TARGETS); the test seam withBibliographySeamForTests may rebind a target only to the shipped tipo or a zz-prefixed scratch tipo — any other (dd128 included) refuses internal.invariant before the work runs (gate tool_bibliography_acquisition_commit_native, seam leg).',
 	},
 	'tools/tool_posterframe/server/index.ts': {
 		verdict: 'delegates',
@@ -1116,8 +1153,6 @@ const REACH_EXEMPT: Record<string, string> = {
 		'a repo-owned test fixture builder that deletes its own scratch hierarchy records under the test-database marker guard; it names no users section.',
 	'tools/tool_hierarchy/server/tool_hierarchy.ts':
 		'hierarchy provisioning behind permission:’section’ — it deletes hierarchy section records, never a dd128 one.',
-	'tools/tool_numisdata_acquisition/server/index.ts':
-		'its only caller-owned delete is removeCreatedImageRecords: deleteSectionRecord on the HARD-BOUND IMAGE_SECTION_TIPO image section (IMAGE_SECTION_TIPO, never the users section), the all-or-nothing cleanup of a failed coin-face pair. The ids come ONLY from the created_section_id of this same importImagePair call’s own portal add_new_element saves — never the payload, never a lookup — and IMAGE_SECTION_TIPO is a declared commit_lots target (section level 2).',
 };
 
 /**

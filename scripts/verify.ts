@@ -32,6 +32,13 @@
 
 import { readFileSync } from 'node:fs';
 import { $ } from 'bun';
+import { removeScratchDir } from '../test/helpers/scratch_dir.ts';
+// One scratch root per verify run for the daemon suites (two lanes' verify in one tree used
+// to share <package>/.test-tmp and wipe each other's roots): test/helpers/suite_run_root.ts.
+import { makeRunRoot } from '../test/helpers/suite_run_root.ts';
+import { judgeBunTestRun } from './lib/bun_test_verdict.ts';
+// The daemon stage's spawn lives in a lib so a gate can measure the env it hands the suite.
+import { daemonStageEnv, runDaemonStage } from './lib/daemon_stage.ts';
 // The neighbour selector lives in a lib so a gate can exercise it — verify.ts
 // runs on import and cannot itself be imported (scripts/lib/neighbour_tests.ts).
 import { neighbourTests } from './lib/neighbour_tests.ts';
@@ -59,6 +66,7 @@ const TRIPWIRES = [
 	'test/unit/proxy_trust_tripwire.test.ts',
 	'test/unit/password_cost_tripwire.test.ts',
 	'test/unit/config_docs_tripwire.test.ts',
+	'test/unit/production_doc_defaults_tripwire.test.ts',
 	'test/unit/module_state_tripwire.test.ts',
 	'test/unit/diffusion_boundaries.test.ts',
 	'test/unit/diffusion_dispatch_gate.test.ts',
@@ -85,6 +93,9 @@ const TRIPWIRES = [
 	'test/unit/relogin_identity_tripwire.test.ts',
 	'test/unit/pdf_extract_symmetry_tripwire.test.ts',
 	'test/unit/ssrf_one_guard_tripwire.test.ts',
+	'test/unit/numisdata_acquisition_seam_scope_native.test.ts',
+	'test/unit/harvest_transport_arming_native.test.ts',
+	'test/unit/history_lane_law_census_tripwire.test.ts',
 	'test/unit/lint_scope_tripwire.test.ts',
 	'test/unit/lint_scope_local_only_untracked_tripwire.test.ts',
 	'test/unit/compose_invocation_tripwire.test.ts',
@@ -116,6 +127,7 @@ const TRIPWIRES = [
 	'test/unit/archive_precheck_native.test.ts',
 	'test/unit/export_download_safety_tripwire.test.ts',
 	'test/unit/url_sink_allowlist_tripwire.test.ts',
+	'test/unit/client_page_globals_census.test.ts',
 	'test/unit/client_action_outcome_tripwire.test.ts',
 	'test/unit/component_build_wedge_tripwire.test.ts',
 	'test/unit/stack_ops_policy_tripwire.test.ts',
@@ -346,6 +358,8 @@ const TRIPWIRES = [
 	'test/unit/mcp_record_door_native.test.ts',
 	// CORE-1 / CORE-2 residual / TOOLS-5 / CORE-5 — the obligation ledger + locked media-key transform (closure Step 2, 2026-10-01).
 	'test/unit/obligation_ledger_native.test.ts',
+	// RCD-24 — the obligation ledger's drain is a dd1604 Pending task until it settles (2026-11-28).
+	'test/unit/durable_observer_obligation_native.test.ts',
 	'test/unit/media_files_info_lost_update_native.test.ts',
 	'test/unit/duplicate_record_media_verdict_native.test.ts',
 	// SEC-2-delete_locator — the portal unlink through the write door (closure Step 3, 2026-10-01).
@@ -370,6 +384,8 @@ const TRIPWIRES = [
 	// 2026-11-04 — P3: the conversion kernel's classes (pure) + the converter's doors on the suite DB.
 	'test/unit/machine_name_convert.test.ts',
 	'test/unit/machine_name_reconcile_native.test.ts',
+	// 2026-12-07 — staged machine-name config (D1–D7): user saves stage, the projection holds, strict doors refuse.
+	'test/unit/ontology_node_staged_config_native.test.ts',
 	// Closure Step 3 req 7 — the change-plan validator asks the write door (2026-10-01).
 	'test/unit/change_plan_write_door_native.test.ts',
 	// Closure Step 3 req 10 residual — the importers' create door + legacy frame slots (2026-10-01).
@@ -435,6 +451,8 @@ const TRIPWIRES = [
 	'test/unit/install_host_resume_drill.test.ts',
 	'test/unit/install_host_render_tripwire.test.ts',
 	'test/unit/install_host_privilege_tripwire.test.ts',
+	'test/unit/operator_sudo_commands_tripwire.test.ts',
+	'test/unit/refresh_units_verb_native.test.ts',
 	'test/unit/install_host_selinux_native.test.ts',
 	'test/unit/install_host_identity_native.test.ts',
 	'test/unit/install_stack_steps_native.test.ts',
@@ -483,6 +501,25 @@ const TRIPWIRES = [
 	// T2 SC-4 — "the first X of model M" is read in sibling order (2026-11-22).
 	'test/unit/ordered_child_lookup_tripwire.test.ts',
 	'test/unit/request_lang_law_tripwire.test.ts',
+	'test/unit/mcp_stdio_surface_tripwire.test.ts',
+	// W4 review 2 #5 — every authorization cache is a SecurityCache, by building module (2026-11-30).
+	'test/unit/security_cache_generation_native.test.ts',
+	// W4 review 2 #5 — no door hands out a secret slice, door set derived (2026-11-30).
+	'test/unit/secret_value_never_raw_native.test.ts',
+	// W5 review 4 #3 — every write-door caller classifies refusals with the ONE classifier (2026-11-30).
+	'test/unit/record_door_classifier_census_native.test.ts',
+	// W8 review2 #1 — documented docs==code sets (RCX-219 / RCX-215), indexed 2026-11-30.
+	'test/unit/no_login_actions_doc_tripwire.test.ts',
+	'test/unit/retired_keys_doc_tripwire.test.ts',
+	// W3 / G2 — every server-tree regex is proven linear, or exempted with a timing proof (2026-12-05).
+	'test/unit/redos_lint_tripwire.test.ts',
+	// W1 / RCX-271 class — every record-write-channel cache memoizes behind the data generation (2026-12-06).
+	'test/unit/data_cache_generation_native.test.ts',
+	// W2 / G1b — every HTTP door's record scope is classified, measured, and judged at runtime (2026-12-06).
+	'test/unit/record_scope_doors_tripwire.test.ts',
+	'test/unit/scope_records_native.test.ts',
+	// W11 / RCX-079 — every explicit-id create site classified; user-input ones ask the headroom under a gated door; confirmations come from the judge (2026-12-06).
+	'test/unit/explicit_id_headroom_census_tripwire.test.ts',
 ];
 
 // ---------------------------------------------------------------------------
@@ -651,6 +688,15 @@ async function runTestFiles(name: string, files: string[], forgiven?: Set<string
 	});
 }
 
+// THIS verify run's scratch root for the daemon suites, made on first use (mkdtemp, 0700) and
+// removed before the verdict. Each suite takes its own subdirectory of it (its test preload reads
+// SUITE_RUN_ROOT_VAR), so a second verify running in the same tree has other roots entirely.
+let daemonRunRoot: string | null = null;
+function daemonRoot(): string {
+	daemonRunRoot ??= makeRunRoot('verify_run');
+	return daemonRunRoot;
+}
+
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
@@ -741,19 +787,13 @@ if (runTests) {
 	// scripts/ci/hermetic.sh daemon_gate().
 	if (changed.some((f) => f.startsWith('publication/site_builder/'))) {
 		banner('site_builder (tsc + bun test in publication/site_builder)');
-		const r = await $`bash -c "cd publication/site_builder && bunx tsc --noEmit && bun test 2>&1"`
-			.quiet()
-			.nothrow();
-		const text = r.stdout.toString() + r.stderr.toString();
+		const r = await runDaemonStage('publication/site_builder', daemonStageEnv(daemonRoot()));
+		const text = r.text;
 		console.log(text.split('\n').slice(-6).join('\n'));
-		const passM = text.match(/(\d+) pass/);
-		const failM = text.match(/(\d+) fail/);
-		const ok = r.exitCode === 0 && failM?.[1] === '0';
-		results.push({
-			name: 'site_builder',
-			ok,
-			detail: `${passM?.[1] ?? '?'} pass / ${failM?.[1] ?? '?'} fail`,
-		});
+		// The runner's verdict (exit code + bun's summary block), never a regex over
+		// the log: a test that prints `reloading apache2 failed` is not a failure.
+		const verdict = judgeBunTestRun(r.exitCode, text);
+		results.push({ name: 'site_builder', ok: verdict.ok, detail: verdict.detail });
 	}
 
 	// The publication-host agent (publication/host_agent) is the THIRD isolated daemon
@@ -765,23 +805,19 @@ if (runTests) {
 	// timeout (test_timeout_tripwire DAEMON_EXEMPT names this site).
 	if (changed.some((f) => f.startsWith('publication/host_agent/'))) {
 		banner('host_agent (tsc + bun test in publication/host_agent)');
-		const r = await $`bash -c "cd publication/host_agent && bunx tsc --noEmit && bun test 2>&1"`
-			.quiet()
-			.nothrow();
-		const text = r.stdout.toString() + r.stderr.toString();
+		const r = await runDaemonStage('publication/host_agent', daemonStageEnv(daemonRoot()));
+		const text = r.text;
 		console.log(text.split('\n').slice(-6).join('\n'));
-		const passM = text.match(/(\d+) pass/);
-		const failM = text.match(/(\d+) fail/);
-		const ok = r.exitCode === 0 && failM?.[1] === '0';
-		results.push({
-			name: 'host_agent',
-			ok,
-			detail: `${passM?.[1] ?? '?'} pass / ${failM?.[1] ?? '?'} fail`,
-		});
+		// The runner's verdict (exit code + bun's summary block), never a regex over
+		// the log: a test that prints `reloading apache2 failed` is not a failure.
+		const verdict = judgeBunTestRun(r.exitCode, text);
+		results.push({ name: 'host_agent', ok: verdict.ok, detail: verdict.detail });
 	}
 } else {
 	console.log('\n(--no-tests: skipping tripwires + neighbours)');
 }
+
+if (daemonRunRoot !== null) removeScratchDir(daemonRunRoot);
 
 // ---------------------------------------------------------------------------
 // Verdict

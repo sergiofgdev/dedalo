@@ -11,9 +11,9 @@
 	},
 	"scripts": {
 		"start": "bun run src/server.ts",
-		"start:supervised": "while true; do DEDALO_SUPERVISED=true bun run src/server.ts; code=$?; [ $code -eq 75 ] || exit $code; echo '[supervisor] restart requested (exit 75, code update) — rebooting'; done",
+		"start:supervised": "while true; do cd \"$PWD\" || exit 1; DEDALO_SUPERVISED=true bun run src/server.ts; code=$?; [ $code -eq 75 ] || exit $code; echo '[supervisor] restart requested (exit 75, code update) — rebooting'; done",
 		"dev": "DEDALO_SUPERVISED=true bun run scripts/dev.ts",
-		"dev:server": "while true; do DEDALO_SUPERVISED=true bun run --watch src/server.ts; code=$?; [ $code -eq 75 ] || exit $code; echo '[supervisor] restart requested (exit 75, code update) — rebooting'; done",
+		"dev:server": "while true; do cd \"$PWD\" || exit 1; DEDALO_SUPERVISED=true bun run --watch src/server.ts; code=$?; [ $code -eq 75 ] || exit $code; echo '[supervisor] restart requested (exit 75, code update) — rebooting'; done",
 		"css:build": "bun run scripts/build_css.ts",
 		"css:watch": "bun run scripts/build_css.ts --watch",
 		"css:check": "bun run scripts/build_css.ts --check",
@@ -34,6 +34,7 @@
 		"dedalo:install": "bun run scripts/install.ts",
 		"dedalo:migrate-config": "bun run scripts/migrate_v6_config.ts",
 		"dedalo:migrate-passwords": "bun run scripts/migrate_v6_passwords.ts",
+		"root:password": "bun run scripts/root_password.ts",
 		"dedalo:restore": "bun run scripts/restore.ts",
 		"dedalo:pair-publication-host": "bun run scripts/publication_host_pair.ts",
 		"tls:renew": "bun run scripts/dev_tls.ts renew",
@@ -89,17 +90,18 @@
 		"format": "biome format --write ."
 	},
 	"dependencies": {
-		"@anthropic-ai/sdk": "^1.12.0",
+		"@anthropic-ai/sdk": "^1.16.0",
 		"@geoman-io/leaflet-geoman-free": "2.20.8",
 		"@highlightjs/cdn-assets": "11.12.0",
 		"@jaames/iro": "5.5.2",
 		"@modelcontextprotocol/sdk": "^1.32.2",
-		"@opentui/core": "0.9.7",
+		"@opentui/core": "0.9.12",
 		"@svgedit/svgcanvas": "7.4.2",
 		"@turf/turf": "7.4.0",
 		"cheerio": "1.2.0",
 		"codex-tooltip": "1.1.0",
 		"d3": "7.9.2",
+		"dom-to-image-more": "3.11.0",
 		"easyqrcodejs": "4.6.2",
 		"leaflet": "1.9.4",
 		"mmdb-lib": "3.0.5",
@@ -111,8 +113,8 @@
 		"zod": "^4.6.7"
 	},
 	"devDependencies": {
-		"@babel/parser": "8.1.3",
-		"@biomejs/biome": "2.6.8",
+		"@babel/parser": "8.1.5",
+		"@biomejs/biome": "2.6.9",
 		"@types/bun": "^1.4.5",
 		"@types/less": "3.0.8",
 		"axe-core": "^4.14.1",
@@ -121,7 +123,8 @@
 		"less": "4.9.1",
 		"mocha": "12.0.3",
 		"parse5": "8.1.1",
-		"puppeteer": "^25.18.1"
+		"puppeteer": "^26.0.0",
+		"recheck": "4.6.2"
 	},
 	"peerDependencies": {
 		"typescript": "^7.0.2"
@@ -136,7 +139,7 @@
 		"hono": "^4.13.18",
 		"ip-address": "^10.7.4",
 		"js-yaml": "^4.3.2",
-		"minimatch": "^11.0.3",
+		"minimatch": "^11.0.10",
 		"qs": "^6.16.1",
 		"serialize-javascript": "^7.1.4",
 		"undici": "^7.30.1"

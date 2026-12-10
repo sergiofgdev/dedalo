@@ -54,6 +54,14 @@ export const PHONE_HIT_TARGET_PX = 44;
  * section_tool means the section_tool's own target_section_tipo, read from the
  * ontology at run time.
  */
+/** @see the `context` variant's `after_open`. */
+export type AfterOpen = {
+	clicks: string[];
+	wait: string;
+	settle?: string;
+	export_job?: boolean;
+};
+
 export type ToolPhoneProbe =
 	| {
 			kind?: 'context';
@@ -74,6 +82,17 @@ export type ToolPhoneProbe =
 			 * buttons are never rendered, and a break in them passes unseen.
 			 */
 			queue_file?: boolean;
+			/**
+			 * The clicks a user makes on the OPENED tool before it is judged, then the
+			 * selector that must become visible: a pane that is hidden until the user
+			 * acts (tool_export's pager shows only once a preview page is loaded) is
+			 * otherwise never measured. `settle`: after each click but the last, the
+			 * count of this selector must hold still (an async click — tool_export's
+			 * 'Activate all columns' — finishes before the next one reads its state).
+			 * `export_job`: the clicks start a REAL tool_export export; the probe
+			 * deletes it with the same session and proves no artifact file is left.
+			 */
+			after_open?: AfterOpen;
 	  }
 	| {
 			kind: 'button';
@@ -173,7 +192,17 @@ export const PHONE_CASES: Record<string, ToolPhoneProbe> = {
 		url: 'tipo=test3&mode=list&menu=false',
 		clicks: ['.error_report_edge_tab'],
 	},
-	tool_export: test3Section(),
+	// run an export so its preview page loads: the pager (« ‹ › », a tap target each) is
+	// hidden until then (RCD-04 review of fb44472be6, #1)
+	tool_export: {
+		...test3Section(),
+		after_open: {
+			clicks: ['.activate_all_columns', '.button_export'],
+			settle: '.user_selection_list > .export_component',
+			wait: '.export_pager:not(.hide) .pager_button',
+			export_job: true,
+		},
+	},
 	tool_hierarchy: {
 		// hierarchy1/244 = `lg`, the CORE hierarchy every install seed ships (its registry
 		// record is in install/db/seed/matrix_hierarchy_main.copy.gz; install_seed_drift
@@ -285,6 +314,22 @@ export const PHONE_CASES: Record<string, ToolPhoneProbe> = {
 	},
 	tool_transcription: { kind: 'section_tool', section_tool: 'test6877', build: 'target' },
 	tool_update_cache: test3Section(),
+	// open_as 'attach': the tool lives on the map, with no .wrapper_tool. A click
+	// probe, not the attach branch, because the judged surface is its largest panel,
+	// which must be OPEN (the last tap needs it visible). Not its bar: on a phone it
+	// keeps the 30px squares of the map's other controls (Leaflet's zoom, Geoman,
+	// both core), as one set of map chrome, and scrolls in its own box instead
+	tool_uca_maps: {
+		kind: 'click',
+		url: 'tipo=test3&section_id=1&mode=edit',
+		clicks: [
+			'.wrapper_component.test100 > .label',
+			'.wrapper_component.test100 .button.tool[data-tool="tool_uca_maps"]',
+			'.wrapper_component.test100 .uca-maps-upload-control',
+			'.wrapper_component.test100 .uca-maps-upload-panel:not([hidden]) .uca-maps-panel-title',
+		],
+		root: '.wrapper_component.test100 .uca-maps-upload-panel',
+	},
 	tool_upload: test3('test26', 'component_3d'),
 };
 

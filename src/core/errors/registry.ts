@@ -233,6 +233,31 @@ export const ERROR_REGISTRY = {
 		disclosure: 'operator',
 		retryable: false,
 	},
+	// RCX-001 / D2: the API JSON body passed its caller-class cap (anonymous 64 KiB,
+	// authenticated 8 MiB — SERVER_MAX_JSON_BODY_*), refused BEFORE it was read whole
+	// or parsed (core/api/json_body.ts). Category `caller` (400), NOT `limit`, for
+	// harvest.too_large's reason: the same body is refused again; it is not a rate.
+	'request.body_too_large': {
+		category: 'caller',
+		status: 400,
+		label_key: 'error_request_body_too_large',
+		message: 'The request body is larger than this server accepts',
+		severity: 'warn',
+		disclosure: 'operator',
+		retryable: false,
+	},
+	// RCX-001 review #1/#2: the API JSON body did not arrive whole within
+	// SERVER_JSON_BODY_READ_TIMEOUT_MS (a trickled body resets the idle timeout).
+	// Retryable: the same request on a working link succeeds.
+	'request.body_timeout': {
+		category: 'caller',
+		status: 400,
+		label_key: 'error_request_body_timeout',
+		message: 'The request body did not arrive in time',
+		severity: 'warn',
+		disclosure: 'operator',
+		retryable: true,
+	},
 	'request.invalid_rqo': {
 		category: 'caller',
 		status: 400,
@@ -251,6 +276,34 @@ export const ERROR_REGISTRY = {
 		severity: 'warn',
 		disclosure: 'operator',
 		retryable: false,
+	},
+	'request.config_override_refused': {
+		category: 'caller',
+		status: 400,
+		label_key: 'error_request_config_override_refused',
+		message:
+			'The request source.properties changes a data-selecting key of the element configuration',
+		severity: 'warn',
+		disclosure: 'operator',
+		retryable: false,
+		details_keys: ['key'],
+		hint:
+			'source.properties may only change presentation keys, pagination, column order and ' +
+			'narrow the configured target sections; send the ontology configuration otherwise.',
+	},
+	// RCX-021: the read's emission passed EMISSION_ITEM_BUDGET items in ONE response
+	// (resolve/emission_budget.ts) — rows × locators × children multiply; the map and
+	// the page are each bounded, their product was not. Refused, never truncated.
+	// `cap` is the budget. Caller: a narrower request (fewer rows/columns) is served.
+	'request.read_too_large': {
+		category: 'caller',
+		status: 400,
+		label_key: 'error_request_read_too_large',
+		message: 'The read would emit more items than one response serves',
+		severity: 'warn',
+		disclosure: 'operator',
+		retryable: false,
+		details_keys: ['cap'],
 	},
 	'request.invalid_tipo': {
 		category: 'caller',
@@ -438,6 +491,26 @@ export const ERROR_REGISTRY = {
 		severity: 'warn',
 		disclosure: 'operator',
 		retryable: false,
+	},
+	/**
+	 * A CELL refusal of the CSV import, never thrown (owner ruling 2026-11-27,
+	 * WC-2026-08-27-csv-ingest-refusals addendum 2026-11-27): a record id INSIDE a
+	 * cell — a relation locator's `section_id`, an iri item's `label_id` — outside
+	 * the int4 range the record store holds. Carried as `failed[].code` +
+	 * `details` `{value, limit}` (the bound crossed); the row's other cells are
+	 * written. Exempt: an id kept VERBATIM — a padded text, or an external-service
+	 * remote id that is not a convertible record number (a convertible one is an
+	 * int record address and bounded even on an external section).
+	 */
+	'section_id.out_of_record_range': {
+		category: 'caller',
+		status: 400,
+		label_key: 'error_section_id_out_of_record_range',
+		message: 'A record id in an import cell is outside the record number range',
+		severity: 'warn',
+		disclosure: 'operator',
+		retryable: false,
+		details_keys: ['value', 'limit'],
 	},
 
 	// ── widget (area_maintenance) ───────────────────────────────────────────
@@ -723,7 +796,9 @@ export const ERROR_REGISTRY = {
 	// operator limit, not the user's stop) and was aborted; the partial spool is
 	// deleted. `limit`: the same selection will hit it again — export fewer
 	// records or columns, or the operator raises the limit. `limit_s` = the
-	// deadline in seconds. Throw site: tools/tool_export/server/export_job.ts.
+	// deadline in seconds. Throw sites: tools/tool_export/server/export_job.ts;
+	// diffusion/export/selection_cursor.ts (the request-path cursor's absolute
+	// lifetime, EXPORT_REQUEST_CURSOR_MAX_MS — the same meaning on that lane).
 	'export.deadline_exceeded': {
 		category: 'limit',
 		status: 429,
@@ -746,6 +821,24 @@ export const ERROR_REGISTRY = {
 		disclosure: 'operator',
 		retryable: false,
 		details_keys: ['format', 'limit'],
+	},
+	// ONE record's export output past the operator's per-record character bound
+	// (DEDALO_EXPORT_RECORD_MAX_CHARS, diffusion/export/record_bound.ts): the
+	// grid_value rows a record fills, or the value cell's parents mirror —
+	// sizes computed from the inputs and refused BEFORE they are built, never
+	// cut (RCX-074/075). Not export.format_limit: no file format has this
+	// ceiling, the operator set it. `limit` = the bound, `section_id` = the
+	// record — ALWAYS present (record_bound.ts takes it as required; every label
+	// reads it). The same record meets it again.
+	'export.record_too_large': {
+		category: 'limit',
+		status: 429,
+		label_key: 'error_export_record_too_large',
+		message: 'One record is too large to export within the limit this server allows',
+		severity: 'warn',
+		disclosure: 'operator',
+		retryable: false,
+		details_keys: ['limit', 'section_id'],
 	},
 	// The export exists but has not ended (still running, or it failed / was
 	// interrupted before its 'end' line): a file can only be built from a whole
@@ -1226,6 +1319,18 @@ export const ERROR_REGISTRY = {
 		label_key: 'error_rag_disabled',
 		message: 'RAG is disabled',
 		severity: 'info',
+		disclosure: 'operator',
+		retryable: false,
+	},
+	// Thrown by every dense query (src/ai/rag/vector_store.ts
+	// applyDenseScanSettings) when the vector database's pgvector predates
+	// hnsw.iterative_scan (0.8): scoped searches would come back short, silently.
+	'rag.store_unsupported': {
+		category: 'unavailable',
+		status: 503,
+		label_key: 'error_rag_store_unsupported',
+		message: 'The vector database needs pgvector 0.8 or newer',
+		severity: 'error',
 		disclosure: 'operator',
 		retryable: false,
 	},
@@ -2343,6 +2448,20 @@ export const ERROR_REGISTRY = {
 		disclosure: 'public',
 		retryable: false,
 	},
+	// The image-channel request refusals (W9 review S2-4): the refusal id rides
+	// `details.refusal` (a closed set — update_code.ts IMAGE_REQUEST_REFUSALS)
+	// so the panel words it from its own label; the walk verdict and the data
+	// version stay log-only coordinates.
+	'update.image_request_refused': {
+		category: 'conflict',
+		status: 409,
+		label_key: 'error_update_image_request_refused',
+		message: 'The image update request was refused',
+		severity: 'warn',
+		disclosure: 'public',
+		retryable: false,
+		details_keys: ['refusal'],
+	},
 	'update.failed': {
 		category: 'unavailable',
 		status: 503,
@@ -2629,11 +2748,14 @@ export const ERROR_REGISTRY = {
 		details_keys: ['count', 'section_ids', 'variable'],
 	},
 	// An RDF/XML document past the graph reader's bounds (src/core/tools/rdf_graph.ts:
-	// element nesting deeper than maxDepth, or more than maxTriples statements). A
-	// remote linked-data answer is untrusted input: the bound stops a hostile or
-	// runaway document before it costs the server, and the same document is
-	// refused every time — `caller`, not retryable. The bound that tripped rides
-	// `coordinates.bound` (log-only); `limit` is its value.
+	// element nesting deeper than maxDepth, or more than maxTriples statements), or
+	// an IRI whose terms name more identifiers to claim than one IRI may take
+	// (tools/tool_import_rdf/server/rdf_import_execute.ts claimTermIdentifiers,
+	// RDF_MAX_IRI_CLAIMS — refused before any claim). A remote linked-data answer
+	// is untrusted input: the bound stops a hostile or runaway document before it
+	// costs the server, and the same document is refused every time — `caller`,
+	// not retryable. The bound that tripped rides `coordinates.bound` (log-only:
+	// `nodes` | `depth` | `triples` | `term_claims`); `limit` is its value.
 	'tool.rdf_graph_too_large': {
 		category: 'caller',
 		status: 400,
@@ -2927,6 +3049,25 @@ export const ERROR_REGISTRY = {
 		retryable: false,
 		details_keys: ['node'],
 	},
+	'ontology.machine_name_staged': {
+		// NOTICE-ONLY (ok:true + notices[], never thrown): a user's component save
+		// left a node's machine-name configuration incomplete (a STAGED kind —
+		// without_flag / required / flag_mismatch, owner decision D4). The write
+		// COMMITTED; the projection holds the node (keeps its last good dd_ontology
+		// row, or none) until the record is consistent. Emitted by the request's
+		// collector drain (section_record/staged_config_notices.ts) only when the
+		// post-commit recompute still finds a defect; the kinds travel in the save
+		// answer's `config_state`, never as raw tokens in the toast.
+		category: 'caller',
+		status: 400,
+		label_key: 'error_ontology_machine_name_staged',
+		message:
+			'Saved; the machine-name configuration is incomplete and is not applied to the ontology until complete',
+		severity: 'warn',
+		disclosure: 'operator',
+		retryable: false,
+		details_keys: ['node'],
+	},
 	'ontology.teardown_refused': {
 		// HIER-REBUILD (WC-2026-11-10-hierarchy-rebuild-ownership): a door that
 		// would erase a TLD's ontology on the strength of a registry row's editable
@@ -3126,7 +3267,8 @@ export const ERROR_REGISTRY = {
 	},
 	// The installation's tool_diffusion configuration lists this element in
 	// EXCLUDE_DIFFUSION_ELEMENTS (owner ruling 2026-11-22, R3): the `diffuse`
-	// door refuses it before anything is queued (diffusion/api/excluded_elements.ts).
+	// door refuses it before anything is queued (diffusion/api/excluded_elements.ts),
+	// and the runner refuses a job queued before the exclusion (DIFF-Q6).
 	'diffusion.element_excluded': {
 		category: 'permission',
 		status: 403,
@@ -3269,20 +3411,23 @@ export const ERROR_REGISTRY = {
 		retryable: true,
 		details_keys: ['assembled_bytes'],
 	},
-	// A `properties.image_id` FILE STEM another record of the same section already
-	// holds (T1-10 OD-1, owner ruling 2026-11-13 c: refuse — two records naming
-	// the same files is a silent cross-record overwrite/delete). Refused on the
-	// sibling's save (record_write.ts §3i, media/stem_rules.ts) and at the upload
-	// door, before any write. `section_id` is the record that holds the stem.
+	// A `properties.image_id` FILE STEM another record already holds — of the same
+	// section, or of any section whose files land at the same media address
+	// (T1-10 OD-1, owner ruling 2026-11-13 c: refuse — two records naming the same
+	// files is a silent cross-record overwrite/delete; RCD-37 the address). Refused
+	// on the sibling's save (record_write.ts §3i, media/stem_rules.ts) and at the
+	// upload door, before any write. `section_tipo`/`section_id` is the holder.
 	'media.stem_in_use': {
 		category: 'conflict',
 		status: 409,
 		label_key: 'error_media_stem_in_use',
-		message: 'This file name is already used by another record of the section',
+		message: 'This file name is already used by another record',
 		severity: 'info',
 		disclosure: 'public',
 		retryable: false,
-		details_keys: ['section_id'],
+		// The holder may be of ANOTHER section sharing the media folder (RCD-37):
+		// the label names it `${section_tipo}/${section_id}`.
+		details_keys: ['section_tipo', 'section_id'],
 	},
 	// A `properties.image_id` sibling CHANGED while managed media files exist
 	// under its current value (T1-10 OD-3, owner ruling 2026-11-13 c: lock — a
@@ -3368,6 +3513,27 @@ export const ERROR_REGISTRY = {
 		disclosure: 'operator',
 		retryable: false,
 	},
+	'record.derived_slot': {
+		category: 'caller',
+		status: 400,
+		label_key: 'error_record_derived_slot',
+		// A hand write of a COVERED observer slot (a set_dato_external mirror —
+		// derived data, recomputed from the records that reference it) that
+		// changes what the next recompute keeps: an add, a remove, a swap, an
+		// edited item — and a reorder of a 'desired'-order law. Refused by the
+		// record-write chokepoint (persistRecordKeys, persistAppendedKeyItems) and
+		// by the portal unlink door (owner ruling 2026-11-27, the addenda on
+		// WC-2026-09-30-record-write-obligation-ledger and
+		// WC-2026-10-01-delete-locator-write-door): the edit would vanish at the
+		// next recompute. A pure reorder of a 'stored'-order law is NOT refused (the
+		// recompute keeps a stored order). Nothing is written; the whole
+		// transaction rolls back.
+		message:
+			'Write refused: this field is calculated from other records and cannot be edited by hand',
+		severity: 'warn',
+		disclosure: 'public',
+		retryable: false,
+	},
 	'record.root_password_write_refused': {
 		category: 'permission',
 		status: 403,
@@ -3375,14 +3541,34 @@ export const ERROR_REGISTRY = {
 		// S07 (owner ruling 2026-11-19, WC-2026-11-21-root-password-write-refused):
 		// a write that changes the password component (dd133) of the root user
 		// record (dd128/-1), refused by the record-write chokepoint for EVERY
-		// principal, root included, through every door (save, import, tool, Time
-		// Machine). Root's password is changed by the documented manual procedure
-		// only. Nothing is written. Not in the `perm.*` domain on purpose: the
-		// client's policy for that domain replaces the page, and this refusal
-		// answers one field of a record the user may otherwise edit.
+		// principal, root included. Answered by the doors that ask no level
+		// (saveComponentData, importers, tools) and a bare whole-record write;
+		// the doors that ask a level meet root's read-only dd133 first (S07-Q1:
+		// root's save and Time Machine component restore → `perm.denied`), and
+		// the Time Machine WHOLE-record restore keeps the live password instead
+		// (S07-Q7, `record.root_password_kept`). Root's password is changed by
+		// the operator command line only (`bun run root:password` — S07-Q6,
+		// WC-2026-11-27-root-account-operator). Nothing is written. Not in the
+		// `perm.*` domain on purpose: the client's policy for that domain
+		// replaces the page, and this refusal answers one field of a record the
+		// user may otherwise edit.
 		message:
-			'The root password cannot be changed from the application; follow the documented manual procedure',
+			'The root password cannot be changed from the application; the operator changes it on the server (bun run root:password)',
 		severity: 'warn',
+		disclosure: 'public',
+		retryable: false,
+	},
+	'record.root_password_kept': {
+		category: 'conflict',
+		status: 409,
+		label_key: 'error_record_root_password_kept',
+		// S07-Q7 (owner ruling 2026-11-27, WC-2026-11-27-root-account-operator): a
+		// NOTICE, never a failure — the Time Machine whole-record restore of the root
+		// user record (dd128/-1) restored every field of the snapshot except the
+		// password (dd133), which stays as stored. Carried on an ok:true answer so
+		// the user learns the record is not byte-for-byte the snapshot.
+		message: 'The record was restored; the root password was kept as it is now',
+		severity: 'info',
 		disclosure: 'public',
 		retryable: false,
 	},
@@ -3411,12 +3597,14 @@ export const ERROR_REGISTRY = {
 		// A NET-NEW relation locator refused by the insert chokepoint's
 		// constraint gates (relations/save.ts refuseByPickerConstraint):
 		// `constraint` names which — off_target / project_not_member /
-		// term_not_selectable / selection_limit — and `section_tipo` the linked
+		// preset_not_owner / term_not_selectable / selection_limit — and `section_tipo` the linked
 		// section the actor itself named in the payload. The read-grant refusal
 		// is NOT this code: it is the generic perm.denied, so a refusal never
 		// describes what the actor may not reach.
 		// WC-2026-08-14-relation-insert-target-validation;
 		// project_not_member: WC-2026-10-22-filter-project-pick-membership.
+		// preset_not_owner: WC-2026-12-06-preset-owner-locator (dd654 on dd655
+		// names its writer only; global admins excepted).
 		message: 'The linked record was refused by the relation constraint',
 		severity: 'warn',
 		disclosure: 'public',

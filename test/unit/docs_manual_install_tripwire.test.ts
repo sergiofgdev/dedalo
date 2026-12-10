@@ -85,6 +85,7 @@ import {
 	UNIT_TEMPLATES,
 } from '../../src/core/install/host/systemd/render.ts';
 import { renderApacheSite } from '../../src/core/install/host/web/apache.ts';
+import { DEFAULT_BODY_CAPS } from '../../src/core/install/host/web/body_limits.ts';
 import { renderNginxCatchAll } from '../../src/core/install/host/web/catch_all.ts';
 import {
 	mapInclude,
@@ -242,7 +243,7 @@ function renderedBlocks(): Map<string, string> {
 	// The page's @@PG_BIN@@ stands for the row's PostgreSQL 18 binary directory.
 	const row = { ...(OS_ROWS[0] as (typeof OS_ROWS)[number]), pgBinDir: '@@PG_BIN@@' };
 	const blocks = new Map<string, string>();
-	for (const dropin of instanceDropins(paths, row, answers, MANUAL_STAMP)) {
+	for (const dropin of instanceDropins(paths, row, answers, MANUAL_STAMP, DEFAULT_BODY_CAPS)) {
 		const unit = /system\/([a-z-]+)@/.exec(dropin.path)?.[1] ?? dropin.path;
 		blocks.set(`drop-in ${unit}`, dropin.content);
 	}
@@ -265,6 +266,7 @@ function renderedBlocks(): Map<string, string> {
 		acme: true,
 		logDir: '@@LOG_DIR@@',
 		mediaRules: productionMediaRules('@@INSTANCE@@'),
+		bodyCaps: DEFAULT_BODY_CAPS,
 	});
 	blocks.set('nginx stage 1', renderNginxSite(site(null)));
 	blocks.set('nginx full site', renderNginxSite(site(cert)));
@@ -304,6 +306,7 @@ function renderApacheSiteFor(stage: 'cert' | null, name: string): string {
 		acme: true,
 		logDir: '@@LOG_DIR@@',
 		mediaRules: productionMediaRules('@@INSTANCE@@'),
+		bodyCaps: DEFAULT_BODY_CAPS,
 	});
 }
 
@@ -371,7 +374,6 @@ function missingBlocks(manual: string, blocks: Map<string, string>): string[] {
 function tableLines(): Map<string, string> {
 	const lines = new Map<string, string>([
 		['the unit templates', `for unit in ${UNIT_TEMPLATES.join(' ')}; do`],
-		['the root-run scripts', `for script in ${ROOT_RUN_SCRIPTS.join(' ')}; do`],
 	]);
 	for (const row of OS_ROWS) {
 		lines.set(`${row.id} base packages`, `  ${row.packages.base.join(' ')} \\`);
@@ -409,7 +411,10 @@ const REGISTRY_SAMPLE: InstanceEntry = {
 
 /** The JSON block the manual writes to the host registry. */
 function registryBlock(manual: string): Record<string, unknown> | null {
-	const match = /instances\/\$I\.json" <<'EOF'\n([\s\S]*?)\nEOF/.exec(manual);
+	const match =
+		/<<'EOF' \| sudo tee "\/var\/lib\/dedalo-install\/instances\/\$I\.json" >\/dev\/null\n([\s\S]*?)\nEOF/.exec(
+			manual,
+		);
 	if (match === null) return null;
 	try {
 		// A quoted placeholder is a string; a bare one (`@@SELINUX_MODULE@@`) renders a boolean.
@@ -508,6 +513,20 @@ describe('manual_install.md: every file it prints is the installer render (2)', 
 		);
 	});
 
+	test("the root-run scripts: ONE root install of exactly the installer's scripts, from $SRC into the root bin dir", () => {
+		// the page installs them in one `sudo install` (D6: no loop as root); its operands are derived
+		const command = /^sudo install -m 0755 -o root -g root \\\n(?:.*\\\n)*.*$/m
+			.exec(MANUAL)?.[0]
+			?.replace(/\\\n\s*/g, ' ');
+		expect(command).toBeDefined();
+		const words = (command as string).split(/\s+/);
+		expect(words.at(-1)).toBe('"/opt/dedalo/instances/$I/bin/"');
+		const scripts = words
+			.slice(8, -1)
+			.map((word) => /^"\$SRC"\/deploy\/([a-z0-9_.-]+)$/.exec(word)?.[1] ?? `UNEXPECTED ${word}`);
+		expect(scripts).toEqual([...ROOT_RUN_SCRIPTS]);
+	});
+
 	test('the host-registry block carries exactly the registry entry keys', () => {
 		const block = registryBlock(MANUAL);
 		expect(block).not.toBeNull();
@@ -583,6 +602,23 @@ describe("manual_install.md: the host checks never overwrite the page's variable
 	});
 });
 
+/**
+ * The page runs every root command with its own `sudo` (D6). A drill runs the page's
+ * lines unprivileged into a scratch dir, so `sudo` is a shim on PATH that runs its
+ * command as the caller — only a plain `sudo <program> …` (no option), the form the
+ * drilled blocks use; anything else fails the drill loudly.
+ */
+function shimmedPath(dir: string): string {
+	const bin = join(dir, '.sudo_shim');
+	mkdirSync(bin, { recursive: true });
+	writeFileSync(
+		join(bin, 'sudo'),
+		'#!/bin/sh\ncase "$1" in -*) echo "sudo shim: option $1 not modelled" >&2; exit 97;; esac\nexec "$@"\n',
+		{ mode: 0o755 },
+	);
+	return `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`;
+}
+
 // ── 6. the host record says what this instance wrote (campaign 3b N21) ───────
 
 /**
@@ -599,7 +635,7 @@ function recordAfterMapBlock(manual: string, dir: string): Record<string, unknow
 		/^if ! test -e \/etc\/nginx\/conf\.d\/dedalo-00-media-map\.conf; then\n[\s\S]*?\nfi$/m.exec(
 			manual,
 		)?.[0],
-		/^render > "\/var\/lib\/dedalo-install\/instances\/\$I\.json" <<'EOF'\n[\s\S]*?\nEOF$/m.exec(
+		/^render <<'EOF' \| sudo tee "\/var\/lib\/dedalo-install\/instances\/\$I\.json" >\/dev\/null\n[\s\S]*?\nEOF$/m.exec(
 			manual,
 		)?.[0],
 	];
@@ -610,7 +646,7 @@ function recordAfterMapBlock(manual: string, dir: string): Record<string, unknow
 		.replaceAll('"/var/lib/dedalo-install/instances/$I.json"', `"${record}"`);
 	const run = Bun.spawnSync(['bash', '-c', script], {
 		env: {
-			PATH: process.env.PATH ?? '/usr/bin:/bin',
+			PATH: shimmedPath(dir),
 			I: 'prado',
 			U: 'ded_prado',
 			G: 'ded_prado',
@@ -805,7 +841,7 @@ function runUnitLoop(manual: string, dir: string, withRender: boolean): string {
 		.replaceAll('/etc/systemd/system', dir);
 	const run = Bun.spawnSync(['bash', '-c', script], {
 		env: {
-			PATH: process.env.PATH ?? '/usr/bin:/bin',
+			PATH: shimmedPath(dir),
 			SRC: REPO_ROOT,
 			PGSVC: osRowById('ubuntu2604').pgService,
 			PIN: '1.4.2',
@@ -874,5 +910,37 @@ describe('manual_install.md: its samples are what the engine prints (8–9, camp
 		expect(tag).not.toBe('');
 		const checkout = MANUAL.slice(MANUAL.indexOf('**From a checkout**'));
 		expect(checkout.slice(0, 2000)).toContain(`\`<version>${tag}\``);
+	});
+});
+
+describe('manual_install.md › The release in place: a failed copy is never a success (review of 2042a17127 #8)', () => {
+	/** The page's copy pipe (its pipefail subshell) and the whole-tree check after it. */
+	const COPY =
+		/^\( set -o pipefail\n {2}\$RU \/usr\/bin\/tar -C "\$SRC"[^\n]*\|\n {4}\$RU \/usr\/bin\/tar -xf - [^\n]*\)[^\n]*$/m;
+	const DIFF =
+		'$RU /usr/bin/diff -rq --exclude=node_modules --exclude=.git "$SRC" "$DIR/dedalo"   # prints nothing — stop otherwise';
+
+	/** The copy block's exit with the copying tar exiting `copy` and the extracting one `extract` ($RU stubbed). */
+	function copyExit(block: string, copy: number, extract: number): number {
+		const stub = `stub() { case "$*" in *' -cf '*) cat >/dev/null 2>&1; return ${copy};; *' -xf '*) cat >/dev/null; return ${extract};; esac; }`;
+		const run = Bun.spawnSync(['bash', '-c', `${stub}\nRU=stub\n${block}`], {
+			env: { PATH: '/usr/bin:/bin', SRC: '/nonexistent', DIR: '/nonexistent' },
+		});
+		return run.exitCode;
+	}
+
+	test('the copying tar failing fails the copy; both succeeding is exit 0; the whole-tree diff follows it', () => {
+		const block = COPY.exec(MANUAL)?.[0];
+		expect(block).toBeDefined();
+		expect(copyExit(block as string, 2, 0)).not.toBe(0);
+		expect(copyExit(block as string, 0, 2)).not.toBe(0);
+		expect(copyExit(block as string, 0, 0)).toBe(0);
+		const after = MANUAL.slice(MANUAL.indexOf(block as string) + (block as string).length);
+		expect(after.split('\n')[1]).toBe(DIFF);
+	});
+
+	test('red: the pipe without pipefail hides the copying tar failing', () => {
+		const block = COPY.exec(MANUAL)?.[0] as string;
+		expect(copyExit(block.replace('set -o pipefail', ':'), 2, 0)).toBe(0);
 	});
 });

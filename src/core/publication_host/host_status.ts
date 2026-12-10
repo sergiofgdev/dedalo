@@ -35,6 +35,7 @@ import type { StatusCheck } from '../update/status.ts';
 import { AGENT_RELEASE_ID, type AgentStatus, type MediaProbe } from './agent_client.ts';
 import { publicationHostFingerprintMatches } from './pairing.ts';
 import type { PublicationHostRecord, RegistryError } from './registry.ts';
+import { releaseKindOfId } from './release_id.ts';
 import type { ExpectedRulesOutcome, NginxMapPanel } from './rules.ts';
 import type { HostRuntime } from './runtime.ts';
 import type { SecretPresenceOutcome } from './secrets.ts';
@@ -91,7 +92,16 @@ export interface HostCheck {
  */
 export type StatusOutcome =
 	| { ok: true; status: AgentStatus }
-	| { ok: false; code: ErrorCode; local?: true };
+	| {
+			ok: false;
+			code: ErrorCode;
+			local?: true;
+			/**
+			 * The ENGINE's own finding about why nothing answered (engine_group.ts: this process
+			 * lacks the group of the agent's socket) — a sentence of ours, never the agent's.
+			 */
+			cause?: string;
+	  };
 
 export interface HostStatusInput {
 	record: PublicationHostRecord;
@@ -111,6 +121,22 @@ export interface HostStatusInput {
 	 * the agent share Bun-coupled behaviour (Bun.sql, Bun.serve), so a drift is red.
 	 */
 	bunPin: string | null;
+	/**
+	 * THIS work system's own marker store (core/media/protection.ts markerStoreFacts), read once
+	 * per panel: what a SHARED host must be seeing, since it reads this very store through its
+	 * mount. Without it "the host sees no marker" cannot be told from "nothing was published".
+	 */
+	workStore: WorkMarkerStore;
+}
+
+/**
+ * The work system's `<media>/.publication`: `present` — the directory is there (it is from the
+ * first login: the auth markers live in it); `markers` — the regular files of `pub/` (0 when
+ * `pub/` is not there yet; null when it is there and could not be listed).
+ */
+export interface WorkMarkerStore {
+	present: boolean;
+	markers: number | null;
 }
 
 export interface HostPanelRow {
@@ -187,7 +213,7 @@ const SHA256_HEX = /^[0-9a-f]{64}$/;
 /** A Bun.version: `x.y.z` plus an optional bounded tail (`-canary.20+abc1234`). */
 const BUN_VERSION = /^\d{1,6}\.\d{1,6}\.\d{1,6}([-+][0-9A-Za-z.+-]{1,64})?$/;
 
-/** A release id only when it is one (`<version>_<digest7>`); null otherwise. */
+/** A release id only when it is one, of either kind (release_id.ts); null otherwise. */
 function releaseId(value: string | null): string | null {
 	return value !== null && AGENT_RELEASE_ID.test(value) ? value : null;
 }
@@ -258,7 +284,7 @@ function reachableCheck(outcome: StatusOutcome): HostCheck {
 	return check(
 		'reachable',
 		failureState(REACHABLE_ON_FAILURE, outcome.code, outcome.local === true),
-		outcome.code,
+		outcome.cause === undefined ? outcome.code : `${outcome.code}: ${outcome.cause}`,
 	);
 }
 
@@ -308,18 +334,77 @@ function mediaModeCheck(status: AgentStatus | null): HostCheck {
 	return check('media_mode', mode === 'none' ? 'warn' : 'ok', mode);
 }
 
-function publishedMarkersCheck(media: MediaProbe): HostCheck {
-	if (media.mode !== 'shared') return check('media_mount', 'ok', 'present');
-	return media.pub_readable === true
-		? check('media_mount', 'ok', String(media.pub_markers))
-		: check('media_mount', 'blocked', 'pub_unreadable');
+/** The Media mount detail of a shared host that reads its marker store and finds no marker — and the work system has none either. */
+export const NOTHING_PUBLISHED_YET = 'nothing_published_yet';
+
+/**
+ * WHY a shared host that must be seeing the work system's store does not (the suffix of the
+ * blocked detail), from the agent's `own_filesystem`: the media root is on its parent's device —
+ * NOTHING IS MOUNTED there (the export is not mounted and the agent reads the empty mountpoint,
+ * or, on one machine, `media.root` is not the work system's media directory); it is a filesystem
+ * of its own — something IS mounted, and it is not this work system's media (another export);
+ * or the agent could not tell.
+ */
+export const MOUNT_CAUSES = Object.freeze({
+	notMounted: 'root_not_a_mount',
+	otherMount: 'mount_without_the_store',
+	unknown: 'mount_unknown',
+} as const);
+
+function mountCause(media: MediaProbe): string {
+	if (media.own_filesystem === null) return MOUNT_CAUSES.unknown;
+	return media.own_filesystem ? MOUNT_CAUSES.otherMount : MOUNT_CAUSES.notMounted;
 }
 
-function mediaMountCheck(status: AgentStatus | null): HostCheck {
+/**
+ * What the host fails to see of the work system's store, or null: `no_markers_of_<n>` — the
+ * work system has published n records and the host counts none; `store_not_seen` — nothing is
+ * published yet, but the work system's `.publication` is there and the host's root has none.
+ */
+function unseenStore(media: MediaProbe, work: WorkMarkerStore): string | null {
+	if (work.markers !== null && work.markers > 0) return `no_markers_of_${work.markers}`;
+	return work.present && media.publication_dir === false ? 'store_not_seen' : null;
+}
+
+/**
+ * A shared host that lists its store and counts NO marker (review febefad040 F3). That is what
+ * a host nothing was published to answers — and exactly what an unmounted export answers (the
+ * mountpoint directory stays there, empty: `pub/` ENOENT, zero markers), and a wrong
+ * `media.root`. The agent cannot tell which; the work system can, because the store is its own:
+ *   - it sees what the host must be seeing and the host does not → BLOCKED, with what is missing
+ *     and why (`no_markers_of_12:root_not_a_mount`): every published file answers 404;
+ *   - its own `pub/` could not be listed → UNKNOWN (`work_store_unreadable`): "nothing
+ *     published" is not something this work system can say;
+ *   - it has published nothing AND the host sees nothing → OK `nothing_published_yet`. Only that.
+ */
+function emptyStoreCheck(media: MediaProbe, work: WorkMarkerStore): HostCheck {
+	const unseen = unseenStore(media, work);
+	if (unseen !== null) return check('media_mount', 'blocked', `${unseen}:${mountCause(media)}`);
+	if (work.markers === null) return check('media_mount', 'unknown', 'work_store_unreadable');
+	return check('media_mount', 'ok', NOTHING_PUBLISHED_YET);
+}
+
+/**
+ * A shared host's marker store (`.publication/pub`, written by this work system's diffusion and
+ * by nothing else: engineering/MEDIA_PROTECTION.md). Markers counted: OK with the count. None:
+ * emptyStoreCheck — never a bare `0`, and never OK on the host's word alone. Blocked
+ * `pub_unreadable` is a store that IS there and the agent cannot list (C7 campaign 2026-11-30:
+ * every fresh host showed it for a `pub/` that did not exist yet).
+ */
+function publishedMarkersCheck(media: MediaProbe, work: WorkMarkerStore): HostCheck {
+	if (media.mode !== 'shared') return check('media_mount', 'ok', 'present');
+	if (media.pub_readable !== true) return check('media_mount', 'blocked', 'pub_unreadable');
+	if (media.pub_markers === 0) return emptyStoreCheck(media, work);
+	return check('media_mount', 'ok', String(media.pub_markers));
+}
+
+function mediaMountCheck(status: AgentStatus | null, work: WorkMarkerStore): HostCheck {
 	if (status === null) return unavailable('media_mount');
 	const { media } = status;
 	if (media.mode === 'none') return check('media_mount', 'ok', 'none');
-	return media.present ? publishedMarkersCheck(media) : check('media_mount', 'blocked', 'absent');
+	return media.present
+		? publishedMarkersCheck(media, work)
+		: check('media_mount', 'blocked', 'absent');
 }
 
 function mediaReadOnlyCheck(status: AgentStatus | null): HostCheck {
@@ -332,14 +417,15 @@ function mediaReadOnlyCheck(status: AgentStatus | null): HostCheck {
 }
 
 /**
- * Can the WEB SERVER traverse the tree (agent `web_traversable`, T0-6: every dir root →
- * `.publication/pub` grants o+x)? COPY mode: the agent mints and owns those levels, so a dark
- * one (no o+x) means the Rule B `-f` marker stat fails for the web user and EVERY published
- * file 404s while the agent itself reads fine — blocked, never healthy. SHARED mode: the
- * export is the work host's, read-only, and the web user may legitimately reach it as its
- * owner or group (mode bits for others are not the whole story) — unknown
- * `unverified_owner_group`, never a hard block. Unmeasured (root absent: media_mount already
- * blocks) is unknown, never assumed.
+ * Can the WEB SERVER reach the markers (agent `web_traversable`, T0-6 / C10)? The agent computes
+ * the kernel's discretionary answer for the web server's account through every level `/` →
+ * `.publication/pub` — owner, group, mode, access list, the account's groups — so `false` is a
+ * fact in BOTH modes: a level refuses that account, the Rule B `-f` marker stat fails and EVERY
+ * published file 404s while the agent itself may read fine — blocked, never healthy (the agent's
+ * problems[] line names the level and the setfacl that grants it). `null` (root absent —
+ * media_mount already blocks —, an access list or the account the agent could not read) is
+ * unknown `unmeasured`, never assumed; attachProbe turns it ok once the public gate proves it
+ * (provenByPublicGate).
  */
 function mediaWebTraversableCheck(status: AgentStatus | null): HostCheck {
 	const id = 'media_web_traversable';
@@ -347,10 +433,7 @@ function mediaWebTraversableCheck(status: AgentStatus | null): HostCheck {
 	const { mode, web_traversable: traversable } = status.media;
 	if (mode === 'none') return check(id, 'ok', 'none');
 	if (traversable === null) return check(id, 'unknown', 'unmeasured');
-	if (traversable) return check(id, 'ok', 'traversable');
-	return mode === 'copy'
-		? check(id, 'blocked', 'not_web_traversable')
-		: check(id, 'unknown', 'unverified_owner_group');
+	return traversable ? check(id, 'ok', 'traversable') : check(id, 'blocked', 'not_web_traversable');
 }
 
 function compareRuleHashes(
@@ -393,14 +476,23 @@ function apiCheck(api: 'v1' | 'v2', status: AgentStatus | null, engineVersion: s
 	if (!status.served_apis.includes(api)) return check(id, 'ok', NOT_SERVED);
 	const { current } = status.apis[api];
 	if (current === null) return check(id, 'warn', 'none');
+	return heldReleaseCheck(id, current, engineVersion);
+}
+
+/** The check of a release the host HOLDS: its shape, its kind, then its version. */
+function heldReleaseCheck(id: HostCheckId, current: string, engineVersion: string): HostCheck {
 	if (releaseId(current) === null) return check(id, 'warn', MALFORMED);
+	// An unreleased build is never "ok": the host serves code no update verified, and says so.
+	if (releaseKindOfId(current) === 'unreleased') {
+		return check(id, 'warn', `unreleased build ${current}`);
+	}
 	return current.split('_')[0] === engineVersion
 		? check(id, 'ok', current)
 		: check(id, 'warn', `${current} != ${engineVersion}`);
 }
 
 export function buildHostChecks(input: HostStatusInput): HostCheck[] {
-	const { record, secrets, status, expected, engineVersion, bunPin } = input;
+	const { record, secrets, status, expected, engineVersion, bunPin, workStore } = input;
 	const trusted = trustedStatus(record, status);
 	return [
 		check('registry', 'ok', record.paired_at),
@@ -410,7 +502,7 @@ export function buildHostChecks(input: HostStatusInput): HostCheck[] {
 		agentVersionCheck(trusted),
 		bunVersionCheck(trusted, bunPin),
 		mediaModeCheck(trusted),
-		mediaMountCheck(trusted),
+		mediaMountCheck(trusted, workStore),
 		mediaReadOnlyCheck(trusted),
 		mediaWebTraversableCheck(trusted),
 		rulesHashCheck(trusted, expected),
@@ -535,15 +627,31 @@ function answersFact(probe: GateProbe): string {
 	return `published:${statusFact(probe.published_status)} unpublished:${statusFact(probe.unpublished_status)}`;
 }
 
+/**
+ * What an unconfigured host answers (C7/C8, every OS: First use on a fresh host ended "Warning …
+ * probe paths are not set" — two words for a check nobody had explained, on a host where nothing
+ * was published and so nothing COULD be named). Not a fault and not a warning: the check is
+ * optional, and this says what it does and how to set it up. Defined HERE (pure) and written by
+ * probe.ts validateProbePaths: the panel check and the widget's sentence read this exact text to
+ * say "not set up" instead of "unproven" / "Warning".
+ */
+export const PROBE_NOT_SET_UP =
+	'no probe files are chosen for this host yet (this check is optional). It fetches one published and one unpublished media file through the public URL: the web server must serve the first and refuse the second. Once a record with media is published, open Edit settings, press Propose probe files (or name one file of each kind), save, and probe again';
+
+/** never probed / probed with nothing to probe (`not_set_up`) / probed and not proven. */
+function unprovenDetail(probe: GateProbe): string {
+	if (probe.at === null) return 'never_probed';
+	return probe.detail === PROBE_NOT_SET_UP ? 'not_set_up' : 'unproven';
+}
+
 function unprovenCheck(probe: GateProbe): HostCheck {
-	const detail = probe.at === null ? 'never_probed' : 'unproven';
-	return { id: PUBLIC_GATE_CHECK_ID, state: 'unknown', detail };
+	return { id: PUBLIC_GATE_CHECK_ID, state: 'unknown', detail: unprovenDetail(probe) };
 }
 
 /**
  * The panel check for the public-URL probe (phase 6). Failed → blocked; unknown or never
  * probed → unknown; an ok proof older than `maxAgeMs` (or with an unreadable time) → warn.
- * `detail` is a fact (the answers, `stale:<at>`, `never_probed`, `unproven`); the probe's
+ * `detail` is a fact (the answers, `stale:<at>`, `never_probed`, `not_set_up`, `unproven`); the probe's
  * own sentence travels in the row's `probe.detail`.
  */
 export function publicGateCheck(probe: GateProbe, nowMs: number, maxAgeMs: number): HostCheck {
@@ -569,10 +677,33 @@ export function attachProbe<R extends Pick<HostPanelRow, 'checks'>>(
 	nowMs: number,
 	maxAgeMs: number,
 ): R & { public_probe: GateProbe } {
-	const checks = row.checks.filter((check) => check.id !== PUBLIC_GATE_CHECK_ID);
-	return {
-		...row,
-		public_probe: probe,
-		checks: [...checks, publicGateCheck(probe, nowMs, maxAgeMs)],
-	};
+	const gate = publicGateCheck(probe, nowMs, maxAgeMs);
+	const checks = row.checks
+		.filter((check) => check.id !== PUBLIC_GATE_CHECK_ID)
+		.map((check) => provenByPublicGate(check, gate));
+	return { ...row, public_probe: probe, checks: [...checks, gate] };
+}
+
+/** media_web_traversable's detail once the public gate proved what the agent could not measure. */
+export const PROVEN_BY_PUBLIC_GATE = 'proven_by_public_gate';
+
+/**
+ * WHO CAN SAY THE WEB SERVER REACHES A MEDIA TREE THE AGENT COULD NOT MEASURE. The agent computes
+ * the kernel's answer from facts it reads (C10: owner, group, mode, access list, the account's
+ * groups); when one cannot be read (an access list getfacl could not read, an account the group
+ * database files do not list) the row is `unknown unmeasured`. The WEB SERVER ITSELF can still
+ * tell: a published file served through the public URL was stat'ed and opened by it, through
+ * every directory of this very tree. So a fresh, ok public-gate proof turns `unknown unmeasured`
+ * into `ok proven_by_public_gate`. Nothing else is touched: a `blocked` row stays (the agent's
+ * computation is the kernel's own rule — a contradiction is shown, never smoothed), a stale or
+ * failed proof proves nothing, and an unreachable agent stays unavailable.
+ */
+function provenByPublicGate(check: HostCheck, gate: HostCheck): HostCheck {
+	const unmeasured =
+		check.id === 'media_web_traversable' &&
+		check.state === 'unknown' &&
+		check.detail === 'unmeasured';
+	return unmeasured && gate.state === 'ok'
+		? { ...check, state: 'ok', detail: PROVEN_BY_PUBLIC_GATE }
+		: check;
 }

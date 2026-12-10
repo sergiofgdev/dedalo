@@ -1,3 +1,4 @@
+import { trimEndChars } from '../../../../../../src/core/concepts/linear_text.ts';
 import { DedaloError } from '../../../../../../src/core/errors/dedalo_error.ts';
 import { harvestFetch } from '../../../../../../src/core/harvest/harvest.ts';
 import { looksBlocked } from '../../acquisition/block-signals.ts';
@@ -11,7 +12,91 @@ import { failureBody } from './error_summary.ts';
 import { extractArticleIds, extractDownloadUrl, extractGalleyViewUrl } from './parser.ts';
 
 const METADATA_PREFIX = 'oai_dc';
-const ARTICLE_URL_PATTERN = /\/article\/view\/(\d+)(?:\/\d+)?(?:[/?#].*)?$/i;
+/** Line terminators: what a regex `.` does not match. */
+const LINE_TERMINATORS = '\n\r\u2028\u2029';
+
+/** Index of the last line terminator of `text`, or -1. */
+function lastLineTerminator(text: string): number {
+	for (let index = text.length - 1; index >= 0; index -= 1) {
+		if (LINE_TERMINATORS.includes(text.charAt(index))) return index;
+	}
+	return -1;
+}
+
+/** ASCII-only lower-casing — what a non-unicode `i` regex folds (no non-ASCII → ASCII). */
+function asciiLower(text: string): string {
+	return text.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+}
+
+/** End of the ASCII digit run of `text` at `from`. */
+function digitRunEnd(text: string, from: number): number {
+	let index = from;
+	while (index < text.length && text.charAt(index) >= '0' && text.charAt(index) <= '9') index += 1;
+	return index;
+}
+
+const ARTICLE_VIEW = '/article/view/';
+
+/**
+ * The article id of a single-article URL: the retired
+ * `match(/\/article\/view\/(\d+)(?:\/\d+)?(?:[/?#].*)?$/i)?.[1]`, linear (W3
+ * ReDoS lint, G2 class: every `/article/view/` retried the `.*$` tail —
+ * polynomial on a pasted URL repeating the segment). At each occurrence, left
+ * to right: a digit run, then the end of the text or a `/ ? #` whose tail holds
+ * no line terminator (the optional `/<digits>` is subsumed by the `/` case).
+ */
+export function articleIdOfUrl(rawUrl: string): string | null {
+	const folded = asciiLower(rawUrl);
+	const lastTerminator = lastLineTerminator(rawUrl);
+	for (
+		let at = folded.indexOf(ARTICLE_VIEW);
+		at !== -1;
+		at = folded.indexOf(ARTICLE_VIEW, at + 1)
+	) {
+		const idStart = at + ARTICLE_VIEW.length;
+		const idEnd = digitRunEnd(rawUrl, idStart);
+		if (idEnd === idStart) continue;
+		const tailOk =
+			idEnd === rawUrl.length || ('/?#'.includes(rawUrl.charAt(idEnd)) && lastTerminator <= idEnd);
+		if (tailOk) return rawUrl.slice(idStart, idEnd);
+	}
+	return null;
+}
+
+const INDEX_PHP = '/index.php/';
+
+/**
+ * The `<site>/index.php/<journal>` prefix of a path: the retired
+ * `match(/^(.*\/index\.php\/[^/]+)(?:\/.*)?$/i)?.[1]`, linear (W3 ReDoS lint).
+ * The greedy `.*` picks the LAST `/index.php/` with no line terminator before
+ * it; the journal runs to the next `/`, after which the tail holds none.
+ */
+export function ojsJournalPrefix(path: string): string | null {
+	const folded = asciiLower(path);
+	const lastTerminator = lastLineTerminator(path);
+	const firstTerminator = firstLineTerminator(path);
+	for (
+		let at = folded.lastIndexOf(INDEX_PHP);
+		at !== -1;
+		at = at === 0 ? -1 : folded.lastIndexOf(INDEX_PHP, at - 1)
+	) {
+		if (at > firstTerminator) continue;
+		const journalStart = at + INDEX_PHP.length;
+		const slash = path.indexOf('/', journalStart);
+		const journalEnd = slash === -1 ? path.length : slash;
+		if (journalEnd === journalStart) continue;
+		if (slash === -1 || lastTerminator < slash) return path.slice(0, journalEnd);
+	}
+	return null;
+}
+
+/** Index of the first line terminator of `text`, or its length. */
+function firstLineTerminator(text: string): number {
+	for (let index = 0; index < text.length; index += 1) {
+		if (LINE_TERMINATORS.includes(text.charAt(index))) return index;
+	}
+	return text.length;
+}
 // A listing page's article links are UNBOUNDED input (review item G): one GetRecord fetch per
 // article, each paced at least 3s apart by the harvesting door, so a pathological listing (every
 // article a journal ever published, rather than one issue) would otherwise turn one preview into
@@ -20,10 +105,36 @@ const MAX_ARTICLES = 200;
 
 /** Whitespace the root check skips: the same class the former `\s` regex skipped, tested per char. */
 const PROLOG_WHITESPACE = /\s/;
-/** The root element name after `<`: an optional namespace prefix (`oai:OAI-PMH` - the former
- * regex accepted it, and a prefixed root is still the OAI-PMH root), then `OAI-PMH`, then a char
- * that ends the name. Anchored with the sticky flag at one index; no repetition can backtrack. */
-const OAI_PMH_ROOT_NAME = /(?:[A-Za-z_][\w.-]*:)?OAI-PMH[\s>/]/y;
+/** `[\s>/]`: a char that ends the root element name. */
+const NAME_END = /[\s>/]/;
+/** `[A-Za-z_]` / `[\w.-]`: the first / later chars of a namespace prefix. */
+const PREFIX_START = /[A-Za-z_]/;
+const PREFIX_CHAR = /[\w.-]/;
+
+/** `OAI-PMH` + a name-ending char at `at` (-1: no candidate). */
+function oaiPmhNameAt(body: string, at: number): boolean {
+	return at !== -1 && body.startsWith('OAI-PMH', at) && NAME_END.test(body.charAt(at + 7));
+}
+
+/** Past a `[A-Za-z_][\w.-]*:` namespace prefix at `at`, or -1 when none starts there. */
+function afterNamespacePrefix(body: string, at: number): number {
+	if (!PREFIX_START.test(body.charAt(at))) return -1;
+	let end = at + 1;
+	while (end < body.length && PREFIX_CHAR.test(body.charAt(end))) end += 1;
+	return body.charAt(end) === ':' ? end + 1 : -1;
+}
+
+/**
+ * The root element name after `<` at `at`: the retired sticky
+ * `/(?:[A-Za-z_][\w.-]*:)?OAI-PMH[\s>/]/y` (an optional namespace prefix — `oai:OAI-PMH`
+ * is still the OAI-PMH root — then `OAI-PMH`, then a char that ends the name), as one
+ * forward scan. The prefix run cannot hold `:`, so it is unique: the prefixed form or
+ * the bare one, nothing to backtrack (W3 ReDoS lint: a sticky regex is checked
+ * unanchored, and this one was not provable that way).
+ */
+export function isOaiPmhRootName(body: string, at: number): boolean {
+	return oaiPmhNameAt(body, afterNamespacePrefix(body, at)) || oaiPmhNameAt(body, at);
+}
 
 /**
  * True when `body` starts with an `<OAI-PMH` root: only a BOM, whitespace, an XML declaration or
@@ -52,8 +163,7 @@ function startsWithOaiPmhRoot(body: string): boolean {
 			continue;
 		}
 		if (body.charAt(index) !== '<') return false;
-		OAI_PMH_ROOT_NAME.lastIndex = index + 1;
-		return OAI_PMH_ROOT_NAME.test(body);
+		return isOaiPmhRootName(body, index + 1);
 	}
 }
 
@@ -126,13 +236,13 @@ export function deriveOaiBaseUrl(rawUrl: string): string | null {
 	} catch {
 		return null;
 	}
-	const trimmedPath = url.pathname.replace(/\/+$/, '');
+	const trimmedPath = trimEndChars(url.pathname, '/');
 	if (/\/oai$/i.test(trimmedPath)) {
 		return `${url.origin}${trimmedPath}`;
 	}
-	const ojsMatch = trimmedPath.match(/^(.*\/index\.php\/[^/]+)(?:\/.*)?$/i);
-	if (ojsMatch) {
-		return `${url.origin}${ojsMatch[1]}/oai`;
+	const journalPrefix = ojsJournalPrefix(trimmedPath);
+	if (journalPrefix !== null) {
+		return `${url.origin}${journalPrefix}/oai`;
 	}
 	return null;
 }
@@ -143,7 +253,7 @@ export function oaiSeriesIdentifier(rawUrl: string): string | null {
 
 /** The numeric article id when `rawUrl` is itself a single-article page, else null. */
 function singleArticleId(rawUrl: string): string | null {
-	return rawUrl.match(ARTICLE_URL_PATTERN)?.[1] ?? null;
+	return articleIdOfUrl(rawUrl);
 }
 
 /** OAI identifiers are "oai:<repository-id>:article/<id>" - the repository id is per-install (every

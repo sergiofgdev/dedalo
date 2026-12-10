@@ -39,7 +39,8 @@ import {
 	insertMatrixRecordWithCounter,
 } from '../../src/core/db/matrix_write.ts';
 import { getMatrixTableFromTipo } from '../../src/core/ontology/resolver.ts';
-import { NOTE_PATTERN } from '../../src/core/resolve/tr_marks.ts';
+import { scanMarks } from '../../src/core/resolve/tr_mark_scan.ts';
+import { NOTE_SHAPE } from '../../src/core/resolve/tr_marks.ts';
 import {
 	dropSituation,
 	ensureSituation,
@@ -236,6 +237,21 @@ describe('buildTagsInfo — index / reference tags', () => {
 	});
 });
 
+describe('buildTagsInfo — a client ar_type is walked once per DISTINCT type (RCX-002 sibling)', () => {
+	test('5000 copies of each type answer what one copy does — the loop sees each type once', async () => {
+		const once = await buildTagsInfo(['index', 'reference', 'zz_unknown'], host(), LANG, undefined);
+		const repeated = Array.from(
+			{ length: 15000 },
+			(_, at) => ['index', 'reference', 'zz_unknown'][at % 3] as string,
+		);
+		const many = await buildTagsInfo(repeated, host(), LANG, undefined);
+		expect(many).toEqual(once);
+		// The same loop walks every type; an unknown one is reported per WALK — so
+		// one report for 5000 copies is the walk count, measured.
+		expect(many.unknown_types).toEqual(['zz_unknown']);
+	});
+});
+
 describe('buildTagsInfo — annotations', () => {
 	test('note marks in the text resolve through the tags_notes ddo_map', async () => {
 		const { tags_info } = await buildTagsInfo(['note'], host(), LANG, undefined);
@@ -302,16 +318,10 @@ describe('buildTagsInfo — gating and honesty', () => {
 	});
 });
 
-describe('NOTE_PATTERN', () => {
-	test('group 6 is the data payload of every note state', () => {
+describe('NOTE_SHAPE', () => {
+	test('the payload of every note state (PHP group 6)', () => {
 		const text = `a${noteMark(1, 5)}b[note-b-2-lbl-data:{'x':'y'}:data]c`;
-		NOTE_PATTERN.lastIndex = 0;
-		const payloads: string[] = [];
-		let match = NOTE_PATTERN.exec(text);
-		while (match !== null) {
-			payloads.push(match[6] ?? '');
-			match = NOTE_PATTERN.exec(text);
-		}
+		const payloads = scanMarks(text, NOTE_SHAPE).map((match) => match.payload ?? '');
 		expect(payloads).toHaveLength(2);
 		expect(JSON.parse(payloads[0]!.replace(/'/g, '"')).section_id).toBe('5');
 		expect(payloads[1]).toBe("{'x':'y'}");

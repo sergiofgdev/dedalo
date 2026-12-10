@@ -75,11 +75,15 @@ import { CONFIG_CATALOG } from '../../src/config/catalog/index.ts';
 // The alias rule ITSELF, not a copy of it: leg H holds the backup scripts' own
 // fallback table equal to the one the engine's readEnv applies.
 import { PHP_KEY_ALIASES } from '../../src/config/env.ts';
+import { OS_ROWS } from '../../src/core/install/host/os_support.ts';
 import {
 	backupStores,
 	instanceDropins,
+	renderTemplate,
 	siteBuilderBackupUnit,
+	UNIT_TEMPLATES,
 } from '../../src/core/install/host/systemd/render.ts';
+import { DEFAULT_BODY_CAPS } from '../../src/core/install/host/web/body_limits.ts';
 import { buildInstallPlan } from '../../src/core/install/install_plan.ts';
 import { systemdUnitNames } from '../helpers/deploy_artifact_corpus.ts';
 import {
@@ -797,7 +801,7 @@ describe('the backup set PRODUCTION.md §6 names is the one the nightly unit cop
 			);
 			const stores = backupStores(ctx.paths, ctx.row).map((line) => line.store);
 			// The root-run site-builder store is its own unit (never beside the instance's .env).
-			const rootStore = instanceDropins(ctx.paths, ctx.row, ctx.answers, 'stamp')
+			const rootStore = instanceDropins(ctx.paths, ctx.row, ctx.answers, 'stamp', DEFAULT_BODY_CAPS)
 				.map((dropin) => dropin.content)
 				.join('\n')
 				.includes(`Wants=${siteBuilderBackupUnit(ctx.paths.instance)}`)
@@ -1215,7 +1219,7 @@ describe('the site-builder backup script actually copies what it claims to', () 
  * A host layout BY ROLE (2026-10-12, owner decision): the trees DEDALO_USER owns —
  * on a rendered unit, everything under the INSTANCE DIR — and the root-owned dir a
  * root-run script must come from. The shipped units name both only through the
- * INSTANCE_DIR / ROOT_BIN_DIR placeholders, so the rules are judged on RENDERS of
+ * INSTANCE_DIR / @ROOT_BIN_DIR@ placeholders, so the rules are judged on RENDERS of
  * real layouts (MANUAL_LAYOUTS), never on one spelling.
  */
 interface RoleLayout {
@@ -1242,21 +1246,124 @@ const MANUAL_LAYOUTS = [
 	},
 ] as const;
 type ManualLayout = (typeof MANUAL_LAYOUTS)[number];
-/** The placeholders the shipped units carry — the render substitutes each WHOLE word. */
-const UNIT_PLACEHOLDERS = ['DEDALO_USER', 'INSTANCE_DIR', 'ROOT_BIN_DIR'] as const;
+/**
+ * The placeholders the shipped units carry, as the manual's sed substitutes them:
+ * DEDALO_USER / INSTANCE_DIR as WHOLE words (`s|\<NAME\>|value|g`), the root bin
+ * directory as the autoconf-style token `@ROOT_BIN_DIR@` (`s|@ROOT_BIN_DIR@|value|g`)
+ * — a token no shell variable can be spelled as, so the operator's `$ROOT_BIN_DIR`
+ * and the template's placeholder are never the same word.
+ */
+/** Any autoconf-style placeholder: a rendered unit holding one was not rendered. */
+const UNRENDERED = /@[A-Z_]+@/;
 
-/** A shipped unit rendered for a layout — the doc's `sed -e 's|\<NAME\>|value|g'`, word for word. */
-function renderManualUnit(text: string, layout: ManualLayout): string {
-	const values: Record<(typeof UNIT_PLACEHOLDERS)[number], string> = {
-		DEDALO_USER: layout.user,
-		INSTANCE_DIR: layout.instanceDir,
-		ROOT_BIN_DIR: layout.rootBinDir,
-	};
-	return UNIT_PLACEHOLDERS.reduce(
-		(out, name) =>
-			out.replace(new RegExp(`(?<![A-Za-z0-9_])${name}(?![A-Za-z0-9_])`, 'g'), values[name]),
+/** The shell variables the manual's sed expressions read, by layout field. */
+const SED_VARIABLES: Record<string, (layout: ManualLayout) => string> = {
+	DEDALO_USER: (layout) => layout.user,
+	INSTANCE_DIR: (layout) => layout.instanceDir,
+	ROOT_BIN_DIR: (layout) => layout.rootBinDir,
+};
+
+/** One parsed `-e "s|PATTERN|$VAR|g"` of the manual: a GNU basic regex as a JS one + its variable. */
+interface SedExpression {
+	pattern: RegExp;
+	variable: string;
+}
+
+/** GNU sed's word anchors in JS: `\<` = a word char follows, none precedes; `\>` the mirror. */
+const GNU_WORD_START = '(?<![A-Za-z0-9_])(?=[A-Za-z0-9_])';
+const GNU_WORD_END = '(?<=[A-Za-z0-9_])(?![A-Za-z0-9_])';
+
+/**
+ * Parse one sed expression of the manual's unit loop. Only what it spells is
+ * modelled — `s|…|…|g`, literal `[A-Za-z0-9_@]`, `\<` / `\>`, a replacement that is
+ * exactly one known `$VAR` — and anything else THROWS: an expression the parser
+ * does not understand is never rendered by guess.
+ */
+function parseSedExpression(expression: string): SedExpression {
+	const shape = /^-e "s\|((?:[A-Za-z0-9_@]|\\<|\\>)+)\|\$([A-Z_]+)\|g"$/.exec(expression);
+	const variable = shape?.[2] ?? '';
+	if (shape === null || SED_VARIABLES[variable] === undefined) {
+		throw new Error(`manual sed expression not modelled: ${expression}`);
+	}
+	const source = (shape[1] ?? '').replaceAll('\\<', GNU_WORD_START).replaceAll('\\>', GNU_WORD_END);
+	return { pattern: new RegExp(source, 'g'), variable };
+}
+
+/** The manual's unit loop line (continuations joined): `sed -e … "$unit" | sudo tee …`. */
+function manualUnitLoop(manual: string): string {
+	const loop = manual
+		.replace(/\\\n\s*/g, ' ')
+		.split('\n')
+		.find((line) => line.includes('sed -e') && line.includes('| sudo tee "/etc/systemd/system/'));
+	if (loop === undefined) throw new Error('manual_install.md: no unit render loop');
+	return loop;
+}
+
+/** The manual's own sed expressions, parsed in order. */
+function manualSedExpressions(manual: string): SedExpression[] {
+	return [...manualUnitLoop(manual).matchAll(/-e "[^"]*"/g)].map((m) => parseSedExpression(m[0]));
+}
+
+/** A shipped unit rendered for a layout BY THE MANUAL'S sed expressions, in their order. */
+function renderManualUnit(
+	text: string,
+	layout: ManualLayout,
+	expressions: readonly SedExpression[] = manualSedExpressions(
+		read('docs/install/manual_install.md'),
+	),
+): string {
+	return expressions.reduce(
+		(out, { pattern, variable }) => out.replace(pattern, SED_VARIABLES[variable]?.(layout) ?? ''),
 		text,
 	);
+}
+
+/** The system directories a rendered unit may execute from besides the root bin directory. */
+const SYSTEM_BIN_DIRS = ['/usr/bin/', '/usr/sbin/', '/bin/', '/sbin/'];
+
+/**
+ * What the manual PLACES in the root bin directory (eighth review #3): the basenames
+ * of its ONE `sudo install … "$ROOT_BIN_DIR/"` line's operands, plus `bun`, which its
+ * layout table names there ("runtime `bun` and root-run scripts"). Derived from the
+ * manual, never spelled.
+ */
+function manualPlacedBasenames(manual: string): Set<string> {
+	const lines = manual
+		.replace(/\\\n\s*/g, ' ')
+		.split('\n')
+		.filter((line) => /sudo install -m 0755 .*"\$ROOT_BIN_DIR\/"/.test(line));
+	expect(lines).toHaveLength(1);
+	const placed = new Set(
+		[...(lines[0] ?? '').matchAll(/"\$SRC"\/deploy\/([^ "]+)/g)].map((m) => m[1] ?? ''),
+	);
+	if (manual.includes('runtime `bun` and root-run scripts')) placed.add('bun');
+	return placed;
+}
+
+/**
+ * The manual's post-render executable check, mirrored: the first word of every
+ * `Exec…=` line (its `-+@:!` prefixes stripped, as the manual's `sed -n` line
+ * strips them) must be a file the manual placed in the root bin directory
+ * (`placed`) or an absolute path under a system bin dir — what `[ -x "$x" ]`
+ * proves on the host. A half-render (`@/opt/dedalo/bin@/x.sh`, the OLD whole-word
+ * sed on the new token) fails it, and so does a unit naming a script the install
+ * line never places.
+ */
+function execProblems(
+	name: string,
+	text: string,
+	layout: ManualLayout,
+	placed: ReadonlySet<string> = manualPlacedBasenames(read('docs/install/manual_install.md')),
+): string[] {
+	const binDir = `${layout.rootBinDir}/`;
+	return [...text.matchAll(/^Exec[A-Za-z]*=[-+@:!]*([^ \n]*)/gm)]
+		.map((m) => m[1] ?? '')
+		.filter((word) =>
+			word.startsWith(binDir)
+				? !placed.has(word.slice(binDir.length))
+				: !SYSTEM_BIN_DIRS.some((dir) => word.startsWith(dir)),
+		)
+		.map((word) => `${name}: ${word} is not executable`);
 }
 
 /** The role layout a render of `layout` is judged against. */
@@ -1357,6 +1464,19 @@ describe('no reference unit runs as root on anything DEDALO_USER can write (E2)'
 			const problems = rendered.flatMap(({ name, text }) =>
 				rootUnitProblems(name, text, roleLayoutOf(layout)),
 			);
+			// every placeholder rendered: none left, the retired bare word included (`$ROOT_BIN_DIR`
+			// in a comment's sudo line is the operator's shell variable, not a placeholder)
+			expect(
+				rendered
+					.filter(
+						({ text }) =>
+							UNRENDERED.test(text) ||
+							/(?<![$@A-Za-z0-9_])ROOT_BIN_DIR(?![@A-Za-z0-9_])/.test(text),
+					)
+					.map(({ name }) => name),
+			).toEqual([]);
+			// the manual's executable check: every Exec* first word resolves (no half-render)
+			expect(rendered.flatMap(({ name, text }) => execProblems(name, text, layout))).toEqual([]);
 			const rooted = rendered.flatMap(({ text }) => rootLines(text).root);
 			// rollback's restart, watchdog, restart, the site-builder store: root lines exist, so the rule bites.
 			expect(rooted.length).toBeGreaterThanOrEqual(4);
@@ -1373,7 +1493,7 @@ describe('no reference unit runs as root on anything DEDALO_USER can write (E2)'
 		for (const name of systemdUnitNames()) {
 			for (const [index, line] of read(`deploy/${name}`).split('\n').entries()) {
 				if (/^\s*(#|;|$)/.test(line)) continue;
-				placeholders += (line.match(/\b(INSTANCE_DIR|ROOT_BIN_DIR)\b/g) ?? []).length;
+				placeholders += (line.match(/\bINSTANCE_DIR\b|@ROOT_BIN_DIR@/g) ?? []).length;
 				if (/(^|[\s=])\/(opt|home|srv)\//.test(line))
 					offenders.push(`${name}:${index + 1}: ${line.trim()}`);
 			}
@@ -1386,7 +1506,72 @@ describe('no reference unit runs as root on anything DEDALO_USER can write (E2)'
 		);
 	});
 
-	test('positive control: a render that puts ROOT_BIN_DIR inside the instance dir is caught', () => {
+	test('the render IS the manual: its unit loop runs exactly these sed expressions', () => {
+		const manual = read('docs/install/manual_install.md');
+		// the render E2 judges IS the manual's loop: its expressions, parsed, one per placeholder
+		expect(manualSedExpressions(manual).map(({ variable }) => variable)).toEqual([
+			'DEDALO_USER',
+			'INSTANCE_DIR',
+			'ROOT_BIN_DIR',
+		]);
+		const unit = read('deploy/dedalo-ts.service');
+		const layout = MANUAL_LAYOUTS[0];
+		expect(UNRENDERED.test(renderManualUnit(unit, layout))).toBe(false);
+		expect(execProblems('dedalo-ts.service', renderManualUnit(unit, layout), layout)).toEqual([]);
+		// a manual expression that leaves the token unrendered → the placeholder survives
+		const anchored = manual.replace('-e "s|@ROOT_BIN_DIR@|', '-e "s|\\<@ROOT_BIN_DIR@\\>|');
+		expect(anchored).not.toBe(manual);
+		expect(UNRENDERED.test(renderManualUnit(unit, layout, manualSedExpressions(anchored)))).toBe(
+			true,
+		);
+		// the OLD whole-word sed half-renders the new token: grep's `@[A-Z_]+@` misses
+		// `@/opt/dedalo/bin@/bun`, the executable check catches it
+		const old = manual.replace('-e "s|@ROOT_BIN_DIR@|', '-e "s|\\<ROOT_BIN_DIR\\>|');
+		const half = renderManualUnit(unit, layout, manualSedExpressions(old));
+		expect(UNRENDERED.test(half)).toBe(false);
+		expect(execProblems('dedalo-ts.service', half, layout)).toEqual([
+			'dedalo-ts.service: /opt/dedalo/bin@/bun is not executable',
+		]);
+		// the PLACED set is the manual's install line: a script dropped from it is red
+		const placed = manualPlacedBasenames(manual);
+		expect([...placed].sort()).toContain('dedalo-backup-alert.sh');
+		expect(placed.has('bun')).toBe(true);
+		const dropped = manual.replace(
+			' "$SRC"/deploy/dedalo-backup-alert.sh "$ROOT_BIN_DIR/"',
+			' "$ROOT_BIN_DIR/"',
+		);
+		expect(dropped).not.toBe(manual);
+		const alert = renderManualUnit(read('deploy/dedalo-backup-alert@.service'), layout);
+		expect(execProblems('dedalo-backup-alert@.service', alert, layout)).toEqual([]);
+		expect(
+			execProblems('dedalo-backup-alert@.service', alert, layout, manualPlacedBasenames(dropped)),
+		).toEqual([
+			'dedalo-backup-alert@.service: /opt/dedalo/bin/dedalo-backup-alert.sh is not executable',
+		]);
+		// the manual RUNS that check after its grep
+		expect(manual).toContain(
+			`sed -n 's/^Exec[A-Za-z]*=[-+@:!]*\\([^ ][^ ]*\\).*/\\1/p' "$f" | while read -r x; do [ -x "$x" ] || echo "$f: $x is not executable"; done`,
+		);
+		// GNU `\\<` / `\\>` are word anchors: a longer word is never rendered, either side
+		expect(renderManualUnit('X=MY_INSTANCE_DIR INSTANCE_DIRS INSTANCE_DIR', layout)).toBe(
+			`X=MY_INSTANCE_DIR INSTANCE_DIRS ${layout.instanceDir}`,
+		);
+		// an expression the parser does not model throws, never renders by guess
+		expect(() => parseSedExpression('-e "s|DEDALO_.*|$DEDALO_USER|g"')).toThrow(/not modelled/);
+	});
+
+	test("the installer's renders: no template renders with a placeholder left, on any OS row", () => {
+		const left = OS_ROWS.flatMap((row) =>
+			UNIT_TEMPLATES.filter((name) => UNRENDERED.test(renderTemplate(name, row, REPO_ROOT))).map(
+				(name) => `${row.id}: ${name}`,
+			),
+		);
+		expect(left).toEqual([]);
+		// positive control: the raw template still holds its placeholder
+		expect(UNRENDERED.test(read('deploy/systemd/dedalo-ts@.service'))).toBe(true);
+	});
+
+	test('positive control: a render that puts the root bin dir inside the instance dir is caught', () => {
 		// The bin dir check alone would pass it (the scripts ARE in the bin dir); the
 		// outcome check is what catches root executing a file the instance can replace.
 		const inside = {
@@ -1723,6 +1908,9 @@ describe('the nightly backup unit reads keys that exist and reports the failures
 						join(REPO_ROOT, DB_SCRIPT),
 						'--dir',
 						dir,
+						// retention is not this leg's subject (db_backup_retention_native)
+						'--keep',
+						'100',
 						'--db',
 						'scratch_museum',
 						'--pg-dump',
@@ -1824,6 +2012,9 @@ describe('the nightly backup unit reads keys that exist and reports the failures
 					join(REPO_ROOT, DB_SCRIPT),
 					'--dir',
 					dir,
+					// retention is not this leg's subject (db_backup_retention_native)
+					'--keep',
+					'100',
 					'--db',
 					'scratch_museum',
 					'--pg-dump',

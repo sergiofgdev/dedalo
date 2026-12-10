@@ -2,7 +2,7 @@
  * The last line of defense: every throw anywhere below becomes an RFC 9457
  * `application/problem+json` response, and nothing else.
  *
- * Two callers funnel into it — the top-level try/catch in src/index.ts (the HTTP surface)
+ * Two callers funnel into it — the top-level try/catch in src/app.ts (the HTTP surface)
  * and `dispatch()` in src/router.ts (the internal one used by /batch) — so a sub-query of a
  * batch reports a failure in exactly the same shape a direct request would. The contract is
  * documented in docs/diffusion/publication_api/v2/http_semantics.md and asserted by
@@ -14,7 +14,7 @@
  */
 
 import { ZodError } from 'zod';
-import { ApiError, ValidationError, ServiceError } from '../errors';
+import { ApiError, ValidationError, ServiceError, causeText } from '../errors';
 import { problem } from '../utils/response';
 import { isDevelopment } from '../config';
 
@@ -53,6 +53,9 @@ export function handleError(error: unknown, req: Request): Response {
   if (error instanceof ApiError) {
     if (error.status >= 500) {
       console.error(`${error.name}:`, error.detail);
+      // A wrapped failure (RelationResolutionError) keeps the driver error off the wire;
+      // the operator still needs it — it is the actual fault (TODO-109).
+      if (error.cause !== undefined) console.error('  caused by:', causeText(error.cause));
     }
     return problem(error, instance);
   }

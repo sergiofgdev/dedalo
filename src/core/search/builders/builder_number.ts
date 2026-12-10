@@ -11,18 +11,30 @@
  * It used to fall through to the default '=' branch, whose coercion turned
  * '!=5' into '= 0' — a "different from 5" search returned the records whose
  * value is ZERO. Every bound value is cast ::numeric; non-numeric
- * input coerces to '0' (PHP SEARCH-02 hardening).
+ * input coerces to '0' (PHP SEARCH-02 hardening) — except an EMPTY side of
+ * '...', which is absent (open half-range, C41: open_range.ts).
  */
 
 import { DedaloError } from '../../errors/dedalo_error.ts';
+import { isEmptyOpenRange, splitOpenRange } from './open_range.ts';
 import type { BuilderContext, BuilderResult, Classified } from './types.ts';
 import { effectiveOf, fragment } from './types.ts';
 
+/**
+ * A STORED item's value as numeric — TOTAL over stored data (RCX-282): only a
+ * JSON number casts; a PHP-era `"12,5"` / `""` is NULL (no match) instead of
+ * a 22P02 that aborted every number filter on the component for every user.
+ * The same law as the ORDER side (sql_assembler numeric sort select).
+ */
+const STORED_NUMBER = `(CASE WHEN jsonb_typeof(elem->'value') = 'number' THEN (elem->>'value')::numeric END)`;
+
 /** Numeric envelope: entries exist AND at least one satisfies the comparison. */
 function numericEnvelope(context: BuilderContext, comparison: string): string {
+	const items = `${context.alias}.${context.column}->'${context.tipo}'`;
 	return (
 		`(${context.alias}.${context.column} @? '$.${context.tipo}[*]') AND EXISTS (` +
-		`SELECT 1 FROM jsonb_array_elements(${context.alias}.${context.column}->'${context.tipo}') AS elem ` +
+		// A non-array slot (legacy scalar/object) iterates as empty, never a 22023.
+		`SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(${items}) = 'array' THEN ${items} ELSE '[]'::jsonb END) AS elem ` +
 		`WHERE ${comparison})`
 	);
 }
@@ -60,21 +72,43 @@ export function classifyNumber(rawQ: unknown, qOperator: string | null): Classif
 		return { kind: 'neg', op: 'empty', twin: { q: '*', qOperator: null } };
 	}
 	if (effective === '*') return { kind: 'pos', op: 'notEmpty' };
-	if (effective.startsWith('!=')) {
-		const rest = effective.slice(2);
-		if (rest === '') return { kind: 'pos', op: 'none' };
-		return {
-			kind: 'neq',
-			op: 'different',
-			has: { q: '*', qOperator: null },
-			twin: { q: rest, qOperator: null },
-		};
+	if (effective.startsWith('!=')) return classifyDifferent(effective.slice(2));
+	if (effective.includes('...')) {
+		// C41 open-range rule (open_range.ts): no digit on either side = empty input.
+		const empty = isEmptyOpenRange(splitOpenRange(effective, coerceNumeric));
+		return { kind: 'pos', op: empty ? 'none' : 'between' };
 	}
-	if (effective.includes('...')) return { kind: 'pos', op: 'between' };
 	if (['>=', '<=', '>', '<'].some((comparison) => effective.startsWith(comparison))) {
 		return { kind: 'pos', op: 'compare' };
 	}
 	return { kind: 'pos', op: 'equal' };
+}
+
+/**
+ * '!=' + `rest`: neq(has '*', twin rest). An EMPTY twin ('!=' alone, '!=...' —
+ * the C41 empty range) is an empty input, never a neq: else the shallow path
+ * drops the leaf (twin false) while the deep path keeps only its has-half
+ * (U07 review). section_id answers 'none' for the same input.
+ */
+function classifyDifferent(rest: string): Classified<NumberOp> {
+	// ONE '!=' per leaf (RCX-023). A rest that is itself '!=…' used to recurse
+	// here, and the builder re-classified the whole remaining chain at every
+	// level: '!='×20000+'5' (40 KB) held the event loop ~18 s before any SQL.
+	// "not (not 5)" is no number search a curator types: refused, loudly —
+	// never read as something else.
+	if (rest.startsWith('!=')) {
+		throw new DedaloError('search.invalid_sqo', {
+			message: "builder_number: a '!=' search value may not start with another '!='",
+			publicMessage: "A number search may hold only one '!=' operator",
+		});
+	}
+	if (rest === '' || classifyNumber(rest, null).op === 'none') return { kind: 'pos', op: 'none' };
+	return {
+		kind: 'neq',
+		op: 'different',
+		has: { q: '*', qOperator: null },
+		twin: { q: rest, qOperator: null },
+	};
 }
 
 /** '!=' — has a value AND no value matches the twin (the neq lift, shallow). */
@@ -89,6 +123,34 @@ function buildDifferentFragment(
 	const twin = buildNumberFragment(classified.twin.q, classified.twin.qOperator, context);
 	if (twin === false || twin.kind !== 'fragment') return false;
 	return fragment(`${hasValue(context)} AND NOT (${twin.sentence})`, twin.tokenValues);
+}
+
+/**
+ * '...' between. An OPEN range is an OPEN HALF-RANGE (C41 rule, owner rulings
+ * sheet 2026-11-27 T1-35 nbr; open_range.ts): '5...' = value ≥ 5, '...5' =
+ * value ≤ 5 (negatives included). Before, an empty side coerced to '0' —
+ * '5...' built `>= 5 AND <= 0` and matched nothing. Both bounds present keep
+ * the ONE envelope (the SAME element must satisfy both — never two EXISTS)
+ * and the pre-change SQL byte for byte. A side with digits that is still
+ * malformed keeps the SEARCH-02 '0' coercion. Both sides absent never reach
+ * here (the classifier answers 'none').
+ */
+function buildBetweenFragment(effective: string, context: BuilderContext): BuilderResult {
+	const { low, high } = splitOpenRange(effective, coerceNumeric);
+	if (low !== null && high !== null) {
+		return fragment(
+			numericEnvelope(
+				context,
+				`${STORED_NUMBER} >= (_Q1_)::numeric AND ${STORED_NUMBER} <= (_Q2_)::numeric`,
+			),
+			{ _Q1_: low, _Q2_: high },
+		);
+	}
+	const [comparison, bound] = low !== null ? ['>=', low] : ['<=', high];
+	if (bound === null) return false;
+	return fragment(numericEnvelope(context, `${STORED_NUMBER} ${comparison} (_Q1_)::numeric`), {
+		_Q1_: bound,
+	});
 }
 
 export function buildNumberFragment(
@@ -116,17 +178,9 @@ export function buildNumberFragment(
 		// '!=' — has a value AND no value matches the twin (the neq lift, shallow).
 		case 'different':
 			return buildDifferentFragment(classified, context);
-		// '...' between
-		case 'between': {
-			const [lowRaw, highRaw] = effective.split('...');
-			return fragment(
-				numericEnvelope(
-					context,
-					`(elem->>'value')::numeric >= (_Q1_)::numeric AND (elem->>'value')::numeric <= (_Q2_)::numeric`,
-				),
-				{ _Q1_: coerceNumeric(lowRaw ?? ''), _Q2_: coerceNumeric(highRaw ?? '') },
-			);
-		}
+		// '...' between (open half-range per C41)
+		case 'between':
+			return buildBetweenFragment(effective, context);
 		// Single comparison operators, longest first.
 		case 'compare': {
 			const comparisonOperator = (['>=', '<=', '>', '<'] as const).find((comparison) =>
@@ -134,13 +188,13 @@ export function buildNumberFragment(
 			) as string;
 			const value = coerceNumeric(effective.slice(comparisonOperator.length));
 			return fragment(
-				numericEnvelope(context, `(elem->>'value')::numeric ${comparisonOperator} (_Q1_)::numeric`),
+				numericEnvelope(context, `${STORED_NUMBER} ${comparisonOperator} (_Q1_)::numeric`),
 				{ _Q1_: value },
 			);
 		}
 		// Default '=' (strip '+' and commas already handled by coerceNumeric).
 		case 'equal':
-			return fragment(numericEnvelope(context, `(elem->>'value')::numeric = (_Q1_)::numeric`), {
+			return fragment(numericEnvelope(context, `${STORED_NUMBER} = (_Q1_)::numeric`), {
 				_Q1_: coerceNumeric(effective.replace(/^=/, '')),
 			});
 	}

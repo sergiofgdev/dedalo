@@ -458,11 +458,12 @@ async function countersStatusReconcileMediaCounters(
 ): Promise<WidgetResponse> {
 	const apply = options.apply === true;
 	const { reconcileCountersWithMedia } = await import('../../media/counter_reconcile.ts');
-	const { raises, skipped, filesScanned, sectionsWithMedia } = await reconcileCountersWithMedia({
-		apply,
-	});
+	const { raises, raised, applied, skipped, failed, suspect, filesScanned, sectionsWithMedia } =
+		await reconcileCountersWithMedia({ apply });
 
-	const detail = raises
+	// What the msg says it raised: on apply, ONLY the upserts that wrote (a failed
+	// one is named in the FAILED tail, never under RAISED); dry, every owed raise.
+	const detail = (apply ? raised : raises)
 		.map(
 			(raise) =>
 				`${raise.sectionTipo}: ${raise.before ?? 'no counter'} → ${raise.after} (witness ${raise.witness})`,
@@ -472,18 +473,64 @@ async function countersStatusReconcileMediaCounters(
 
 	return {
 		data: true,
-		msg:
-			raises.length === 0
-				? `OK. ${filesScanned} media files across ${sectionsWithMedia} sections name no id above the counters — nothing to reconcile`
-				: `${apply ? 'RAISED' : 'WOULD RAISE'} ${raises.length} counter(s) from the media tree (${filesScanned} files scanned): ${detail}${skipped.length > 0 ? ` — SKIPPED (could not judge): ${skipped.join('; ')}` : ''}`,
+		msg: mediaCounterRunMessage({
+			apply,
+			raises,
+			applied,
+			skipped,
+			failed,
+			suspect,
+			filesScanned,
+			sectionsWithMedia,
+			detail,
+		}),
 		extend: {
 			datalist: (audit.data as { datalist?: unknown[] } | null)?.datalist ?? [],
 			raises,
 			skipped,
+			failed,
+			suspect,
 			applied: apply,
+			applied_count: applied,
 			files_scanned: filesScanned,
 		},
 	};
+}
+
+/**
+ * The operator sentence of a media-counter reconcile. Never 'OK … nothing to
+ * reconcile' while a suspect id is held (RCX-097 review): an id refused as
+ * implausible is work the operator still owes, and it is named.
+ */
+function mediaCounterRunMessage(run: {
+	apply: boolean;
+	raises: readonly unknown[];
+	/** Upserts that RESOLVED — what 'RAISED' may claim (a failed one is in skipped). */
+	applied: number;
+	skipped: readonly string[];
+	failed: readonly string[];
+	suspect: readonly string[];
+	filesScanned: number;
+	sectionsWithMedia: number;
+	detail: string;
+}): string {
+	const tail =
+		listedTail('HELD (suspect, not applied; verify by hand)', run.suspect) +
+		listedTail('FAILED (raise not written; still owed)', run.failed) +
+		listedTail('SKIPPED (could not judge)', run.skipped);
+	if (run.raises.length === 0 && run.suspect.length === 0 && run.skipped.length === 0) {
+		return `OK. ${run.filesScanned} media files across ${run.sectionsWithMedia} sections name no id above the counters — nothing to reconcile${tail}`;
+	}
+	const raised = run.apply
+		? `RAISED ${run.applied} of ${run.raises.length} counter(s)`
+		: `WOULD RAISE ${run.raises.length} counter(s)`;
+	const detail = run.detail === '' ? '' : `: ${run.detail}`;
+	return `${raised} from the media tree (${run.filesScanned} files scanned)${detail}${tail}`;
+}
+
+/** ` — LABEL: a; b` for a non-empty list, else ''. */
+function listedTail(label: string, lines: readonly string[]): string {
+	return lines.length > 0 ? ` — ${label}: ${lines.join('; ')}` : '';
 }
 
 export const widget: WidgetModule = {

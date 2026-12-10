@@ -50,9 +50,10 @@ DEDALO_AGENT_MODELS=[{"id":"local","label":"Llama 3.1 (local)","provider":"opena
 
 By default the assistant is **read-only**: it can search, read and explain, but the write tools are not even offered to the model. To let it *propose* edits (which a human still confirms), opt in:
 
-```bash
+```dotenv
 DEDALO_AGENT_ALLOW_WRITE=true
-DEDALO_AGENT_WRITE_SECTIONS=oh1,rsc197        # optional allowlist of writable sections
+# optional allowlist of writable sections
+DEDALO_AGENT_WRITE_SECTIONS=oh1,rsc197
 ```
 
 Two things stay true regardless: the loop that talks to the model **never writes** (it only produces a change plan you confirm), and write capability is **refused to global-administrator sessions** as a confused-deputy safeguard — use a scoped, least-privilege account for write work. See [Privacy & security](privacy_and_security.md#write-mode-propose--confirm--apply).
@@ -94,7 +95,8 @@ A healthy response looks like:
 
 ```json
 {
-  "result": true,
+  "ok": true,
+  "request_id": "…",
   "data": {
     "models": [
       { "id": "local", "label": "Llama 3.1 (local)", "egress": "local", "vision": false, "default": true }
@@ -110,7 +112,7 @@ Notice what is **not** there: no endpoint URL, no key name, no provider-native m
 
 ## Troubleshooting
 
-**`agent_models` returns `{"result":false,"msg":"Undefined or unauthorized method (action)"}`.**
+**`agent_models` answers HTTP 400 with `"ok":false` and `"error":{"code":"request.unknown_action", …}`.**
 The master switch is off for the process serving that request. Confirm `DEDALO_AGENT_HTTP_ENABLED=true` is in the `.env` the running server actually loaded, and that you restarted *that* process. A common trap is a second server instance (a `--watch` dev server) still holding the socket with the old environment.
 
 **The chat panel says the assistant is disabled.**

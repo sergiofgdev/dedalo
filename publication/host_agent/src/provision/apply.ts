@@ -44,6 +44,7 @@
  * and held equal to it; its removal `semodule -X 400 -r`, then its source through the remove door.
  */
 import { randomBytes } from 'node:crypto';
+import type { Stats } from 'node:fs';
 import {
   closeSync,
   constants as FS,
@@ -62,32 +63,34 @@ import {
   statSync,
   writeSync,
 } from 'node:fs';
-import type { Stats } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import type { ExecResult, ProvisionExec, TrustExec } from '../exec';
-import { provisionExec, trustExec } from '../exec';
+import type { ExecResult, FapolicydExec, ProvisionExec } from '../exec';
+import { fapolicydExec, provisionExec } from '../exec';
 import { probeAppendOnly } from '../instance/roots';
-import type { TrustIo } from './fapolicyd_trust';
-import { commitTrust, deriveTrust, realTrustIo, trustRootsOf } from './fapolicyd_trust';
+import { HOST_MAP_FILE, HOST_MAP_RESULT_FILE } from '../rules/host_map';
+import { RELOAD_ACTIVE_POLL } from '../rules/txn';
+import type { AccountGroups } from './access';
+import { instanceRuntimeDirs } from './fapolicyd_instance';
 import { flockIo } from './flock';
-import { MAP_RENDERER_BUN, MAP_RENDERER_BUNFIG, MAP_RENDERER_FILES, MAP_RENDERER_VERSION_FILE, rendererDigest } from './host_map_renderer';
-import { parseGetenforce, parseGetsebool, parseRestoreconDryRun, parseSelinuxConfig, parseSemanageFcontextLocal, parseSemanagePorts, parseSemoduleList, singlePorts, tcpPortTypes } from './init/parse/selinux';
+import { IDENTITIES_FILE, MAP_RENDERER_BUN, MAP_RENDERER_BUNFIG, MAP_RENDERER_FILES, MAP_RENDERER_VERSION_FILE, rendererDigest } from './host_map_renderer';
 import { isNetworkFs, mountOf, parseMountinfo } from './init/parse/mounts';
+import { parseGetenforce, parseGetsebool, parseRestoreconDryRun, parseSelinuxConfig, parseSemanageFcontextLocal, parseSemanagePorts, parseSemoduleList, singlePorts, tcpPortTypes } from './init/parse/selinux';
 import { parseSystemdVersion } from './init/parse/systemd';
 import type { AgentLayout } from './layout';
-import { APACHE_DUMP_CANDIDATES, MODES, PUBHOST_GROUP } from './layout';
+import { APACHE_DUMP_CANDIDATES, FAPOLICYD_GROUP, MODES, PUBHOST_GROUP } from './layout';
 import type { LockHandle, LockIo } from './lock';
 import { acquireHostLockSync } from './lock';
-import type { AccountGroups } from './access';
 import type {
-  PinExpectation,
   Action,
   AgentTree,
   ContributionFacts,
   EntryType,
+  FapolicydRulesLoadAction,
+  FapolicydUpdateAction,
   HostLockRef,
   HostState,
   PathFacts,
+  PinExpectation,
   RemoveAction,
   RemoveTreeAction,
   RestoreEntry,
@@ -98,34 +101,33 @@ import type {
 } from './plan';
 import {
   AGENT_TREE_WALK_CAP,
-  POLKIT_DAEMON_USER,
-  PlanRefused,
-  VALIDATED_BACKUP_SUFFIX,
-  VALIDATED_CREATED_SUFFIX,
   agentDevDependencyPaths,
   agentScratchPath,
   ancestorsBelow,
   describe,
   extraDirectories,
+  fapolicydLoadedPath,
   hostDirTemp,
   hostLockFiles,
+  PlanRefused,
+  POLKIT_DAEMON_USER,
   RENDERERS,
   renderAll,
   ruleFacts,
   selinuxPaths,
   trustProblem,
+  VALIDATED_BACKUP_SUFFIX,
+  VALIDATED_CREATED_SUFFIX,
 } from './plan';
+import { auditRotateUnitName } from './render/audit_rotate';
 import type { Renderer } from './render/types';
 import { PENDING_FACTS } from './render/types';
-import { IDENTITIES_FILE } from './host_map_renderer';
-import { HOST_MAP_FILE, HOST_MAP_RESULT_FILE } from '../rules/host_map';
-import { RELOAD_ACTIVE_POLL } from '../rules/txn';
-import { SELINUX_BOOLEANS, isHomeLayout, restoreconTargets } from './selinux';
+import { webIncludePath } from './render/web_include';
+import { parseRecord, recordPath, recordWatch } from './retire';
+import { isHomeLayout, restoreconTargets, SELINUX_BOOLEANS } from './selinux';
 import type { SelinuxModuleObserved } from './selinux_module';
 import { NO_MODULE, SELINUX_MODULE_NAME, SELINUX_MODULE_PRIORITY, selinuxModulePath } from './selinux_module';
 import { webReferencePresent } from './web_reference';
-import { webIncludePath } from './render/web_include';
-import { parseRecord, recordPath, recordWatch } from './retire';
 
 /** Suffix of the temp file a write goes through. `removeTemp` refuses anything else. */
 export const TEMP_SUFFIX = '.dedalo-provision.tmp';
@@ -178,10 +180,10 @@ export interface ProvisionIo {
    */
   installFile?(src: string, dst: string, mode: number, uid: number, gid: number): void;
   /**
-   * fapolicyd's closed set (src/exec.ts trustExec): the `fapolicyd-update` op's update and its wait.
-   * Absent = that op FAILS naming it (the trust file was written; the daemon was not told).
+   * fapolicyd's closed set (src/exec.ts fapolicydExec): the `fapolicyd-rules-load` and
+   * `fapolicyd-update` ops. Absent = those ops FAIL naming it (the file changed; the daemon was not told).
    */
-  readonly trustExec?: TrustExec;
+  readonly fapolicydExec?: FapolicydExec;
 }
 
 export interface ActionOutcome {
@@ -254,6 +256,41 @@ function installValidatedSudoers(action: WriteAction, temp: string, io: Provisio
   }
   const said = firstLine(policy.stderr, OUTPUT_LINE_CAP) || firstLine(policy.stdout, OUTPUT_LINE_CAP) || 'no output';
   throw new Error(`visudo -c exited ${policy.code} with the new rule in place (${said}); the previous state was restored`);
+}
+
+/**
+ * A fapolicyd command that failed, said with ITS words (C7 campaign, S4: a full trust database
+ * was reported as "did not load within 20000 ms" — the daemon's own line named the cause).
+ */
+export function fapolicydFailure(command: string, result: ExecResult, consequence: string): string {
+  const said = firstLine(result.stderr.trim() || result.stdout.trim(), 300);
+  return `fapolicyd: ${command} exited ${result.code}${said === '' ? ' and said nothing' : `: ${said}`}; ${consequence}`;
+}
+
+/** The two fapolicyd ops (plan.ts): the rule load after our file was written, the trust update after the retired one went. */
+const FAPOLICYD_OPS = {
+  'fapolicyd-rules-load': {
+    command: 'fagenrules --load',
+    did: 'written',
+    run: (exec: FapolicydExec) => exec.fapolicydRulesLoad(),
+    left: (path: string) => `'${path}' is written but fapolicyd did not load it, so it still denies what the file allows — read why: fagenrules --check; journalctl -u fapolicyd; then re-run (the load is asked again until it succeeds)`,
+  },
+  'fapolicyd-update': {
+    command: 'fapolicyd-cli --update',
+    did: 'removed',
+    run: (exec: FapolicydExec) => exec.fapolicydUpdate(),
+    // True of what a re-run does (review febefad040 F1's sibling): the file is gone, so no later plan asks for this update.
+    left: (path: string) => `'${path}' is removed; fapolicyd keeps its lines until it rereads its trust sources, and a re-run will not ask it to (the file is gone) — run: fapolicyd-cli --update (or restart fapolicyd)`,
+  },
+} as const;
+
+function fapolicydOp(io: ProvisionIo, action: FapolicydRulesLoadAction | FapolicydUpdateAction): void {
+  const op = FAPOLICYD_OPS[action.op];
+  if (io.fapolicydExec === undefined) throw new Error(`apply: this io has no fapolicyd door — '${action.path}' was ${op.did} but fapolicyd was not told`);
+  const result = op.run(io.fapolicydExec);
+  if (result.code !== 0) throw new Error(fapolicydFailure(op.command, result, op.left(action.path)));
+  // The load happened: only now is it recorded (plan.ts planRulesFile loads again without this).
+  if (action.op === 'fapolicyd-rules-load') writeAtomic(io, action.record.path, action.record.body, 0o644, action.record.uid, action.record.gid);
 }
 
 function checked(label: string, result: ExecResult): void {
@@ -556,12 +593,10 @@ function run(action: Action, io: ProvisionIo, written: string[]): void {
     case 'selinux-restorecon':
       relabel(io, action.targets);
       return;
-    case 'fapolicyd-update': {
-      if (io.trustExec === undefined) throw new Error(`apply: this io has no fapolicyd door — '${action.path}' was written but fapolicyd was not told`);
-      const outcome = commitTrust(io.trustExec, action.pending);
-      if (outcome.kind === 'failed') throw new Error(`${outcome.why}; '${action.path}' is written — re-run, or fapolicyd-cli --update by hand`);
+    case 'fapolicyd-rules-load':
+    case 'fapolicyd-update':
+      fapolicydOp(io, action);
       return;
-    }
     case 'fpm-configtest':
       checked(`${action.bin} -t`, io.exec.fpmConfigtest(action.bin));
       return;
@@ -703,10 +738,8 @@ export interface HostDoorOptions {
   readonly lockIo?: LockIo;
   /** GATES ONLY: runs inside withPinnedDir between the pin and the operation (the substitute-after-pin race). */
   readonly onPinned?: (dir: string) => void;
-  /** observeHost's reads of the fapolicyd trust set (default: fapolicyd_trust.ts realTrustIo()). */
-  readonly trustIo?: TrustIo;
-  /** hostIo's fapolicyd door (default: src/exec.ts trustExec()). */
-  readonly trustExec?: TrustExec;
+  /** hostIo's fapolicyd door (default: src/exec.ts fapolicydExec()). */
+  readonly fapolicydExec?: FapolicydExec;
 }
 
 function errno(error: unknown): string {
@@ -795,8 +828,23 @@ export function pinMismatch(stats: { uid: number; gid: number; mode: number; dev
 }
 
 /**
+ * The directory withPinnedDir returns to: the process's working directory, or `/` when it is GONE
+ * (C10 S2/S3 F1: `provision init` ran in install.sh's stage and removed it before its last screen;
+ * process.cwd() threw ENOENT there, every pinned read was caught as "no file", and every re-run lost
+ * its read-only account line). A removed directory cannot be returned to. `cwd` is a seam: the fake
+ * host's working directory (tests/support/provision_fake_host.ts) runs through this same guard.
+ */
+export function returnDirOf(cwd: () => string = () => process.cwd()): string {
+  try {
+    return cwd();
+  } catch {
+    return '/';
+  }
+}
+
+/**
  * Runs `fn` with the working directory pinned to `expect.parent` (see pinnedParentOf); the previous
- * one is restored. The directory must be the one EXPECTED (PinExpectation), and on the same device
+ * one is restored (`/` when it was removed meanwhile: it cannot be returned to). The directory must be the one EXPECTED (PinExpectation), and on the same device
  * as its own parent — a mount over the name (FUSE needs only an owned mountpoint: the agent could
  * rename the root directory away, make its own, mount a filesystem that reports root:root over it)
  * is a different device from the grandparent it sits in. `onPinned` (gates only) runs between the
@@ -810,7 +858,7 @@ export function withPinnedDir<T>(expect: PinExpectation, rootUid: number, fn: ()
   } catch (error) {
     throw new Error(`${who}: refusing to write in '${dir}': it cannot be opened as a real directory without following a link (${errno(error)})`);
   }
-  const before = process.cwd();
+  const before = returnDirOf();
   let moved = false;
   try {
     const pinned = fstatSync(fd);
@@ -984,7 +1032,7 @@ export function hostIo(exec: ProvisionExec = provisionExec(), options: HostDoorO
     },
     exec,
     lockIo: options.lockIo ?? flockIo(),
-    trustExec: options.trustExec ?? trustExec(),
+    fapolicydExec: options.fapolicydExec ?? fapolicydExec(),
     sleepSync(ms: number): void {
       Bun.sleepSync(ms);
     },
@@ -1071,6 +1119,15 @@ function walkAgentTree(root: string, cap: number, paths: Map<string, PathFacts>)
     }
   }
   return { paths: listed, incomplete: null };
+}
+
+/** The names in a directory, or null (absent, not a directory, unlistable). */
+function listOrNull(dir: string): string[] | null {
+  try {
+    return readdirSync(dir);
+  } catch {
+    return null;
+  }
 }
 
 function readOrNull(path: string): string | null {
@@ -1207,6 +1264,30 @@ function ownRendererDigest(layout: AgentLayout): string | null {
 }
 
 /**
+ * EVERY FILE WHOSE CONTENT observeHost READS (never the credential, never the audit log): the
+ * marker, our artifacts, the provision record and what it names, the host-map renderer's two
+ * files, the fapolicyd rule file and its loaded record, the policy module's source — and what
+ * observeSelinux reads. ONE list, exported, because on a fapolicyd host each of these is opened
+ * by the instance's Bun and must be admitted (fapolicyd_instance.ts runtimeOpenClass: the census
+ * of tests/init_run.test.ts judges this list beside init's own reads).
+ */
+export function observedContentPaths(layout: AgentLayout, artifactPaths: readonly string[], recordedFiles: readonly string[]): string[] {
+  const mapManaged = layout.web.server === 'nginx' && layout.web.nginxMap === 'conf_d';
+  return [
+    layout.state.marker,
+    ...artifactPaths,
+    recordPath(layout),
+    ...recordedFiles,
+    ...(mapManaged ? [join(layout.host.mapRendererDir, IDENTITIES_FILE), join(layout.host.mapRendererDir, MAP_RENDERER_VERSION_FILE)] : []),
+    ...(layout.fapolicyd === null ? [] : [layout.fapolicyd.rules, layout.fapolicyd.loaded]),
+    selinuxModulePath(layout),
+    join(SELINUX_CONFIG_DIR, 'config'),
+    '/proc/self/mountinfo',
+    selinuxPaths(layout).stateFile,
+  ];
+}
+
+/**
  * Every fact plan() judges: lstat facts of the watched paths and their ancestors, agent_dir's
  * whole tree (walkAgentTree — capped, links not entered), the accounts' uids and database
  * groups (`id -g` / `id -G`: the access rule's credentials), the groups, the units, and (spec
@@ -1253,8 +1334,10 @@ export function observeHost(
     ...agentDevDependencyPaths(layout),
   ];
   if (layout.site?.v1 != null) watched.push(layout.site.v1.fpm.bin);
-  // fapolicyd (layout.trust): the instance's trust file, judged and read like an artifact.
-  if (layout.trust !== null) watched.push(layout.trust.file);
+  // fapolicyd (layout.fapolicyd): the instance's rule file, judged and read like an artifact; the
+  // retired trust oneshot's record; and every directory a rule names a Bun under (judged root's alone).
+  if (layout.fapolicyd !== null) watched.push(layout.fapolicyd.rules, layout.fapolicyd.legacyResult, layout.fapolicyd.loaded, ...instanceRuntimeDirs(layout).map(runtime => runtime.dir));
+  else watched.push(fapolicydLoadedPath(layout));
   // The SELinux policy module's source (selinux_module.ts): judged and read like an artifact.
   const moduleSource = selinuxModulePath(layout);
   watched.push(moduleSource);
@@ -1277,17 +1360,7 @@ export function observeHost(
     if (found) paths.set(path, found);
   }
   const agentTree = walkAgentTree(layout.agentDir, options.agentTreeCap ?? AGENT_TREE_WALK_CAP, paths);
-  // The marker and our artifacts only: never the credential, never the audit log.
-  const readable = [
-    layout.state.marker,
-    ...artifactPaths,
-    record,
-    ...recorded.files,
-    ...(mapManaged ? [identitiesPath, versionPath] : []),
-    ...(layout.trust === null ? [] : [layout.trust.file]),
-    moduleSource,
-  ];
-  for (const path of readable) {
+  for (const path of observedContentPaths(layout, artifactPaths, recorded.files)) {
     if (paths.get(path)?.type === 'file') contents.set(path, readOrNull(path));
   }
   const users = new Map<string, number>();
@@ -1311,7 +1384,7 @@ export function observeHost(
     if (id !== null) groups.set(name, id);
   }
   const units = new Map<string, UnitFacts>();
-  const unitNames = [layout.agentUnitName, layout.v2.unit];
+  const unitNames = [layout.agentUnitName, layout.v2.unit, `${auditRotateUnitName(layout)}.timer`];
   if (layout.site !== null) unitNames.push(layout.web.unit);
   if (layout.site?.v1 != null) unitNames.push(layout.site.v1.fpm.unit);
   unitNames.push(...recorded.units);
@@ -1351,11 +1424,11 @@ export function observeHost(
   }
   const isFile = (path: string): boolean => facts(path, true)?.type === 'file';
   const webReference = layout.site === null ? null : observeWebReference(layout, exec, isFile);
-  // fapolicyd: the trust set as the trust oneshot would derive it now (read only), and the daemon's state.
-  const trust: HostState['trust'] =
-    layout.trust === null
+  // fapolicyd: the daemon's state, and its own group (a rule file it regrouped is not drift).
+  const fapolicyd: HostState['fapolicyd'] =
+    layout.fapolicyd === null
       ? undefined
-      : { derivation: deriveTrust(trustRootsOf(layout), options.trustIo ?? realTrustIo()), daemonActive: exec.unitState('fapolicyd').active };
+      : { daemonActive: exec.unitState('fapolicyd').active, gid: exec.groupId(FAPOLICYD_GROUP), bunDirEntries: listOrNull(dirname(layout.bunBin)) };
   return {
     trustRoot,
     appendOnly,
@@ -1372,7 +1445,7 @@ export function observeHost(
     ...(contributions === undefined ? {} : { contributions }),
     ...(renderer === undefined ? {} : { renderer }),
     ...(hostMap === undefined ? {} : { hostMap }),
-    ...(trust === undefined ? {} : { trust }),
+    ...(fapolicyd === undefined ? {} : { fapolicyd }),
     webReference,
   };
 }

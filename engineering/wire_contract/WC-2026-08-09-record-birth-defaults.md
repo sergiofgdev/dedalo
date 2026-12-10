@@ -335,3 +335,18 @@ divergence from PHP.
   `test/unit/ts_api_mutations_native.test.ts` (`zztad`: declared `/2` → `/2`; none → no key;
   declared `/1` → one item, int id, no TM row for the key) unchanged and green.
 - **Gate reconciliation:** TS-native only; no fixture, no re-harvest.
+
+## Addendum 2026-11-27 — dd1445 ruled
+
+Owner declared `dd1445`'s `dato_default` on the master ontology (beta7.dedalo.dev). The
+engine does not change; the vendored release (`install/import/ontology/7.0`) still lacks it
+until the next re-vendor. The 2026-11-27 re-vendor carries it: the `UNDECLARED_PENDING_OWNER`
+exemption is deleted (now empty) in the same change. Census: every section_map flag component
+of the release declares a well-formed default — no exemption left.
+
+## Addendum 2026-11-27 — B6-M1 ruled: stale "OPEN owner question" text
+
+The THES-04 "OPEN owner question" (whether a null `is_descriptor` counts as a descriptor
+for the parent's arrow) is ruled 2026-11-27 (B6-M1): KEEP — absence ≠ descriptor; the
+master ontology declares the defaults (dd1445 addendum above). No behaviour change; the
+`ts_api_mutations_native` case name now states the ruling.

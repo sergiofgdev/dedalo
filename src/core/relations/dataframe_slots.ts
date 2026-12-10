@@ -37,7 +37,7 @@
  * slot holds a frame (concepts/lang_region.ts, the one absence law).
  */
 
-import { getComponentModel, isLangSlicedModel } from '../components/registry.ts';
+import { getComponentModel, isLangSlicedKey, keyLaneLaw } from '../components/registry.ts';
 import { canonicalJson } from '../concepts/canonical_json.ts';
 import { DATAFRAME_RELATION_TYPE } from '../concepts/subdatum.ts';
 import { backfillTimestamp, dbTimestamp } from '../db/db_timestamp.ts';
@@ -65,7 +65,6 @@ import { getDataframeChildTipos } from '../section/list_definitions/section_list
 import {
 	type LaneLaw,
 	laneHoldsValue,
-	laneLaw,
 	laneRegion,
 	laneVisible,
 	NOLAN,
@@ -640,13 +639,16 @@ export type LaneIdentity = Pick<MainIdentity, 'tipo' | 'lang' | 'sliced' | 'tran
  *   which files in the request's DATA lang (currentDataLang), the lang the
  *   main's own saves from the same page use.
  *
- * KNOWN ASYMMETRY (open, owner decision): a translatable save from a
- * lang-less request is filed in `lg-nolan` by the save door (effectiveSaveLang
- * keeps the request lang) but in currentDataLang by this rule.
- * Gate: test/unit/history_door_lane_agreement_native.test.ts.
+ * The former lang-less asymmetry is RESOLVED (owner ruling 2026-11-27, B10
+ * request-lang law): the save door defaults a request naming no lang to
+ * currentDataLang (section/record/save_request_lang.ts saveRequestLang), so a lang-less translatable
+ * save files where this rule files it. A door passing an EXPLICIT `lg-nolan`
+ * to saveComponentData is still a doorless request here (residual, ledgered in
+ * the WC addendum). Gate: test/unit/history_door_lane_agreement_native.test.ts
+ * (cell 4).
  */
 async function mainRowLang(tipo: string, model: string, requestLang: string): Promise<string> {
-	if (!isLangSlicedModel(model)) return NOLAN;
+	if (!isLangSlicedKey(model, await getTranslatableByTipo(tipo))) return NOLAN;
 	return slicedRowLang(tipo, model, requestLang);
 }
 
@@ -681,7 +683,7 @@ export async function mainIdentity(tipo: string, requestLang: string): Promise<M
 		tipo,
 		model,
 		column,
-		...laneLaw(isLangSlicedModel(model), await getTranslatableByTipo(tipo)),
+		...keyLaneLaw(model, await getTranslatableByTipo(tipo)),
 		lang: await mainRowLang(tipo, model, requestLang),
 	};
 }

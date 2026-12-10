@@ -30,7 +30,11 @@
  *   ingest/companion_writes.ts rewriteDurationCompanion): the default-quality
  *   file is measured and the time code written into the declared
  *   target_duration, under this run's bulk id. No file = nothing written; an
- *   unreadable one = an error line, never a fabricated 00:00:00.000.
+ *   unreadable one = an error line, never a fabricated 00:00:00.000. The
+ *   measurement AND the write run under the av component claim (B4-Q2): a
+ *   component an upload/build/other av op holds is an error line, nothing
+ *   written, the sweep goes on; overwrite = file truth, the prior value stays
+ *   in Time Machine (a bulk revert restores it).
  * - An EXTERNAL portal (`properties.source.mode === 'external'`, through an
  *   alias too) is RECOMPUTED by its law, never re-saved (PHP
  *   component_portal::regenerate_component's external branch,
@@ -42,7 +46,7 @@
  *   branches; a refused law / non-host record is reported, never counted. Its
  *   write carries no bulk id (named undo-log exemption beside files_info: a
  *   mirror is a calculation — owner ruling 2026-10-30, no origin tag on a
- *   refresh; owner decision D1 open).
+ *   refresh; T1-38 D1 ruled C42 2026-11-13: keep, no bulk id).
  * - Every other model regenerates via re-save (set_data of the current value),
  *   re-running the save path's derivation.
  */
@@ -55,7 +59,11 @@ import { getModelByTipo } from '../../../src/core/ontology/resolver.ts';
 import { currentApplicationLang, currentDataLang } from '../../../src/core/resolve/request_lang.ts';
 import { buildSectionElementsContext } from '../../../src/core/resolve/section_elements_context.ts';
 import type { Principal } from '../../../src/core/security/permissions.ts';
-import { authorizeRecordAccess, type RecordGrant } from '../../../src/core/security/write_door.ts';
+import {
+	authorizeRecordAccess,
+	isRecordDoorRefusal,
+	type RecordGrant,
+} from '../../../src/core/security/write_door.ts';
 import {
 	type ToolActionContext,
 	type ToolResponse,
@@ -212,7 +220,9 @@ async function updateCache(ctx: ToolActionContext): Promise<ToolResponse> {
 	const sqo = sanitizeClientSqo(structuredClone(sqoRaw));
 	(sqo as { limit?: unknown; offset?: unknown }).limit = null;
 	(sqo as { limit?: unknown; offset?: unknown }).offset = 0;
-	const built = await buildSearchSql(sqo, { principal: ctx.principal });
+	// ids only (RCX-144): the loop reads each record again under its lock; the 10 jsonb columns of
+	// every matched record, held at once, were GBs on a whole-section sweep
+	const built = await buildSearchSql(sqo, { principal: ctx.principal, idsOnly: true });
 	const rows = (await runSearch(built)) as {
 		section_tipo: string;
 		section_id: number;
@@ -343,8 +353,10 @@ async function updateCache(ctx: ToolActionContext): Promise<ToolResponse> {
 				// addresses the write. A refused target is skipped and reported, never
 				// written (tool_propagate_component_data's per-row precedent).
 				const grant = await authorizeRowComponent(ctx.principal, row, tipo);
-				if (grant === null) {
-					refusedTargets.push(`${tipo}#${row.section_id}: not writable by the caller`);
+				if (typeof grant === 'string') {
+					refusedTargets.push(
+						`${row.section_tipo}/${tipo}#${row.section_id}: refused by the write door (${grant}) — nothing written`,
+					);
 					continue;
 				}
 				// EXTERNAL portals are RECOMPUTED, never re-saved (header SCOPE).
@@ -361,8 +373,9 @@ async function updateCache(ctx: ToolActionContext): Promise<ToolResponse> {
 					// an existing file is never re-encoded; image thumb always; envelope
 					// create-or-fix); then the LOCKED TRANSFORM re-scans the items as they
 					// stand under the row lock and writes them (files_info_persist.ts — the
-					// one media-key writer; per-key jsonb, NO Time Machine entry — files_info
-					// is a filesystem cache).
+					// media-key writer's unaudited REFRESH branch; per-key jsonb, NO Time
+					// Machine entry — a refresh is a filesystem cache, unlike an upload,
+					// which is an audited user edit, owner ruling 2026-12-06).
 					//
 					// NAMED EXEMPTION from the undo log (decision D4, WC
 					// bulk-revert-undo-log, addendum WC-2026-09-30-media-key-locked-transform):
@@ -462,6 +475,9 @@ async function updateCache(ctx: ToolActionContext): Promise<ToolResponse> {
 					// stored as a fabricated 00:00:00.000). A measurement, not a curated
 					// value (no read-modify-write); under this run's bulk id, so a revert
 					// restores the BEFORE value. No file on this server = nothing written.
+					// Measured and written UNDER the av component claim (B4-Q2), taken in
+					// rewriteDurationCompanion — called here, AFTER the row-lock transform,
+					// never inside it (lock order claim → row tx, as the ingest).
 					if (model === 'component_av') {
 						const durationErrors = await rewriteDurationCompanion({
 							componentTipo: tipo,
@@ -884,16 +900,18 @@ async function resaveUnderRowLock(
 }
 
 /**
- * The write door for ONE matched row's component (req 10): the grant, or null
- * when the door REFUSES it (perm.* / a target that is not a record address).
- * Any other failure is not a refusal and propagates — a broken database must
- * never read as "skipped".
+ * The write door for ONE matched row's component (req 10): the grant, or the
+ * refusal's CODE when the door refuses it (isRecordDoorRefusal: perm.*, or a
+ * target that is no address of that row — incl. step 4b, a component the
+ * row's section does not store, which a multi-section sqo meets on every row
+ * of the other section). Any other failure is not a refusal and propagates —
+ * a broken database must never read as "skipped".
  */
 async function authorizeRowComponent(
 	principal: Principal,
 	row: { section_tipo: string; section_id: number },
 	componentTipo: string,
-): Promise<RecordGrant | null> {
+): Promise<RecordGrant | string> {
 	try {
 		return await authorizeRecordAccess(
 			principal,
@@ -901,12 +919,7 @@ async function authorizeRowComponent(
 			{ mode: 'write', level: 2, sectionFloor: 1, door: 'tool_update_cache.update_cache' },
 		);
 	} catch (error) {
-		if (
-			isDedaloError(error) &&
-			(error.code.startsWith('perm.') || error.code === 'request.invalid')
-		) {
-			return null;
-		}
+		if (isRecordDoorRefusal(error)) return error.code;
 		throw error;
 	}
 }

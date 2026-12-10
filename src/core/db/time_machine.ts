@@ -205,9 +205,10 @@ export async function recordTimeMachine(entry: TimeMachineEntry, timestamp: stri
  * VISIBLE change history of one component on one SOURCE record, newest first
  * (the search_tm default ordering), narrowed to the record living at the
  * address now and to ordinary rows (`withTmHistory`) — never a dead
- * generation's snapshots or a hidden undo-log image. Ties on the
- * second-granular timestamp break by id (insertion order), so "newest first"
- * is total (the wiped_filter_projects reconcile walks it in order).
+ * generation's snapshots or a hidden undo-log image. "Newest" is INSERTION
+ * order (`id DESC`) alone — never the wall clock (RCX-195): the timestamp is a
+ * second-truncated local stamp a DST fold or clock step inverts, and the
+ * wiped_filter_projects reconcile walks this order to find the pre-wipe image.
  */
 export async function readTimeMachineHistory(
 	sourceSectionTipo: string,
@@ -225,7 +226,7 @@ export async function readTimeMachineHistory(
 				 AND matrix_time_machine.section_id = $2
 				 AND matrix_time_machine.tipo = $3`,
 			)}
-		 ORDER BY timestamp DESC, id DESC
+		 ORDER BY id DESC
 		 LIMIT $4`,
 		[sourceSectionTipo, sourceSectionId, componentTipo, limit],
 	)) as Record<string, unknown>[];
@@ -249,6 +250,32 @@ export async function addressHasTimeMachineHistory(
 			SELECT 1 FROM matrix_time_machine WHERE section_tipo = $1 AND section_id = $2
 		 ) AS present`,
 		[sectionTipo, sectionId],
+	)) as { present: boolean }[];
+	return rows[0]?.present === true;
+}
+
+/**
+ * Whether the slot `tipo` of a record has a Time Machine row stamped AT or
+ * AFTER `since` (any lang, any role) — i.e. somebody wrote it since then. The
+ * observer-obligation REPLAY asks it before re-running a `refresh_data` clear
+ * (observers.ts applyRefreshDataClear, RCD-24): a slot written since the
+ * original save (the curator's new value, or the original drain's own clear,
+ * whose row is stamped at that save's `now`) is not cleared again from a stale
+ * payload. A backfill row (stamped `now − BACKFILL_LEAD_MS`) never answers.
+ * One indexed EXISTS (matrix_time_machine_search_default_idx).
+ */
+export async function slotHasTimeMachineRowSince(
+	sectionTipo: string,
+	sectionId: number,
+	tipo: string,
+	since: Date,
+): Promise<boolean> {
+	const rows = (await sql.unsafe(
+		`SELECT EXISTS (
+			SELECT 1 FROM matrix_time_machine
+			 WHERE section_id = $1 AND section_tipo = $2 AND tipo = $3 AND "timestamp" >= $4::timestamp
+		 ) AS present`,
+		[sectionId, sectionTipo, tipo, dbTimestamp(since)],
 	)) as { present: boolean }[];
 	return rows[0]?.present === true;
 }

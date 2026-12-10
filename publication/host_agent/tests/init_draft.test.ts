@@ -6,7 +6,8 @@
  */
 import { describe, expect, test } from 'bun:test';
 import type { DraftCompletion, DraftDeclaration } from '../src/provision/init/draft';
-import { DEFAULTS, LAYOUTS, addressFamily, completeDraft, describeVhost, draftServesV1, fpmOptionId, homeCannotBeRoot, layoutDecisionFor, versionAtLeast, vhostSha8 } from '../src/provision/init/draft';
+import { DEFAULTS, LAYOUTS, addressFamily, completeDraft, describeVhost, draftServesV1, fpmOptionId, homeCannotBeRoot, homeOfVhost,
+  installedHome, layoutDecisionFor, versionAtLeast, vhostSha8, draftWorkProblem, draftDatabasesProblem, proposedEngineGroup } from '../src/provision/init/draft';
 import { DRAFT_APIS, DraftError, draftSchema, parseDraft } from '../src/provision/init/draft_schema';
 import type { HostFacts } from '../src/provision/init/types';
 import { DECLARATION_KEY_ORDER, canonicalDeclaration, parseDeclaration } from '../src/provision/schema';
@@ -51,8 +52,110 @@ describe('parseDraft (draft_schema.ts)', () => {
     expect(() => parseDraft({ ...draft(), site: { domain: DOMAIN, fpm: { flavor: 'suse', version: '8.2' } } }, 'd')).toThrow(DraftError);
   });
 
-  test("every draft key but 'layout' and 'apis' is a declaration key (built from schema.ts, never restated)", () => {
-    const keys = Object.keys(draftSchema.shape).filter(key => key !== 'layout' && key !== 'apis');
+  test("the draft-only work block (one machine): exact fields, absolute paths, a unix name; refused beside TLS", () => {
+    const work = { checkout: '/opt/dedalo/master_dedalo', user: 'dedalo', bun: '/opt/dedalo/.bun/bin/bun', private_dir: '/opt/dedalo/private' };
+    expect(parseDraft({ ...draft(), work }, 'd').work).toEqual(work);
+    const { private_dir: _p, ...noPrivate } = work;
+    expect(parseDraft({ ...draft(), work: noPrivate }, 'd').work).toEqual(noPrivate);
+    const issues = (raw: unknown): string[] => {
+      try {
+        parseDraft(raw, 'd');
+        return [];
+      } catch (error) {
+        return (error as DraftError).issues.map(issue => issue.path);
+      }
+    };
+    expect(issues({ ...draft(), work: { ...work, checkout: 'relative' } })).toEqual(['work.checkout']);
+    expect(issues({ ...draft(), work: { ...work, bun: '/opt/../bin/sh' } })).toEqual(['work.bun']);
+    expect(issues({ ...draft(), work: { ...work, user: 'Root User' } })).toEqual(['work.user']);
+    expect(issues({ ...draft(), work: { ...work, group: 'x' } })).toEqual(['work']);
+    expect(issues({ ...draft(), listen: { kind: 'tls', host: '10.0.0.2', port: 7443 }, work })).toContain('work');
+  });
+
+  test('draftWorkProblem (the panel asks it before writing the block) answers exactly what parseDraft accepts', () => {
+    const base = { checkout: '/opt/dedalo/master_dedalo', user: 'dedalo', bun: '/opt/dedalo/.bun/bin/bun', private_dir: '/opt/dedalo/private' };
+    const cases = [
+      base,
+      { ...base, checkout: '/srv/dédalo' },
+      { ...base, checkout: '/srv/my dedalo' },
+      { ...base, checkout: 'relative/path' },
+      { ...base, bun: '/opt/../bin/sh' },
+      { ...base, private_dir: '/x\ny' },
+      { ...base, user: 'john.doe' },
+      { ...base, user: 'Dedalo' },
+      { ...base, user: 'root' },
+      { ...base, user: '' },
+    ];
+    for (const work of cases) {
+      let accepted = true;
+      try {
+        parseDraft({ ...draft(), work }, 'd');
+      } catch {
+        accepted = false;
+      }
+      expect(draftWorkProblem(work) === null, JSON.stringify(work)).toBe(accepted);
+    }
+  });
+
+  test('databases: the NAMES of the databases the public APIs read — and nothing else (owner 2026-11-28: never an account, never a password)', () => {
+    const issues = (raw: unknown): string[] => {
+      try {
+        parseDraft(raw, 'd');
+        return [];
+      } catch (error) {
+        return (error as DraftError).issues.map(issue => issue.path);
+      }
+    };
+    const v1Draft = { ...draft(), apis: 'v1_and_v2' as const };
+    expect(parseDraft({ ...v1Draft, databases: { v2: ['web_museum', 'web_shop'], v1: 'web_museum' } }, 'd').databases).toEqual({ v2: ['web_museum', 'web_shop'], v1: 'web_museum' });
+    expect(parseDraft({ ...draft(), databases: { v2: ['web_museum'] } }, 'd').databases).toEqual({ v2: ['web_museum'] });
+    // Two machines carry it too (a kit's draft): the names belong to the publication, not to a machine.
+    expect(issues({ ...draft(), listen: { kind: 'tls', host: '10.0.0.2', port: 7443 }, databases: { v2: ['web_museum'] } })).toEqual([]);
+    // A credential beside the names is refused BY NAME: the block is strict.
+    for (const key of ['user', 'password', 'account', 'host']) {
+      expect(issues({ ...draft(), databases: { v2: ['web_museum'], [key]: 'x' } }), key).toEqual(['databases']);
+    }
+    expect(issues({ ...draft(), databases: {} })).toEqual(['databases']);
+    expect(issues({ ...draft(), databases: { v2: [] } })).toEqual(['databases.v2']);
+    expect(issues({ ...draft(), databases: { v2: ['web_museum', 'web_museum'] } })).toEqual(['databases.v2']);
+    expect(issues({ ...draft(), databases: { v2: ['web museum'] } })).toEqual(['databases.v2.0']);
+    expect(issues({ ...draft(), databases: { v2: ["web';--"] } })).toEqual(['databases.v2.0']);
+    expect(issues({ ...draft(), databases: { v2: 'web_museum' } })).toEqual(['databases.v2']);
+    expect(issues({ ...v1Draft, databases: { v1: 'web`x' } })).toEqual(['databases.v1']);
+    // v1's database on a draft that serves no v1.
+    expect(issues({ ...draft(), apis: 'v2_only', databases: { v2: ['web_museum'], v1: 'web_museum' } })).toEqual(['databases.v1']);
+  });
+
+  test('draftDatabasesProblem (the panel asks it before writing the block) answers exactly what parseDraft accepts', () => {
+    const cases: unknown[] = [
+      { v2: ['web_museum'] },
+      { v2: ['web_museum', 'web.shop-2@x'], v1: 'web_museum' },
+      { v1: 'web_museum' },
+      {},
+      { v2: [] },
+      { v2: ['a', 'a'] },
+      { v2: ['a b'] },
+      { v2: ['a$b'] },
+      { v2: [''] },
+      { v2: ['x'.repeat(81)] },
+      { v2: [7] },
+      { v2: 'a' },
+      { v2: ['a'], v1: 'b`c' },
+      { v2: ['a'], v1: 3 },
+    ];
+    for (const databases of cases) {
+      let accepted = true;
+      try {
+        parseDraft({ ...draft(), apis: 'v1_and_v2', databases }, 'd');
+      } catch {
+        accepted = false;
+      }
+      expect(draftDatabasesProblem(databases as never) === null, JSON.stringify(databases)).toBe(accepted);
+    }
+  });
+
+  test("every draft key but 'layout', 'apis', 'work', 'databases' and 'entity' is a declaration key (built from schema.ts, never restated)", () => {
+    const keys = Object.keys(draftSchema.shape).filter(key => !['layout', 'apis', 'work', 'databases', 'entity'].includes(key));
     expect(keys.sort()).toEqual(Object.keys(DECLARATION_KEY_ORDER).sort());
     expect(LAYOUTS).toEqual(['home', 'system']);
     expect(draftSchema.shape.layout.unwrap().options).toEqual([...LAYOUTS]);
@@ -192,6 +295,130 @@ describe('completeDraft: layout', () => {
 });
 
 /* ── completeDraft: what discovery fills ─────────────────────────────────────────────── */
+
+// C6 (Ubuntu 24.04 F7, Debian 13 F7, RHEL 10 F12): the panel left Site home empty (= /home/<domain>)
+// while the site's vhost, on the same server, served /home/www/vhosts/<domain>/httpdocs.
+describe("the site's home, when the draft names none, is READ from its vhost", () => {
+  const MUSEUM = '/home/www/vhosts/example.org';
+  const elsewhere = () => ({ ...debianHost(), web: { ...debianHost().web, vhosts: [vhost({ documentRoot: `${MUSEUM}/httpdocs` })] } });
+
+  test('homeOfVhost: the directory that holds the DocumentRoot; never a directory that holds other sites; null when it is the default anyway', () => {
+    expect(homeOfVhost('example.org', { documentRoot: `${MUSEUM}/httpdocs` })).toBe(MUSEUM);
+    expect(homeOfVhost('example.org', { documentRoot: `${MUSEUM}/httpdocs/` })).toBe(MUSEUM);
+    expect(homeOfVhost('example.org', { documentRoot: '/home/example.org/public_html' })).toBeNull();
+    for (const shared of ['/var/www/html', '/var/www/example.org', '/srv/site', '/home/site', '/htdocs', 'relative/root', '/a/../etc/x']) {
+      expect(homeOfVhost('example.org', { documentRoot: shared }), shared).toBeNull();
+    }
+    // Review 2c8d3d9bb9 F1: a home nobody typed must be positively a site's own directory — never a
+    // system tree (the stock DocumentRoots of nginx and httpd, anything under /usr, /etc, /opt, /var
+    // outside /var/www, /root, /tmp…), never a directory known to hold many sites.
+    for (const system of [
+      '/usr/share/nginx/html',
+      '/usr/local/apache2/htdocs',
+      '/usr/share/httpd/noindex',
+      '/srv/www/htdocs',
+      '/srv/http/site',
+      '/etc/site/www',
+      '/root/site/www',
+      '/tmp/site/www',
+      '/usr/site',
+      '/var/lib/site/www',
+      '/var/site',
+      '/opt/site/www',
+      '/boot/x/y',
+      '/proc/1/root',
+      '/sys/x/y',
+      '/dev/shm/www',
+      '/var/www/vhosts/example.org',
+      '/home/www/example.org',
+      '/mnt/data/site/www',
+    ]) {
+      expect(homeOfVhost('example.org', { documentRoot: system }), system).toBeNull();
+    }
+    // ...and the trees where sites are kept, one directory each, are read.
+    expect(homeOfVhost('example.org', { documentRoot: '/srv/museum/www' })).toBe('/srv/museum');
+    expect(homeOfVhost('example.org', { documentRoot: '/var/www/example.org/public' })).toBe('/var/www/example.org');
+    expect(homeOfVhost('example.org', { documentRoot: '/var/www/vhosts/example.org/httpdocs' })).toBe('/var/www/vhosts/example.org');
+    // Another site served from the same directory: it is not this site's alone.
+    const others = [
+      { serverName: 'example.org', documentRoot: '/srv/museum/www' },
+      { serverName: 'other.example', documentRoot: '/srv/museum/other' },
+    ];
+    expect(homeOfVhost('example.org', { documentRoot: '/srv/museum/www' }, others)).toBeNull();
+    expect(homeOfVhost('example.org', { documentRoot: '/srv/museum/www' }, others.slice(0, 1))).toBe('/srv/museum');
+    expect(homeOfVhost('example.org', { documentRoot: null })).toBeNull();
+    expect(homeOfVhost('example.org', null)).toBeNull();
+  });
+
+  test('no site.home in the draft: the declaration, the layout and every path follow the vhost — nothing is asked', () => {
+    const completion = completeDraft(draft(), elsewhere());
+    expect(completion.homeFromVhost).toBe(true);
+    expect(completion.declaration?.site?.home).toBe(MUSEUM);
+    expect(completion.layout?.site?.home).toBe(MUSEUM);
+    expect(completion.layout?.agentDir).toBe(`${MUSEUM}/host_agent`);
+  });
+
+  test("a home the draft names stands, whatever the vhost says; the default stands when the vhost says nothing of a home", () => {
+    const named = completeDraft(draft({ site: { domain: 'example.org', home: '/home/example.org' } }), elsewhere());
+    expect([named.homeFromVhost, named.declaration?.site?.home]).toEqual([false, '/home/example.org']);
+    const stock = completeDraft(draft(), { ...debianHost(), web: { ...debianHost().web, vhosts: [vhost({ documentRoot: '/var/www/html' })] } });
+    expect([stock.homeFromVhost, stock.declaration?.site?.home, stock.layout?.site?.home]).toEqual([false, undefined, '/home/example.org']);
+  });
+});
+
+// Review 2c8d3d9bb9 F1: "read, not asked" re-laid an installed host. A host installed at
+// /home/<domain> (its declaration names no home) whose vhost serves from elsewhere got its state
+// root, agent directory and Bun moved under the vhost's directory by the next run, unasked.
+describe("a re-run never moves an installed site: the existing declaration's home always wins", () => {
+  const MUSEUM = '/home/www/vhosts/example.org';
+  const elsewhere = () => ({ ...debianHost(), web: { ...debianHost().web, vhosts: [vhost({ documentRoot: `${MUSEUM}/httpdocs` })] } });
+  const paths = (completion: ReturnType<typeof completeDraft>) => [completion.layout?.site?.home, completion.declaration?.state_root, completion.layout?.agentDir, completion.layout?.bunBin];
+
+  test('installed at the default, the vhost serves elsewhere: the declaration as draft (a plain re-run) keeps every path', () => {
+    const installed = valid(completeDraft(draft(), debianHost())).declaration;
+    expect(installed.site?.home).toBeUndefined();
+    expect(installedHome(installed)).toBe('/home/example.org');
+    const first = completeDraft(installed, debianHost(), { existing: installed });
+    const rerun = completeDraft(installed, elsewhere(), { existing: installed });
+    expect(rerun.homeFromVhost).toBe(false);
+    expect(rerun.declaration?.site?.home).toBeUndefined();
+    expect(paths(rerun)).toEqual(paths(first));
+    expect(paths(rerun)).toEqual(['/home/example.org', '/home/example.org/dedalo', '/home/example.org/host_agent', '/home/example.org/.bun/bin/bun']);
+    expect(rerun.declaration).toEqual(first.declaration);
+  });
+
+  test('the same with a separate --draft that names no home (the panel\'s): still the installed home', () => {
+    const installed = valid(completeDraft(draft(), debianHost())).declaration;
+    const rerun = completeDraft(draft(), elsewhere(), { existing: installed });
+    expect([rerun.homeFromVhost, rerun.layout?.site?.home]).toEqual([false, '/home/example.org']);
+  });
+
+  test('installed at the home read from its vhost on the FIRST run: a later draft that names none keeps it, whatever the vhost says now', () => {
+    const installed = valid(completeDraft(draft(), elsewhere())).declaration;
+    expect(installed.site?.home).toBe(MUSEUM);
+    const moved = { ...debianHost(), web: { ...debianHost().web, vhosts: [vhost({ documentRoot: '/srv/new_place/www' })] } };
+    for (const facts of [elsewhere(), debianHost(), moved]) {
+      const rerun = completeDraft(draft(), facts, { existing: installed });
+      expect([rerun.homeFromVhost, rerun.declaration?.site?.home, rerun.layout?.site?.home]).toEqual([false, MUSEUM, MUSEUM]);
+    }
+  });
+
+  test('a home the draft names still stands over the existing one (the operator typed it); a first install still reads the vhost', () => {
+    const installed = valid(completeDraft(draft(), debianHost())).declaration;
+    const named = completeDraft(draft({ site: { domain: 'example.org', home: '/srv/museum' } }), elsewhere(), { existing: installed });
+    expect(named.declaration?.site?.home).toBe('/srv/museum');
+    expect(completeDraft(draft(), elsewhere()).homeFromVhost).toBe(true);
+    expect(installedHome(null)).toBeNull();
+  });
+
+  test("a first install whose vhost serves from a system tree: the default stands and no home question is asked", () => {
+    for (const root of ['/usr/share/nginx/html', '/usr/local/apache2/htdocs', '/srv/www/htdocs', '/opt/site/www']) {
+      const completion = completeDraft(draft(), { ...debianHost(), web: { ...debianHost().web, vhosts: [vhost({ documentRoot: root })] } });
+      expect([completion.homeFromVhost, completion.declaration?.site?.home, completion.layout?.site?.home], root).toEqual([false, undefined, '/home/example.org']);
+      expect(completion.decisions.map(row => row.id).filter(id => /home/.test(id)), root).toEqual([]);
+    }
+  });
+});
 
 describe('completeDraft: fields', () => {
   test('Debian: the S5 FPM row, the derived web user, accounts proposed per instance, a source per field', () => {
@@ -437,12 +664,32 @@ describe('completeDraft: fields', () => {
   test('engine group: from the one work unit; several units ask; none under unix is unfilled and blocking; tls needs none', () => {
     const two = completeDraft(draft(), { ...debianHost(), work: [workUnit(), workUnit({ unit: 'dedalo-ts@museum', group: 'museum' })] });
     expect(decision(two, 'declaration.work_unit')?.options.map(option => option.id)).toEqual(['dedalo-ts', 'dedalo-ts_museum']);
-    expect(valid(completeDraft(draft(), { ...debianHost(), work: [workUnit(), workUnit({ unit: 'dedalo-ts@museum', group: 'museum' })] }, { answers: answers({ 'declaration.work_unit': 'dedalo-ts_museum' }) })).declaration.engine_group).toBe('museum');
+    // The chosen unit's account: `museum` is not a group here, so it gets a group of its own.
+    expect(valid(completeDraft(draft(), { ...debianHost(), work: [workUnit(), workUnit({ unit: 'dedalo-ts@museum', group: 'museum' })] }, { answers: answers({ 'declaration.work_unit': 'dedalo-ts_museum' }) })).declaration.engine_group).toBe('dedalo_pubagent');
     const none = completeDraft(draft(), { ...debianHost(), work: [] });
     expect(none.unfilled.map(row => row.field)).toEqual(['engine_group']);
     expect(decision(none, 'declaration.work_unit')?.blocking).toBe(true);
     const tls = completeDraft(draft({ listen: { kind: 'tls', host: '10.8.0.2', port: 7443 } }), { ...debianHost(), work: [] });
     expect(valid(tls).declaration.engine_group).toBeUndefined();
+  });
+
+  test("the socket group init proposes (owner decision 2026-11-29): the work system's group only when its account holds it ALONE, else a group of its own", () => {
+    const host = debianHost();
+    // dedalo's primary group holds dedalo alone here: it is kept.
+    expect(proposedEngineGroup(workUnit(), host.accounts)).toMatchObject({ group: 'dedalo' });
+    expect(valid(completeDraft(draft({ engine_group: undefined }), host)).declaration.engine_group).toBe('dedalo');
+    // Measured, Debian 13: the work system's installer put www-data in the account's own group.
+    const shared = { ...host.accounts, groups: host.accounts.groups.map(row => (row.name === 'dedalo' ? { ...row, members: ['www-data'] } : row)) };
+    expect(proposedEngineGroup(workUnit(), shared)).toEqual({ group: 'dedalo_pubagent', source: 'a group of its own for dedalo, the account that runs Dédalo (init creates it)' });
+    const completed = completeDraft(draft({ engine_group: undefined }), { ...host, accounts: shared });
+    expect(valid(completed).declaration.engine_group).toBe('dedalo_pubagent');
+    // An upgraded host: the account's primary group IS www-data.
+    expect(proposedEngineGroup(workUnit({ group: 'www-data' }), host.accounts)?.group).toBe('dedalo_pubagent');
+    // The draft's own name is never replaced.
+    expect(valid(completeDraft(draft({ engine_group: 'dedalo' }), { ...host, accounts: shared })).declaration.engine_group).toBe('dedalo');
+    // No name to build one from: nothing proposed (the field stays unfilled).
+    expect(proposedEngineGroup(workUnit({ user: 'root', group: 'root' }), { users: host.accounts.users, groups: [{ name: 'root', gid: 0, members: ['x'] }] })).toBeNull();
+    expect(proposedEngineGroup(workUnit({ user: '', group: '' }), host.accounts)).toBeNull();
   });
 
   test('systemd: one profile — the declaration carries no floor whatever the host runs (host.systemd judges it)', () => {

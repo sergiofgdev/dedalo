@@ -236,7 +236,7 @@ page.prototype.scroll_component_into_view = function(component) {
 *
 * Also mounts the slow-server cue (request_activity_indicator.js), which
 * subscribes to 'request_activity' itself.
-*   'quit'                 → calls delete_cache to clear local storage
+*   'quit'                 → calls delete_cache({ logout: true }): also purges the assistant threads
 *   'change_lang'          → calls delete_cache so stale translations are dropped
 *   'api_error'            → hands the ApiError to the policy (relogin, no-access, toast)
 *   'api_notices'          → hands a SUCCESS envelope's notices[] to the same policy
@@ -494,7 +494,7 @@ page.prototype.init = async function(options) {
 
 		// event quit
 			const quit_handler = () => {
-				self.delete_cache()
+				self.delete_cache({ logout: true })
 			}
 			self.events_tokens.push(
 				event_manager.subscribe('quit', quit_handler)
@@ -1462,8 +1462,11 @@ page.prototype.add_events = function() {
 							return
 						}
 					}
-					// active component case
-					if (page_globals.component_active && page_globals.component_active.mode!=='search') {
+					// active component case. A stale one (destroyed, or its node removed,
+				// e.g. a closed tree term editor) must not swallow Enter
+					const component_active = page_globals.component_active
+					if (component_active && component_active.mode!=='search'
+						&& component_active.status!=='destroyed' && component_active.node?.isConnected!==false) {
 						// stop here if a component is active
 						return
 					}
@@ -1596,9 +1599,12 @@ export const instantiate_page_element = async function(self, source) {
 				instance_options.view = view
 			}
 
-		// properties
+		// properties. A page element's are its CONTEXT's (start / navigation
+		// source): the instance reads them, but never sends them back as declared
+		// properties (common.js declared_properties_of).
 			if (properties) {
-				instance_options.properties = properties
+				instance_options.properties					= properties
+				instance_options.properties_from_context	= true
 			}
 
 		// url_vars session_key
@@ -1798,9 +1804,32 @@ const dd_garbage_collector = function () {
 * Clearing on language change is essential so that stale translated labels are not
 * served from the local cache after the language switch.
 *
+* @param {object} [options]
+* @param {boolean} [options.logout] - true from `quit` only: also purges the
+*   assistant threads, synchronously, before the first await
 * @returns {Promise<void>}
 */
-page.prototype.delete_cache = async function () {
+page.prototype.delete_cache = async function (options = {}) {
+
+	// The AI assistant's conversation threads (RCX-036): prompts and model
+	// answers quoting record content, kept in localStorage. LOGOUT ONLY (a
+	// language change keeps them: same user, same browser), and FIRST,
+	// synchronously, before any await — the logout navigation does not wait for
+	// the IndexedDB deletes below. Every version of the key goes: the next user
+	// of this browser must not see them, not even from DevTools on the login page.
+	if (options.logout === true) {
+		try {
+			const storage = window.localStorage
+			const doomed = []
+			for (let i = 0; i < storage.length; i++) {
+				const key = storage.key(i)
+				if (key && key.startsWith('dedalo_assistant_threads_')) doomed.push(key)
+			}
+			for (const key of doomed) storage.removeItem(key)
+		} catch (error) {
+			// no storage — nothing to purge
+		}
+	}
 
 	// Get all local DB data
 	await data_manager.delete_local_db_data_by_prefix('data', 'page_cache_')

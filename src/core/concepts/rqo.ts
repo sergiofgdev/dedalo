@@ -334,6 +334,20 @@ export const rqoSchema = z
 			.regex(/^[A-Za-z0-9_-]{16,128}$/)
 			.optional(),
 		/**
+		 * The ledger GENERATION a RESEND is fenced to (RCX-035). The idempotency
+		 * ledger is in-memory and dies with the process, so a resend reaching a
+		 * NEW process would execute again. The client stamps it on every resend
+		 * (attempt 1 never), dispatch refuses only a key the ledger does not hold.
+		 * The law — snapshot at send, null = unfenced, held key answered — lives in
+		 * WC-2026-12-06-client-unknown-outcome-replay. Excluded from the request
+		 * fingerprint, like the key.
+		 */
+		idempotency_generation: z
+			.string()
+			.max(64)
+			.regex(/^[A-Za-z0-9-]+$/)
+			.optional(),
+		/**
 		 * INERT, AND MECHANICALLY HELD INERT — a retired PHP fossil, not a feature.
 		 *
 		 * In PHP this gated `session_write_close()` before long queries: a

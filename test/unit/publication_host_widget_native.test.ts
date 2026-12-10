@@ -26,9 +26,13 @@
  * updateRegistry/validateRegistry in a marker scratch dir. No network, no mock.module.
  */
 
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { PROBLEM_LINE_MAX } from '../../publication/host_agent/src/media/probe.ts';
+import { DEFAULT_API_PATHS } from '../../publication/host_agent/src/provision/layout.ts';
+import { publicApiUrls } from '../../publication/host_agent/src/provision/public_urls.ts';
+import { publicationApiDocs } from '../../src/core/area_maintenance/widgets/publication_api.ts';
 import {
 	FIRST_USE_NEXT,
 	loadDefaultSetupDeps,
@@ -57,6 +61,7 @@ import type {
 import {
 	HOST_CHECK_IDS,
 	type HostStatusInput,
+	PROBE_NOT_SET_UP,
 	buildHostPanelRow as realBuildHostPanelRow,
 	registryInvalidCheck,
 	statusOutcomeFromError,
@@ -96,6 +101,7 @@ const ACTIONS = [
 	'push_apis', // phase 4 (publication_host_push_apis_widget.test.ts gates its behaviour)
 	'reconcile_media_copy', // phase 5 (publication_host_media_copy_widget_native.test.ts too)
 	'probe_public', // phase 6 (publication_host_probe_native.test.ts gates it against the real stores)
+	'propose_probe', // C8 F6 (publication_host_probe_native.test.ts gates the look itself)
 	// "New publication host" (publication_host_setup_native.test.ts gates their behaviour)
 	'propose_draft',
 	'save_draft',
@@ -116,6 +122,7 @@ const ROOT_ROW_KEYS = [
 	'nginx_map',
 	'pairing_proved',
 	'probe',
+	'public_api',
 	'public_probe',
 	'public_url',
 	'qualities',
@@ -131,6 +138,7 @@ const ADMIN_ROW_KEYS = [
 	'name',
 	'nginx_map',
 	'pairing_proved',
+	'public_api',
 	'public_probe',
 	'public_url',
 	'rules',
@@ -160,6 +168,9 @@ function mediaProbe(over: Partial<MediaProbe> = {}): MediaProbe {
 		read_only: true,
 		pub_readable: true,
 		web_traversable: true,
+		web_account: 'www-data',
+		publication_dir: true,
+		own_filesystem: true,
 		pub_markers: 3,
 		problems: [],
 		...over,
@@ -300,6 +311,7 @@ function harness(
 			configured.map((q) => q.replace(/^\/+|\/+$/g, '')).filter((q) => !q.endsWith('/original')),
 		engineVersion: () => '7.0.0',
 		bunPin: () => '1.4.2',
+		workMarkerStore: async () => ({ present: true, markers: 3 }),
 		loadPanelRuntime: async () => ({ runtime: {}, runtime_invalid: null }),
 		buildApiLockstepPanel,
 		reconcilePublicationApis: async () => {
@@ -319,6 +331,11 @@ function harness(
 			calls.push(`probeAfterRulesApplied:${name}`);
 			return { ...PROBED };
 		},
+		proposeProbePaths: async (host) => {
+			calls.push(`proposeProbePaths:${host.name}`);
+			return { published: null, unpublished: null, examined: 0, capped: false };
+		},
+		publicApiDocs: (registry) => publicationApiDocs(registry, []),
 		...over,
 	};
 	const module = createPublicationHostsWidget(async () => {
@@ -468,8 +485,62 @@ describe('get_value (panel)', () => {
 		expect(h.rowInputs[0]?.expected).toEqual(EXPECTED_OUTCOME);
 		expect(h.rowInputs[0]?.engineVersion).toBe('7.0.0');
 		expect(h.rowInputs[0]?.bunPin).toBe('1.4.2');
+		// the work system's own marker store reaches the row builder as read (review febefad040 F3)
+		expect(h.rowInputs[0]?.workStore).toEqual({ present: true, markers: 3 });
 		// the Task 1 outcome reaches Task 6 UNCHANGED (refused included)
 		expect(h.rowInputs[0]?.secrets).toEqual(PRESENT);
+	});
+
+	// Review febefad040 F3: the work system's own marker store is what a shared host must be seeing.
+	test('the work marker store is read ONCE per panel and decides the Media mount of a shared host that sees no marker', async () => {
+		let reads = 0;
+		const empty = () =>
+			agentStatus({
+				media: mediaProbe({ pub_markers: 0, publication_dir: false, own_filesystem: false }),
+			});
+		const published = harness([record('pub_a'), record('pub_b')], {
+			hostStatus: async () => empty(),
+			workMarkerStore: async () => {
+				reads += 1;
+				return { present: true, markers: 12 };
+			},
+		});
+		const blocked = rows(await panel(published));
+		expect(reads).toBe(1);
+		expect(blocked.map((row) => checkOf(row, 'media_mount'))).toEqual([
+			{ id: 'media_mount', state: 'blocked', detail: 'no_markers_of_12:root_not_a_mount' },
+			{ id: 'media_mount', state: 'blocked', detail: 'no_markers_of_12:root_not_a_mount' },
+		]);
+		const nothing = harness([record('pub_a')], {
+			hostStatus: async () => empty(),
+			workMarkerStore: async () => ({ present: false, markers: 0 }),
+		});
+		expect(checkOf(rows(await panel(nothing))[0] ?? {}, 'media_mount')).toEqual({
+			id: 'media_mount',
+			state: 'ok',
+			detail: 'nothing_published_yet',
+		});
+	});
+
+	test('a work marker store that cannot be read never blanks the panel: the row is served, and "nothing published" is UNKNOWN', async () => {
+		const errors = spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			const h = harness([record('pub_a')], {
+				hostStatus: async () => agentStatus({ media: mediaProbe({ pub_markers: 0 }) }),
+				workMarkerStore: async () => {
+					throw new Error('EIO');
+				},
+			});
+			const [row] = rows(await panel(h));
+			expect(checkOf(row ?? {}, 'media_mount')).toEqual({
+				id: 'media_mount',
+				state: 'unknown',
+				detail: 'work_store_unreadable',
+			});
+			expect(errors).toHaveBeenCalledTimes(1);
+		} finally {
+			errors.mockRestore();
+		}
 	});
 
 	test('a pairing mismatch: the code reaches Task 6, no expectation computed, no agent fact', async () => {
@@ -488,6 +559,56 @@ describe('get_value (panel)', () => {
 		expect(row?.pairing_proved).toBe(false);
 		expect(row?.rules).toEqual({ expected: null, reported: null });
 		expect(row?.apis).toEqual(NO_APIS);
+	});
+
+	// C6 (Ubuntu 24.04 F2): Dédalo restarted from the same tmux shell kept its old groups; the
+	// panel said `publication_host.unreachable` and nothing else.
+	test('C6: an unreachable agent on this machine — the engine reads its OWN groups and the row carries the cause', async () => {
+		const SOCKET = '/run/dedalo_publication_host/pub_a/agent.sock';
+		const unreachable = async () => {
+			throw new DedaloError('publication_host.unreachable');
+		};
+		const lacking = {
+			dirFacts: async () => ({ uid: 901, gid: 984, mode: 0o750 }),
+			readText: async (path: string) =>
+				path === '/proc/self/status'
+					? 'Gid:\t1000\t1000\t1000\t1000\nGroups:\t27 1000 \n'
+					: 'dedalo_pubagent:x:984:dedalo\n',
+			euid: () => 1000,
+		};
+		const h = harness([record('pub_a', { address: { kind: 'unix', socket: SOCKET } })], {
+			hostStatus: unreachable,
+			engineGroupPorts: lacking,
+		});
+		await panel(h);
+		expect(h.rowInputs[0]?.status).toEqual({
+			ok: false,
+			code: 'publication_host.unreachable',
+			cause:
+				"this running Dédalo is not in the group dedalo_pubagent (gid 984) that may open the agent's socket: it was started before its account joined that group. Restart Dédalo from its service, or from a NEW login (a shell or tmux session opened earlier keeps the old groups)",
+		});
+		// The process holds the group: the cause is elsewhere, nothing is claimed.
+		const held = harness([record('pub_a', { address: { kind: 'unix', socket: SOCKET } })], {
+			hostStatus: unreachable,
+			engineGroupPorts: {
+				...lacking,
+				readText: async () => 'Gid:\t1000\t1000\t1000\t1000\nGroups:\t984 1000 \n',
+			},
+		});
+		await panel(held);
+		expect(held.rowInputs[0]?.status).toEqual({ ok: false, code: 'publication_host.unreachable' });
+		// A TLS host is another machine: this process's groups say nothing about it. Another code: left as it is.
+		const tls = harness([record('pub_a')], { hostStatus: unreachable, engineGroupPorts: lacking });
+		await panel(tls);
+		expect(tls.rowInputs[0]?.status).toEqual({ ok: false, code: 'publication_host.unreachable' });
+		const timeout = harness([record('pub_a', { address: { kind: 'unix', socket: SOCKET } })], {
+			hostStatus: async () => {
+				throw new DedaloError('publication_host.timeout');
+			},
+			engineGroupPorts: lacking,
+		});
+		await panel(timeout);
+		expect(timeout.rowInputs[0]?.status).toEqual({ ok: false, code: 'publication_host.timeout' });
 	});
 
 	test('a status body naming another fingerprint is NOT rendered as this host (Task 6 trust check)', async () => {
@@ -519,6 +640,35 @@ describe('get_value (panel)', () => {
 			state: 'ok',
 			detail: 'not_applicable',
 		});
+	});
+
+	test("every row carries init's whole public address list (any admin); none without a public_url; a failing builder never blanks the panel", async () => {
+		const h = harness([record('pub_a'), record('pub_b', { public_url: null })]);
+		for (const principal of [ROOT, ADMIN]) {
+			const [a, b] = rows(await panel(h, principal));
+			const panelOf = (
+				a as { public_api: { urls: { id: string; url: string }[]; paths_from: string } }
+			).public_api;
+			expect(panelOf.paths_from).toBe('default');
+			expect(panelOf.urls.map((entry) => entry.url)).toEqual(
+				publicApiUrls('https://www.museum.test', { v2: DEFAULT_API_PATHS.v2, v1: null }).map(
+					(entry) => entry.url,
+				),
+			);
+			expect(panelOf.urls.find((entry) => entry.id === 'v2.swagger.css')).toMatchObject({
+				loaded_by: 'v2.swagger',
+				kind: 'css',
+			});
+			expect((b as { public_api: unknown }).public_api).toBeNull();
+		}
+		const broken = harness([record('pub_a')], {
+			publicApiDocs: () => {
+				throw new Error('engine bug');
+			},
+		});
+		const [row] = rows(await panel(broken));
+		expect((row as { public_api: unknown }).public_api).toBeNull();
+		expect((row as { name: string }).name).toBe('pub_a');
 	});
 
 	test('a non-root global admin: readable, but no address, no private path, no edit fields', async () => {
@@ -1159,6 +1309,25 @@ describe('probe and rollback_api', () => {
 		}
 	});
 
+	// C10: the web account is agent text — only a POSIX account name passes, anything else is 'malformed'.
+	test('probe carries web_account only as an account name: hostile text is malformed, null stays null', async () => {
+		const cases: [string | null, string | null][] = [
+			['www-data', 'www-data'],
+			['apache', 'apache'],
+			[null, null],
+			['www-data\n[publication_hosts] FORGED', 'malformed'],
+			['<img src=x>', 'malformed'],
+			['x'.repeat(40), 'malformed'],
+		];
+		for (const [web_account, expected] of cases) {
+			const h = harness([record('pub_a')], {
+				hostMediaProbe: async () => mediaProbe({ web_account }),
+			});
+			const response = await run(h, 'probe', { name: 'pub_a' });
+			expect((response.data as { probe: MediaProbe }).probe.web_account).toBe(expected);
+		}
+	});
+
 	test('probe output is BOUNDED: known fields only, problems capped in count and length, printable only, a bad root is malformed', async () => {
 		const hostile = {
 			...mediaProbe({
@@ -1176,6 +1345,8 @@ describe('probe and rollback_api', () => {
 		expect(Object.keys(probe).sort()).toEqual(
 			[
 				'mode',
+				'own_filesystem',
+				'publication_dir',
 				'pub_markers',
 				'pub_readable',
 				'present',
@@ -1183,6 +1354,7 @@ describe('probe and rollback_api', () => {
 				'read_only',
 				'root',
 				'web_traversable',
+				'web_account',
 			].sort(),
 		);
 		expect(probe.root).toBe('malformed');
@@ -1194,6 +1366,12 @@ describe('probe and rollback_api', () => {
 			expect(/[\p{Cc}\p{Cf}]/u.test(line)).toBe(false);
 		}
 		expect(response.msg).toBe("Media probe on 'pub_a' found 40 problem(s).");
+	});
+
+	// review4 #3: the agent writes its refusal line to fit the panel's cut (command first, whole):
+	// the two caps are one number, or a line the agent measured as fitting is cut anyway.
+	test("the agent's PROBLEM_LINE_MAX is the panel's PROBE_TEXT_MAX", () => {
+		expect(PROBLEM_LINE_MAX).toBe(PROBE_TEXT_MAX);
 	});
 
 	test('rollback_api: api validated before any load; the swap is reported', async () => {
@@ -1294,9 +1472,40 @@ describe('set_host_fields', () => {
 			'http://intranet.museum.test:8080',
 		);
 		expect(normalizePublicUrl(null)).toBeNull();
+		// C6 S1 F10 (C5 F5 again): what a person types is read as what they mean — with or
+		// without a scheme, and a scheme typed after the form's proposed `https://` is not doubled.
+		expect(normalizePublicUrl('www.museum.test')).toBe('https://www.museum.test');
+		expect(normalizePublicUrl('  www.museum.test:8443/ ')).toBe('https://www.museum.test:8443');
+		expect(normalizePublicUrl('https://https://www.museum.test')).toBe('https://www.museum.test');
+		expect(normalizePublicUrl('https://https://https://www.museum.test/')).toBe(
+			'https://www.museum.test',
+		);
+		expect(normalizePublicUrl('https://http://intranet.museum.test')).toBe(
+			'http://intranet.museum.test',
+		);
+		expect(normalizePublicUrl('HTTPS://WWW.Museum.test')).toBe('https://www.museum.test');
+		// Another scheme is refused BY NAME (never rewritten into https), also behind the proposed one.
+		for (const [typed, scheme] of [
+			['ftp://www.museum.test', 'ftp'],
+			['https://ftp://www.museum.test', 'ftp'],
+			['file:///etc/passwd', 'file'],
+		] as const) {
+			let refused: unknown = null;
+			try {
+				normalizePublicUrl(typed);
+			} catch (error) {
+				refused = error;
+			}
+			expect(refused, typed).toBeInstanceOf(DedaloError);
+			expect((refused as DedaloError).publicMessage, typed).toContain(
+				`public_url uses the scheme '${scheme}'`,
+			);
+		}
 		for (const bad of [
 			'ftp://www.museum.test',
-			'www.museum.test',
+			'javascript:alert(1)',
+			'',
+			'https://',
 			'http://www.museum.test/site',
 			'http://u:pw@www.museum.test',
 			'https://www.museum.test/site',
@@ -1453,6 +1662,7 @@ describe('New publication host on the panel: one machine first, then First use',
 		root: '/home/ded_1/dedalo',
 		bun: '/opt/dedalo/bun/1.4.4/bun',
 		user: 'ded_1',
+		privateDir: '/home/ded_1/private',
 		agentDeps: true,
 	};
 	const oneMachine = (instance: string): PanelDraft => ({
@@ -1550,6 +1760,7 @@ describe('New publication host on the panel: one machine first, then First use',
 				h.calls.push('reconcilePublicationApis');
 				return {
 					release: '7.0.1_abcdef0',
+					kind: 'verified',
 					refused: null,
 					hosts: [
 						{
@@ -1586,6 +1797,84 @@ describe('New publication host on the panel: one machine first, then First use',
 			);
 			expect(fresh.loads()).toBe(0);
 		}
+	});
+
+	// C7/C8, every OS: First use on a fresh host ended "Warning. '<host>': probe paths are not set".
+	test('probe_public on a host with no probe files is NOT a warning: "Not set up", the explanation, and set_up:false for First use', async () => {
+		const h = harness([record('pub_a')], {
+			probePublicGate: async () => ({
+				state: 'unknown' as const,
+				at: '2026-10-03T12:00:00.000Z',
+				published_status: null,
+				unpublished_status: null,
+				detail: PROBE_NOT_SET_UP,
+			}),
+		});
+		const unset = await run(h, 'probe_public', { name: 'pub_a' });
+		expect(unset.msg).toStartWith("Not set up. 'pub_a': ");
+		expect(unset.msg).not.toContain('Warning');
+		expect(unset.msg).toContain('optional');
+		expect(unset.extend).toEqual({ set_up: false });
+		// MUTATION: any OTHER unknown stays a warning, and a proven gate is set up
+		const other = harness([record('pub_a')], {
+			probePublicGate: async () => ({
+				...PROBED,
+				state: 'unknown' as const,
+				detail: 'the public URL is not set',
+			}),
+		});
+		const warned = await run(other, 'probe_public', { name: 'pub_a' });
+		expect(warned.msg).toStartWith("Warning. 'pub_a': the public URL is not set");
+		expect(warned.extend).toEqual({ set_up: true });
+		expect(
+			(await run(harness([record('pub_a')]), 'probe_public', { name: 'pub_a' })).extend,
+		).toEqual({
+			set_up: true,
+		});
+	});
+
+	test('propose_probe: root only, a registered host only, the proposal as data and a sentence per case; nothing stored, nothing dialled', async () => {
+		const found = (published: string | null, unpublished: string | null, capped = false) =>
+			harness([record('pub_a')], {
+				proposeProbePaths: async () => ({ published, unpublished, examined: 7, capped }),
+			});
+		const both = found('image/1.5MB/0/a_test3_1.jpg', 'image/1.5MB/0/a_test3_2.jpg');
+		const answer = await run(both, 'propose_probe', { name: 'pub_a' });
+		expect(answer.data).toEqual({
+			host: 'pub_a',
+			published: 'image/1.5MB/0/a_test3_1.jpg',
+			unpublished: 'image/1.5MB/0/a_test3_2.jpg',
+			examined: 7,
+			capped: false,
+		});
+		expect(answer.msg).toStartWith(
+			"OK. 'pub_a': proposed a published file (image/1.5MB/0/a_test3_1.jpg)",
+		);
+		expect(answer.msg).toContain('Nothing is stored until you save');
+		expect(both.registry().hosts[0]?.probe).toEqual(record('pub_a').probe);
+		expect(both.calls).toEqual(['loadRegistry']);
+		// the fresh host: nothing published — said, with what to do
+		const fresh = await run(found(null, 'image/1.5MB/0/a_test3_2.jpg'), 'propose_probe', {
+			name: 'pub_a',
+		});
+		expect(fresh.msg).toStartWith("Partly. 'pub_a': no file of a PUBLISHED record was found");
+		expect(fresh.msg).toContain('publish a record that has media');
+		const allPublished = await run(
+			found('image/1.5MB/0/a_test3_1.jpg', null, true),
+			'propose_probe',
+			{ name: 'pub_a' },
+		);
+		expect(allPublished.msg).toContain('no file of an UNPUBLISHED record was found');
+		expect(allPublished.msg).toContain('the look stops there');
+		const none = await run(found(null, null), 'propose_probe', { name: 'pub_a' });
+		expect(none.msg).toStartWith("Nothing to propose for 'pub_a'");
+		// refusals
+		expect(await codeOf(run(found(null, null), 'propose_probe', { name: 'pub_z' }))).toBe(
+			'maintenance.action_refused',
+		);
+		const admin = harness([record('pub_a')]);
+		expect(await codeOf(run(admin, 'propose_probe', { name: 'pub_a' }, ADMIN))).toBe('perm.denied');
+		expect(admin.loads()).toBe(0);
 	});
 
 	test('the pairing answer names First use as the next step', () => {

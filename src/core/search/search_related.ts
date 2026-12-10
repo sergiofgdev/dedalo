@@ -52,10 +52,15 @@
 import { assertMatrixTable } from '../db/matrix.ts';
 import { sql } from '../db/postgres.ts';
 import { DedaloError } from '../errors/dedalo_error.ts';
-import { registerOntologyCacheClearer } from '../ontology/cache_invalidation.ts';
+import {
+	currentOntologyGeneration,
+	mayMemoizeAt,
+	registerOntologyCacheClearer,
+} from '../ontology/cache_invalidation.ts';
 import { nameOrLabelOf } from '../ontology/labels.ts';
 import { getMatrixTableFromTipo } from '../ontology/resolver.ts';
 import { assertValidTipo, VALID_DATA_COLUMNS } from './identifier_gate.ts';
+import { fitsInt4Id } from './int4_id.ts';
 import { requireRelationIndex } from './search_store.ts';
 
 /** One inverse-reference hit: the record that HOLDS the pointing locator. */
@@ -145,6 +150,7 @@ registerOntologyCacheClearer(clearRelatedTablesCache);
  */
 export async function getRelationTables(): Promise<string[]> {
 	if (relationTablesCache !== null) return relationTablesCache;
+	const generation = currentOntologyGeneration();
 	// The table name is the matrix_table node's MACHINE NAME (a name model —
 	// ontology/machine_name.ts), never a label lang: the same reading as
 	// resolver.ts relatedMatrixTable (labels.ts nameOrLabelOf, which also
@@ -175,7 +181,7 @@ export async function getRelationTables(): Promise<string[]> {
 		// default list could hide an ontology-read failure).
 		throw new Error('search_related: no relation-capable tables resolved from the ontology');
 	}
-	relationTablesCache = tables;
+	if (mayMemoizeAt(generation)) relationTablesCache = tables;
 	return tables;
 }
 
@@ -205,7 +211,12 @@ function locatorIndexClause(
 			publicMessage: 'A related-search locator needs a section_id or a type',
 		});
 	}
-	parts.push(`r.target_section_id = ${push(sectionId)}::int`);
+	// int4 law (RCD-38 sibling, int4_id.ts): an id outside int4 (or not an
+	// integer) equals no target_section_id — answered FALSE, never cast
+	// (`::int` would 22003 / 22P02 the whole question).
+	parts.push(
+		fitsInt4Id(Number(sectionId)) ? `r.target_section_id = ${push(sectionId)}::int` : 'FALSE',
+	);
 	if (typeof locator.from_component_tipo === 'string' && locator.from_component_tipo !== '') {
 		parts.push(
 			`r.from_component_tipo = ${push(assertValidTipo(locator.from_component_tipo, 'search_related.fct'))}::text`,
@@ -338,13 +349,37 @@ async function scopedQuestion(
  */
 async function inverseReferencesQuery(
 	locators: RelatedLocatorFilter[],
-	options: Pick<NonNullable<Parameters<typeof findInverseReferences>[1]>, 'sectionTipos' | 'op'>,
+	options: InverseReferencesQuestion,
 ): Promise<{ selectSql: string; params: string[]; where: string[] }> {
 	const params: string[] = [];
 	const push = (value: string): string => {
 		params.push(value);
 		return `$${params.length}`;
 	};
+	return { ...inverseReferencesOwnerSql(locators, options, push), params };
+}
+
+/** The owner question's narrowing: the OWNING sections and the locator join. */
+export type InverseReferencesQuestion = Pick<
+	NonNullable<Parameters<typeof findInverseReferences>[1]>,
+	'sectionTipos' | 'op'
+>;
+
+/**
+ * THE OWNER QUESTION AS SQL — the ONE derivation of "which records hold a
+ * locator pointing at any of `locators`" (rows `section_tipo, section_id`, one
+ * per owner, over alias `r` of matrix_relation_index), its values bound through
+ * the caller's `push` (positional `$N` for the sink's own statements, NAMED
+ * tokens for the `references` filter leaf — builders/builder_references.ts,
+ * which embeds exactly this SELECT, so the opened window's rows are the
+ * relation_list panel's rows by construction). Pure: the coverage requirement
+ * (requireInverseReferenceIndex) is the asker's.
+ */
+export function inverseReferencesOwnerSql(
+	locators: readonly RelatedLocatorFilter[],
+	options: InverseReferencesQuestion,
+	push: (value: string) => string,
+): { selectSql: string; where: string[] } {
 	const clauses = locators.map((locator) => locatorIndexClause(locator, push));
 	const where: string[] = [`(${clauses.join(' OR ')})`];
 	const ownerNarrow = ownerSectionsIn('r.section_tipo', options.sectionTipos, push);
@@ -357,9 +392,18 @@ async function inverseReferencesQuery(
 		selectSql: `SELECT r.section_tipo, r.section_id FROM matrix_relation_index r
 		 WHERE ${where.join(' AND ')}
 		 GROUP BY r.section_tipo, r.section_id${having}`,
-		params,
 		where,
 	};
+}
+
+/**
+ * The relation index must cover EVERY relation-capable table before any owner
+ * question is asked of it (an uncovered instance fails loudly with the
+ * maintenance remediation — never a silently narrowed answer). The
+ * `references` leaf's own door to the requirement findInverseReferences applies.
+ */
+export async function requireInverseReferenceIndex(): Promise<void> {
+	await requireRelationIndex(await getRelationTables());
 }
 
 /**
@@ -859,6 +903,33 @@ export async function findInverseReferenceLocators(
 		query.params,
 	)) as InverseReferenceLocatorHit[];
 	return rows.map((row) => ({ ...row, section_id: Number(row.section_id) }));
+}
+
+/**
+ * COUNT the breakdown rows {@link findInverseReferenceLocators} would return
+ * (one per referencing LOCATOR, not per owner — countInverseReferences counts
+ * owners). The total a bounded breakdown read carries (RCX-045: the
+ * component_inverse edit emission) so a clamped page still says how many exist.
+ */
+export async function countInverseReferenceLocators(
+	locators: RelatedLocatorFilter[],
+	options: { sectionTipos?: string[] | 'all' } = {},
+): Promise<number> {
+	if (locators.length === 0) {
+		throw new DedaloError('search.invalid_sqo', {
+			message: 'search_related: filter_by_locators is required',
+			publicMessage: 'A related search needs filter_by_locators',
+		});
+	}
+	const tables = await getRelationTables();
+	await requireRelationIndex(tables);
+	const query = await breakdownQuery(locators, options, tables);
+	if (query === null) return 0;
+	const rows = (await sql.unsafe(
+		`SELECT count(*)::bigint AS n FROM (${query.sql}) AS breakdown`,
+		query.params,
+	)) as { n: number | string }[];
+	return Number(rows[0]?.n ?? 0);
 }
 
 /**

@@ -42,10 +42,13 @@ import {
 	realpathSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { parseDraft } from '../../publication/host_agent/src/provision/init/draft_schema.ts';
+import { dedicatedEngineGroup } from '../../publication/host_agent/src/provision/layout.ts';
 import {
 	newPassphrase,
 	sealPairingPackage,
@@ -62,7 +65,9 @@ import {
 	savedDraftSentence,
 } from '../../src/core/area_maintenance/widgets/publication_host_setup.ts';
 import { DedaloError } from '../../src/core/errors/dedalo_error.ts';
+import { V2_DEPS_INSTALL_ARGS } from '../../src/core/publication_host/api_bundles.ts';
 import {
+	agentDepsInstallCommand,
 	DRAFT_HEREDOC_END,
 	DraftInvalid,
 	deriveDraft,
@@ -70,6 +75,7 @@ import {
 	draftsPath,
 	type InstallSource,
 	instanceFromDomain,
+	oneMachineDraftJson,
 	oneMachineInstall,
 	type PanelDraft,
 	proposeDraft,
@@ -383,7 +389,7 @@ describe('drafts: read, judged by the agent rules, siblings on the machine', () 
 	test('proposals: the domain convention, init defaults, the next free v2 and TLS ports, the work group', () => {
 		expect(instanceFromDomain('museum.org')).toBe('museum_org');
 		expect(instanceFromDomain('my-museum.example.org')).toBe('my_museum_example_org');
-		expect(instanceFromDomain('9museum.org')).toBe(''); // not an instance name: the operator types one
+		expect(instanceFromDomain('9museum.org')).toBe('site_9museum_org'); // letter-led, never ''
 		const context = {
 			drafts: [
 				stored(
@@ -405,7 +411,7 @@ describe('drafts: read, judged by the agent rules, siblings on the machine', () 
 				machines: 'two',
 				listenHost: '10.0.0.5',
 				apis: 'v1_and_v2',
-				engineGroup: null,
+				engineAccount: null,
 				mediaRoot: null,
 			},
 			context,
@@ -428,20 +434,127 @@ describe('drafts: read, judged by the agent rules, siblings on the machine', () 
 				machines: 'one',
 				listenHost: '',
 				apis: 'v2_only',
-				engineGroup: 'dedalo',
+				engineAccount: 'dedalo',
 				mediaRoot: '/srv/dedalo/media',
 			},
 			context,
 		);
 		expect(one.draft).toMatchObject({
 			listen: { kind: 'unix' },
-			engine_group: 'dedalo',
+			// a group of its own for the account that runs Dédalo: init creates it (owner decision 2026-11-29)
+			engine_group: 'dedalo_pubagent',
 			media: { mode: 'shared', root: '/srv/dedalo/media' },
 			v2: { port: 3100 }, // the TLS draft is another machine
 		});
 		expect(one.draft.v1).toBeUndefined();
 		// a proposal is a valid draft once the operator has nothing to add
 		expect(validateDraft('archive_org', one.draft, context)).toEqual(one.draft);
+	});
+
+	// Measured, Debian 13 (C5 S1 #2): the panel proposed the account's own group (ded_museo), which
+	// the work system's installer shares with www-data; init refused it and the operator had to
+	// create a group and edit the draft by hand. Owner decision 2026-11-29.
+	test("one machine: the socket group is a group of its own for the account that runs Dédalo — the name init creates and the agent's door admits", () => {
+		const proposed = (engineAccount: string | null) =>
+			proposeDraft(
+				{
+					domain: 'museum.org',
+					machines: 'one',
+					listenHost: '',
+					apis: 'v2_only',
+					engineAccount,
+					mediaRoot: '/srv/dedalo/media',
+				},
+				EMPTY,
+			).draft;
+		expect(proposed('ded_museo').engine_group).toBe('ded_museo_pubagent');
+		// ONE spelling with the agent: what init fills and what its exec door admits for that account
+		expect(proposed('ded_museo').engine_group).toBe(dedicatedEngineGroup('ded_museo') as string);
+		// a group name is at most 32 characters: a long account is shortened to its start plus a
+		// hash of the whole name (two accounts sharing a start never share a group), and the draft SAVES
+		const long = proposed('a_very_long_dedalo_account_name');
+		expect(long.engine_group).toBe('a_very_long_deda_812d0f_pubagent');
+		expect(proposed('a_very_long_dedalo_account_namf').engine_group).not.toBe(long.engine_group);
+		expect(long.engine_group?.length).toBe(32);
+		expect(validateDraft('museum_org', long, EMPTY)).toEqual(long);
+		// no account to name it from (a bare uid), or a name that is not a unix name: the operator types it
+		for (const account of [null, '', 'Dédalo', 'root', 'a b']) {
+			expect(proposed(account).engine_group, String(account)).toBe('');
+		}
+	});
+
+	test('C5 F2: ANY valid domain proposes a draft that SAVES — digit-led, long, reserved-prefix; never empty names', () => {
+		const domains = [
+			'192-168-65-7.sslip.io', // the C5 VM: a digit-led domain proposed every name empty
+			'1museum.org',
+			'pairing.example.org', // would spell the registry's reserved prefix
+			'a-very-long-subdomain-name.of-a-regional-museum.example.org',
+			'museum.org',
+		];
+		for (const domain of domains) {
+			for (const machines of ['one', 'two'] as const) {
+				const { name, draft } = proposeDraft(
+					{
+						domain,
+						machines,
+						listenHost: machines === 'two' ? '10.0.0.5' : '',
+						apis: 'v1_and_v2',
+						engineAccount: machines === 'one' ? 'dedalo' : null,
+						mediaRoot: machines === 'one' ? '/srv/dedalo/media' : null,
+					},
+					EMPTY,
+				);
+				const label = `${domain} (${machines})`;
+				for (const value of [
+					name,
+					draft.instance,
+					draft.agent_user,
+					draft.v2.user,
+					draft.v2.unit,
+					draft.v1?.user,
+				]) {
+					expect(value, label).toBeTruthy();
+				}
+				// media.root of a two-machine proposal is the operator's to type (copy mode)
+				const judged =
+					machines === 'two'
+						? { ...draft, media: { mode: 'copy' as const, root: '/srv/pub/x' } }
+						: draft;
+				expect(validateDraft(name, judged, EMPTY), label).toEqual(judged);
+			}
+		}
+		expect(instanceFromDomain('192-168-65-7.sslip.io')).toBe('site_192_168_65_7_sslip_io');
+		// deterministic, and two long domains sharing a head never collide
+		const long = 'a-very-long-subdomain-name.of-a-regional-museum.example.org';
+		expect(instanceFromDomain(long)).toBe(instanceFromDomain(long));
+		expect(instanceFromDomain(long)).not.toBe(instanceFromDomain(long.replace('example', 'other')));
+	});
+
+	test('C5 F2: a value no draft derives from is REFUSED at Propose on site.domain, never proposed empty', async () => {
+		for (const domain of ['', 'not a domain', 'museum', '-.org']) {
+			const issues = issuesOf(() =>
+				proposeDraft(
+					{
+						domain,
+						machines: 'one',
+						listenHost: '',
+						apis: 'v2_only',
+						engineAccount: 'dedalo',
+						mediaRoot: null,
+					},
+					EMPTY,
+				),
+			);
+			expect(
+				issues.map((issue) => issue.field),
+				JSON.stringify(domain),
+			).toEqual(['site.domain']);
+		}
+		const h = await harness();
+		const error = await errorOf(h.actions.propose_draft({ domain: 'not a domain' }, ROOT));
+		expect(error.code).toBe('publication_host_setup.draft_invalid');
+		expect(error.details).toEqual({ fields: 'site.domain' });
+		expect(error.publicMessage).toContain('site.domain:');
 	});
 
 	test('the draft file the kit carries is the panel draft, nothing added', () => {
@@ -464,6 +577,7 @@ const SOURCE: InstallSource = {
 	root: '/opt/dedalo/master_dedalo',
 	bun: '/opt/dedalo/.bun/bin/bun',
 	user: 'dedalo',
+	privateDir: '/opt/dedalo/private',
 	agentDeps: true,
 };
 /** The lines of the heredoc body (the draft as the shell writes it). */
@@ -477,6 +591,27 @@ function heredocBody(command: string): string {
 }
 
 describe('the one-machine install: ONE block, run here as root (§1.1)', () => {
+	// C7 campaign 2026-11-30 (S1 F1): whatever a paste carries after the install.sh line is waiting
+	// in the terminal when install.sh asks "Continue? [y/N]". install.sh discards it now
+	// (publication/host_agent/tests/init_install_sh.test.ts, a real terminal); the block itself
+	// leaves nothing there: the command that asks is its LAST line, ended by ONE newline.
+	test('the block ends with the install.sh line and exactly one newline — in every shape of it', () => {
+		const shapes = [
+			oneMachineInstall('museum_org', unixDraft(), SOURCE),
+			oneMachineInstall('museum_org', unixDraft(), { ...SOURCE, agentDeps: false }),
+			oneMachineInstall('another_name', unixDraft(), SOURCE),
+		];
+		for (const { command } of shapes) {
+			expect(command.endsWith('\n')).toBe(true);
+			expect(command.endsWith('\n\n')).toBe(false);
+			const lines = command.slice(0, -1).split('\n');
+			expect(lines.at(-1)).toMatch(
+				/^sh \/opt\/dedalo\/master_dedalo\/publication\/host_agent\/deploy\/install\.sh \S+ --source /,
+			);
+			expect(lines.filter((line) => line.trim() === '')).toEqual([]);
+		}
+	});
+
 	test('the block: the draft as a root-only file, then install.sh --source <this release tree> — no kit, no package', () => {
 		const install = oneMachineInstall('museum_org', unixDraft(), SOURCE);
 		expect(install).toMatchObject({
@@ -491,14 +626,58 @@ describe('the one-machine install: ONE block, run here as root (§1.1)', () => {
 		expect(lines).toContain(
 			`(umask 077 && rm -f /root/museum_org.draft.json && cat > /root/museum_org.draft.json) <<'${DRAFT_HEREDOC_END}'`,
 		);
-		// the heredoc carries EXACTLY the draft (the kit's draft.json bytes)
-		expect(heredocBody(install.command)).toBe(draftJson(unixDraft()));
+		// the heredoc carries EXACTLY the panel draft plus this work system's own `work` block
+		expect(heredocBody(install.command)).toBe(oneMachineDraftJson(unixDraft(), SOURCE));
 		expect(install.command).not.toContain('--kit');
 		expect(install.command).not.toContain('--pair-name'); // name = instance: init's default
 		expect(install.command).not.toMatch(/^su /m); // the dependencies are there
 		// the whole block is valid sh (syntax only: nothing runs)
 		const parsed = spawnSync('sh', ['-n'], { input: install.command, encoding: 'utf8' });
 		expect(parsed.status, parsed.stderr).toBe(0);
+	});
+
+	test("the draft names THIS work system (work block) and the agent's own parser accepts it; a nameless uid gets none", () => {
+		const body = heredocBody(oneMachineInstall('museum_org', unixDraft(), SOURCE).command);
+		const parsed = parseDraft(JSON.parse(body), 'the block');
+		expect(parsed.work).toEqual({
+			checkout: '/opt/dedalo/master_dedalo',
+			user: 'dedalo',
+			bun: '/opt/dedalo/.bun/bin/bun',
+			private_dir: '/opt/dedalo/private',
+		});
+		// everything else is the panel draft, byte for byte
+		const { work: _work, ...rest } = JSON.parse(body) as Record<string, unknown>;
+		expect(`${JSON.stringify(rest, null, 2)}\n`).toBe(draftJson(unixDraft()));
+		const nameless = heredocBody(
+			oneMachineInstall('museum_org', unixDraft(), { ...SOURCE, user: null }).command,
+		);
+		expect(nameless).toBe(draftJson(unixDraft()));
+		// the kit (two machines) never carries it
+		expect(draftJson(unixDraft())).not.toContain('"work"');
+	});
+
+	test("a value outside init's grammar leaves the work block out (init would refuse the whole draft), says why, and never breaks the comment", () => {
+		for (const over of [
+			{ root: '/srv/dédalo/master_dedalo' },
+			{ root: '/srv/my dedalo' },
+			{ user: 'john.doe' },
+			{ privateDir: '/srv/../private' },
+			{ privateDir: '/srv/x\nrm -rf /' },
+		]) {
+			const install = oneMachineInstall('museum_org', unixDraft(), { ...SOURCE, ...over });
+			const body = heredocBody(install.command);
+			expect(body, JSON.stringify(over)).toBe(draftJson(unixDraft()));
+			// the agent's own parser accepts the draft the block writes
+			expect(() => parseDraft(JSON.parse(body), 'the block')).not.toThrow();
+			expect(install.command).toContain('# The draft names no work system (');
+			const parsed = spawnSync('sh', ['-n'], { input: install.command, encoding: 'utf8' });
+			expect(parsed.status, parsed.stderr).toBe(0);
+			expect(install.command.split('\n').some((line) => line.startsWith('rm -rf'))).toBe(false);
+		}
+		// a valid source: the block is in, and init's parser accepts it
+		const valid = oneMachineInstall('museum_org', unixDraft(), SOURCE).command;
+		expect(() => parseDraft(JSON.parse(heredocBody(valid)), 'b')).not.toThrow();
+		expect(valid).not.toContain('names no work system');
 	});
 
 	test("the agent's dependencies missing: installed first, as the account that runs Dédalo, by the pinned Bun named outright", () => {
@@ -508,7 +687,12 @@ describe('the one-machine install: ONE block, run here as root (§1.1)', () => {
 		const su = lines.findIndex((line) => line.startsWith('su '));
 		const sh = lines.findIndex((line) => line.startsWith('sh '));
 		expect(lines[su]).toBe(
-			"su -s /bin/sh dedalo -c 'cd /opt/dedalo/master_dedalo/publication/host_agent && exec /opt/dedalo/.bun/bin/bun install --frozen-lockfile --production'",
+			`su -s /bin/sh dedalo -c ${shellWord(agentDepsInstallCommand({ ...SOURCE, agentDeps: false }))}`,
+		);
+		// the kit builder's own arguments, the pinned Bun named outright, the cache OUTSIDE the tree
+		expect(agentDepsInstallCommand(SOURCE)).toBe(
+			'cd /opt/dedalo/master_dedalo/publication/host_agent && rm -rf node_modules && c=$(mktemp -d /opt/dedalo/.bun-install-cache.XXXXXX 2>/dev/null || mktemp -d) || exit 1; ' +
+				'BUN_INSTALL_CACHE_DIR="$c" /opt/dedalo/.bun/bin/bun install --frozen-lockfile --production --linker hoisted --ignore-scripts; s=$?; rm -rf "$c"; exit $s',
 		);
 		expect(su).toBeLessThan(sh); // before install.sh stages the source
 		expect(lines).toContain(
@@ -521,9 +705,7 @@ describe('the one-machine install: ONE block, run here as root (§1.1)', () => {
 			user: null,
 		});
 		expect(nameless.command).not.toMatch(/^su /m);
-		expect(nameless.command).toContain(
-			'#    cd /opt/dedalo/master_dedalo/publication/host_agent && exec',
-		);
+		expect(nameless.command).toContain(`#    ${agentDepsInstallCommand(SOURCE)}`);
 		expect(spawnSync('sh', ['-n'], { input: nameless.command }).status).toBe(0);
 	});
 
@@ -571,8 +753,62 @@ describe('the one-machine install: ONE block, run here as root (§1.1)', () => {
 			.replaceAll(install.draft_file, target);
 		const ran = spawnSync('sh', ['-c', stepOne], { encoding: 'utf8' });
 		expect(ran.status, ran.stderr).toBe(0);
-		expect(readFileSync(target, 'utf8')).toBe(draftJson(unixDraft()));
+		expect(readFileSync(target, 'utf8')).toBe(oneMachineDraftJson(unixDraft(), SOURCE));
 		expect(statSync(target).mode & 0o777).toBe(0o600); // install.sh refuses group/other write
+	});
+
+	test("RUN, step 2: Bun's cache lives in a throwaway dir OUTSIDE the tree, a stale in-tree cache is dropped, the install's status is the line's", () => {
+		for (const status of [0, 7]) {
+			const root = mkdtempSync(join(scratch, 'agent_install_'));
+			const agent = join(root, 'publication', 'host_agent');
+			// the stale fallback cache Bun left in the tree: an ABSOLUTE link (what install.sh refuses)
+			mkdirSync(join(agent, 'node_modules', '.cache', 'zod'), { recursive: true });
+			symlinkSync(
+				'/nonexistent/zod@4.6.7@@@1',
+				join(agent, 'node_modules', '.cache', 'zod', '4.6.7@@@1'),
+			);
+			// a fake pinned Bun: records its args, cwd and cache dir, fills the cache, answers `status`
+			const record = join(root, 'record');
+			const bun = join(root, 'fake bun');
+			writeFileSync(
+				bun,
+				`#!/bin/sh\nprintf '%s\\n' "$PWD" "$BUN_INSTALL_CACHE_DIR" "$*" > '${record}'\n` +
+					`mkdir -p "$BUN_INSTALL_CACHE_DIR/zod" && : > "$BUN_INSTALL_CACHE_DIR/zod/x"\nexit ${status}\n`,
+				{ mode: 0o755 },
+			);
+			const ran = spawnSync('sh', ['-c', agentDepsInstallCommand({ ...SOURCE, root, bun })], {
+				encoding: 'utf8',
+				env: { PATH: '/usr/bin:/bin', TMPDIR: scratch },
+			});
+			expect(ran.status, ran.stderr).toBe(status);
+			const [cwd, cache, args] = readFileSync(record, 'utf8').trimEnd().split('\n');
+			expect(realpathSync(cwd as string)).toBe(realpathSync(agent));
+			expect(args).toBe(V2_DEPS_INSTALL_ARGS.join(' '));
+			expect(cache?.startsWith(`${realpathSync(agent)}/`)).toBe(false); // never inside the tree
+			expect(cache?.startsWith(`${realpathSync(root)}/`)).toBe(false);
+			// BESIDE the tree, in its parent (a production work system's install folder, which its
+			// fapolicyd rules name — a /tmp cache was EPERM on every package copy: C6 S4)
+			expect(realpathSync(dirname(cache as string))).toBe(realpathSync(dirname(root)));
+			expect(existsSync(cache as string)).toBe(false); // removed, success or failure
+			expect(existsSync(join(agent, 'node_modules'))).toBe(false); // dropped whole: no stale cache, no dev packages
+		}
+	});
+
+	test('RUN, step 2: a tree that cannot be entered exits 1 before any install runs', () => {
+		const root = mkdtempSync(join(scratch, 'agent_absent_'));
+		const record = join(root, 'record');
+		const bun = join(root, 'bun');
+		writeFileSync(bun, `#!/bin/sh\n: > '${record}'\n`, { mode: 0o755 });
+		const ran = spawnSync(
+			'sh',
+			['-c', agentDepsInstallCommand({ ...SOURCE, root: join(root, 'absent'), bun })],
+			{
+				encoding: 'utf8',
+				env: { PATH: '/usr/bin:/bin', TMPDIR: scratch },
+			},
+		);
+		expect(ran.status).toBe(1);
+		expect(existsSync(record)).toBe(false);
 	});
 
 	test('agentDepsInstalled reads the agent package: every production dependency present, or false', async () => {
@@ -586,6 +822,19 @@ describe('the one-machine install: ONE block, run here as root (§1.1)', () => {
 		expect(await agentDepsInstalled(tree)).toBe(false); // the directory, not the package
 		writeFileSync(join(agent, 'node_modules', 'zod', 'package.json'), '{}');
 		expect(await agentDepsInstalled(tree)).toBe(true); // dev dependencies are not asked for
+		// Bun's in-tree cache fallback: install.sh refuses its absolute links, so NOT ready
+		mkdirSync(join(agent, 'node_modules', '.cache'));
+		expect(await agentDepsInstalled(tree)).toBe(false);
+		rmSync(join(agent, 'node_modules', '.cache'), { recursive: true });
+		symlinkSync('/nonexistent', join(agent, 'node_modules', '.cache')); // a dangling link counts too
+		expect(await agentDepsInstalled(tree)).toBe(false);
+		rmSync(join(agent, 'node_modules', '.cache'));
+		expect(await agentDepsInstalled(tree)).toBe(true);
+		// a development package (init refuses the source): NOT ready, step 2 reinstalls afresh
+		mkdirSync(join(agent, 'node_modules', 'typescript'));
+		expect(await agentDepsInstalled(tree)).toBe(false);
+		rmSync(join(agent, 'node_modules', 'typescript'), { recursive: true });
+		expect(await agentDepsInstalled(tree)).toBe(true);
 		expect(await agentDepsInstalled(join(tree, 'absent'))).toBe(false);
 	});
 });
@@ -605,8 +854,10 @@ async function harness(over: Partial<SetupDeps> = {}): Promise<Harness> {
 	const kitBuilds: string[] = [];
 	const deps: SetupDeps = {
 		...real,
-		engineGroup: async () => 'dedalo',
+		engineAccount: () => 'dedalo',
 		engineMediaRoot: () => '/srv/dedalo/media',
+		// hermetic: the names come from a BUILT situation in publication_host_databases_native
+		publicationDatabases: async () => ({ databases: [], invalid: [] }),
 		audit: async (_principal, what, data) => {
 			audits.push({ what, ...data });
 		},
@@ -736,7 +987,7 @@ describe('the actions: root only, the store, the panel rows', () => {
 			const answer = await h.actions.propose_draft(options, ROOT);
 			expect((answer.data as { draft: PanelDraft }).draft, JSON.stringify(options)).toMatchObject({
 				listen: { kind: 'unix' },
-				engine_group: 'dedalo',
+				engine_group: 'dedalo_pubagent',
 			});
 		}
 		const two = await h.actions.propose_draft(
@@ -839,7 +1090,7 @@ describe('the actions: root only, the store, the panel rows', () => {
 			draft: {
 				instance: 'museum_org',
 				listen: { kind: 'unix' },
-				engine_group: 'dedalo',
+				engine_group: 'dedalo_pubagent',
 				media: { mode: 'shared', root: '/srv/dedalo/media' },
 			},
 		});
@@ -930,6 +1181,8 @@ describe('the kit: verified source, the agent judges the draft, deterministic, c
 			digest: DIGEST,
 			version: '7.0.0',
 			installDeps: fakeInstall(installs),
+			// this work system's entity name rides in the kit's draft (never asked by init)
+			entity: 'museo',
 		};
 		const kit = await buildPanelKit('museum_org', v2Draft(), seams);
 		expect(kit).toMatchObject({
@@ -941,7 +1194,13 @@ describe('the kit: verified source, the agent judges the draft, deterministic, c
 		expect(kit.sha256).toMatch(/^[0-9a-f]{64}$/);
 		expect(statSync(kit.file).mode & 0o777).toBe(0o600);
 		const dest = await unpack(kit.file);
-		expect(JSON.parse(readFileSync(join(dest, 'draft.json'), 'utf8'))).toEqual(v2Draft());
+		expect(JSON.parse(readFileSync(join(dest, 'draft.json'), 'utf8'))).toEqual({
+			...v2Draft(),
+			entity: 'museo',
+		});
+		// the cached kit is this work system's: another entity name is another draft file
+		expect(await cachedPanelKit('museum_org', v2Draft(), seams)).not.toBeNull();
+		expect(await cachedPanelKit('museum_org', v2Draft(), { ...seams, entity: 'otro' })).toBeNull();
 		expect(readFileSync(join(dest, 'install.sh'), 'utf8')).toBe(
 			readFileSync(join(REPO, AGENT_REL, 'deploy/install.sh'), 'utf8'),
 		);
@@ -1063,8 +1322,10 @@ describe('the kit: verified source, the agent judges the draft, deterministic, c
 		expect(drift?.reason).toBe('drift');
 		expect(drift?.paths.join(' ')).toContain('src/provision/layout.ts');
 		expect(
+			// a process with no verified release, and a caller that is not root's build_kit: refused
+			// before anything is read (the rest is publication_host_unreleased_kit_native)
 			(await reasonOf({ treeRoot: tree, backupRoot, digest: null, version: '7.0.0' }))?.reason,
-		).toBe('no_verified_release');
+		).toBe('unreleased_not_allowed');
 		const noManifest = await installedTree(false);
 		expect(
 			(await reasonOf({ treeRoot: noManifest, backupRoot, digest: DIGEST, version: '7.0.0' }))

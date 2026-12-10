@@ -42,10 +42,10 @@ import {
 	HARVEST_USER_AGENT,
 	type HarvestDeps,
 	type HarvestRequest,
-	harvestFetch,
+	harvestFetch as harvestFetchUnarmed,
 	type InteractiveDeps,
 	type InteractiveRequest,
-	interactiveFetch,
+	interactiveFetch as interactiveFetchUnarmed,
 	retryAfterMs,
 } from '../../src/core/harvest/harvest.ts';
 import {
@@ -108,6 +108,7 @@ import {
 	robotsPolicyFor,
 	robotsText,
 } from '../../src/core/harvest/robots.ts';
+import { withHarvestTransportArmedForTests } from '../../src/core/harvest/transport_arming.ts';
 import { currentJobSignal, runWithJobSignal } from '../../src/core/media/job_scope.ts';
 import {
 	fetchPinnedHop,
@@ -116,6 +117,15 @@ import {
 	SSRF_REFUSAL_KINDS,
 } from '../../src/core/security/ssrf_guard.ts';
 import { RELEASE_IDENTITY } from '../../src/core/update/build_stamp.ts';
+
+/**
+ * The door, ARMED for this file's scripted sites: a transport override is honoured only inside a
+ * test seam's scope (src/core/harvest/transport_arming.ts), and these gates fake the site directly.
+ */
+const harvestFetch: typeof harvestFetchUnarmed = (request, deps) =>
+	withHarvestTransportArmedForTests(() => harvestFetchUnarmed(request, deps));
+const interactiveFetch: typeof interactiveFetchUnarmed = (request, deps) =>
+	withHarvestTransportArmedForTests(() => interactiveFetchUnarmed(request, deps));
 
 // ---------------------------------------------------------------------------
 // The fake site
@@ -2392,7 +2402,46 @@ describe('interactiveFetch — a tool cannot select the profile', () => {
 		const request = Object.create({ profile: 'interactive' }) as HarvestRequest;
 		Object.assign(request, { url: 'https://tiles.test/t/1.png', hosts: 'public' });
 		expect((await failureOf(harvestFetch(request, site.deps))).code).toBe('internal.invariant');
+		// …on deps too: the check reads the RAW deps, not the own-enumerable snapshot
+		const deps = Object.assign(Object.create({ interactive: true }), site.deps);
+		const inDeps = await failureOf(
+			harvestFetch({ url: 'https://tiles.test/t/1.png', hosts: 'public' }, deps),
+		);
+		expect(inDeps.code).toBe('internal.invariant');
+		expect(inDeps.coordinates?.where).toBe('deps');
 		expect(site.sent).toEqual([]);
+	});
+
+	test('deps the snapshot would drop a field of — a prototype, a hidden field — are refused, never silently', async () => {
+		const site = fakeSite({
+			'https://tiles.test/robots.txt': NOT_FOUND,
+			'https://tiles.test/t/1.png': PNG,
+		});
+		const url = 'https://tiles.test/t/1.png';
+		const fromPrototype = Object.assign(Object.create({ now: () => 0 }), site.deps);
+		const hidden = Object.defineProperty({ ...site.deps }, 'now', {
+			value: () => 0,
+			enumerable: false,
+		});
+		class ClockDeps {
+			now(): number {
+				return 0;
+			}
+		}
+		const instance = Object.assign(new ClockDeps(), site.deps);
+		for (const [what, deps] of [
+			['a prototype field', fromPrototype],
+			['a non-enumerable field', hidden],
+			['a class instance', instance],
+		] as const) {
+			const failure = await failureOf(harvestFetch({ url, hosts: 'public' }, deps));
+			expect(failure.code, what).toBe('internal.invariant');
+			expect(failure.message, what).toContain('plain object');
+		}
+		expect(site.sent).toEqual([]);
+		// Anti-vacuity: a plain object, and a null-prototype one, go through.
+		const bare = Object.assign(Object.create(null), site.deps);
+		expect((await harvestFetch({ url, hosts: 'public' }, bare)).ok).toBe(true);
 	});
 
 	test('an interactive request carries nothing but what InteractiveRequest names', async () => {

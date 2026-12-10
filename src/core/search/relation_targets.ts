@@ -45,7 +45,7 @@
  *
  * BOUNDED BY ONE WHOLE-CENSUS DEADLINE: the census runs in one transaction; the
  * deadline is fixed once (RELATION_TARGETS_BUDGET_MS, never above the request
- * pool's own ceiling DB_STATEMENT_TIMEOUT_MS, whose default 0 is NO bound) and
+ * pool's own ceiling DB_STATEMENT_TIMEOUT_MS, default 60000; 0 is NO bound) and
  * before EACH statement `SET LOCAL statement_timeout` is set to the time LEFT —
  * so N statements can never sum past the budget; none left = the typed refusal
  * without sending the statement. The door answers while a person waits and the
@@ -104,6 +104,7 @@ import {
 import { DedaloError, isDedaloError } from '../errors/dedalo_error.ts';
 import { getMatrixTableFromTipo } from '../ontology/resolver.ts';
 import { getPermissions, type Principal } from '../security/permissions.ts';
+import { declareRecordless } from '../security/scope_ledger.ts';
 import {
 	buildOwnerRelationScope,
 	type OwnerRelationScope,
@@ -465,7 +466,11 @@ async function runCensus(
 		...(principal === undefined ? {} : { principal }),
 		depth: 1,
 	});
-	if (owner === null) return [];
+	if (owner === null) {
+		// Nothing the caller may read names a target: no record set exists to scope.
+		declareRecordless('relation_targets: no readable owner relation');
+		return [];
+	}
 	await materializeTargets(owner, clock);
 	const candidates = await openableTargets(principal, clock);
 	const counts = exact

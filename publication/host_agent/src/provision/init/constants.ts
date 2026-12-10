@@ -84,6 +84,24 @@ export const STAGE_DIR_NAME = 'stage';
  * inherited lock on the same file would refuse init itself.
  */
 export const INSTALL_LOCK_NAME = 'install.lock';
+/**
+ * The operator's own install.sh command, as one line a root shell runs again from anywhere
+ * (`cd <dir> && sh <script> <args…>`, each word shell-quoted; `--dry-run`/`--questions` after
+ * `--` left out): written into the stage by install.sh (invocation_text) before the hand-over,
+ * read by run.ts rerunCommand while no rerun.env exists yet (C8 S2 F2: the re-run line named the
+ * first command instead of quoting it). root:root 0600.
+ */
+export const INVOCATION_NAME = 'invocation';
+/**
+ * The run's own re-run command (C11 S4b F5 follow-up): RERUN_TEXT exactly as install.sh's rerun_text
+ * builds it (`cd <dir> && sh <script> <args…>`, every word shell-quoted, nothing left out), one line,
+ * written FRESH into the stage of every run — a temporary file in the stage renamed over the name,
+ * root:root 0600 — so an earlier run's file never stands for this run. The words init quotes when
+ * it prints the re-run line itself.
+ */
+export const RERUN_ARGS_NAME = 'rerun_args';
+/** A `--questions` run's own stage under `<INIT_BASE>/<instance>/`: this prefix + install.sh's pid (install.sh QUESTIONS_STAGE_PREFIX). */
+export const QUESTIONS_STAGE_PREFIX = 'questions.';
 /** The re-run trampoline file (spec §1.1 step 2): `BUN=` and `AGENT=` lines, root:root 0600. */
 export const RERUN_ENV_NAME = 'rerun.env';
 /** Root copies of the source's templates kept for re-runs without --source (spec §1.2). */
@@ -119,5 +137,18 @@ export const KIT_MAX_ENTRIES = 20000;
  */
 export const MARIADB_SOCKET_CANDIDATES: readonly string[] = Object.freeze(['/run/mysqld/mysqld.sock', '/var/lib/mysql/mysql.sock']);
 /** The TCP default when no local socket exists: the loopback address, never `localhost` (PHP's mysqli reads `localhost` as "use the socket"). */
+/** The MariaDB server's unit and package, the same name on Debian, Ubuntu, RHEL, Rocky and Alma. */
+export const MARIADB_UNIT = 'mariadb';
+/**
+ * The names a MariaDB (or MySQL) server's unit goes by, the packaged one first (review febefad040
+ * F8: init asked systemd for `mariadb.service` alone, and a server under another name read as "not
+ * installed"): Debian and the RHEL family ship `mariadb.service` with `mysql.service` and
+ * `mysqld.service` as aliases; Oracle's MySQL packages ship `mysqld.service` (RHEL family) or
+ * `mysql.service` (Debian, Ubuntu). A multi-instance server runs as `<name>@<instance>.service`
+ * (MARIADB_INSTANCE_UNIT), which only the unit list shows.
+ */
+export const MARIADB_UNIT_NAMES: readonly string[] = Object.freeze(['mariadb', 'mysql', 'mysqld']);
+export const MARIADB_INSTANCE_UNIT = /^(?:mariadb|mysql|mysqld)@.+\.service$/;
+export const MARIADB_SERVER_PACKAGE = 'mariadb-server';
 export const MARIADB_TCP_HOST = '127.0.0.1';
 export const MARIADB_TCP_PORT = 3306;

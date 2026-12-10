@@ -41,6 +41,7 @@ import * as create_record from '../../src/core/section/record/create_record.ts';
 import { createSectionRecord } from '../../src/core/section/record/create_record.ts';
 import * as save_component from '../../src/core/section/record/save_component.ts';
 import { importMappedRecords } from '../../src/core/tools/import_execute.ts';
+import { buildWriterClosure, toolServerHome } from '../helpers/matrix_writer_closure.ts';
 
 /**
  * The REAL module, snapshotted at import time. `mock.module` is process-GLOBAL
@@ -257,6 +258,244 @@ describe('census — every dd800 bulk door declares its create-failure posture',
 	});
 });
 
+/* ═══════════ BACKGROUND-RUNNABLE WRITERS MINT A RUN (RCX-146) ═══════════ */
+
+/**
+ * A tool action that runs in the background and WRITES records is a bulk run,
+ * whatever it is called: the acquisition commits created and saved hundreds of
+ * records per batch with no dd800, so `bulk_revert_process` had nothing to key
+ * on and the batch could only be undone record by record.
+ *
+ * DERIVED census: every tool whose `server/index.ts` declares `backgroundRunnable`
+ * and whose server tree calls a record writer must mint a run in that tree
+ * (`createBulkProcessRecord`, the shared executor `importMappedRecords`, or a
+ * door-local dd800 mint) — or stand in {@link PENDING_BACKGROUND_WRITERS} with a
+ * reason. Shrink-only. The behavioural half for the acquisition commits is
+ * `tool_numisdata_acquisition_commit_native` (f) and
+ * `tool_bibliography_acquisition_commit_native` (one run, every TM row, revert), and
+ * for the file import `tool_import_files_bounds_native` (the same three).
+ */
+const PENDING_BACKGROUND_WRITERS: ReadonlyMap<string, string> = new Map([
+	// tools/tool_import_files left 2026-12-06: it mints its run at the first write
+	// (behavioural half: tool_import_files_bounds_native 'one dd800 run').
+]);
+
+/**
+ * A tool that runs a background action and writes ONE record per job — not a
+ * batch: the write is a component save, revertable from that record's own Time
+ * Machine history, and a dd800 run of one record would add a Processes-list
+ * entry for every job. Shrink-only; each entry is still a derived background
+ * writer (or it is stale).
+ */
+const SINGLE_RECORD_BACKGROUND_WRITERS: ReadonlyMap<string, string> = new Map([
+	[
+		'tools/tool_media_versions',
+		'build_version (the one background action) rebuilds one media component’s derivative and writes that record’s files_info back — a single-record media write per job, never a batch.',
+	],
+	[
+		'tools/tool_transcription',
+		'its background poll/download/repair actions land ONE record’s transcript (the text_area of the record automatic_transcription was enqueued for) — a single-record save per job, never a batch.',
+	],
+]);
+
+/**
+ * The census SIZE FLOOR (shrink-only by intent, raised by hand when a writer is
+ * added): the derivation below must keep seeing at least this many
+ * background-runnable writers, or it has gone blind.
+ */
+const BACKGROUND_WRITER_FLOOR = 10;
+
+/**
+ * A tool's server tree WRITES RECORDS when any of its units is a member of the
+ * matrix writer closure (test/helpers/matrix_writer_closure.ts — every unit that
+ * reaches a matrix write primitive, however many wrappers deep). DERIVED: the
+ * old name regex (createSectionRecord|saveComponentData|…) missed a writer that
+ * reached the matrix through any other door (W5 review #9/#11).
+ */
+function closureWritingTools(): Set<string> {
+	const tools = new Set<string>();
+	for (const key of buildWriterClosure().members.keys()) {
+		const home = toolServerHome(key.slice(0, key.indexOf('#')));
+		if (home !== null) tools.add(home.replace(/\/$/, ''));
+	}
+	return tools;
+}
+
+/** A run mint in a tool's server tree (the shared executor mints its own). */
+const RUN_MINT =
+	/\b(?:createBulkProcessRecord|importMappedRecords|createBulkProcess|createRevertBulkProcess|withRunMintedOnFirstWrite)\(|createSectionRecord\(\s*BULK_PROCESS_(?:TIPOS\.section|SECTION_TIPO)/;
+
+/** Every tool's server-tree sources, by tool dir (`tools/<tool>`) — ONE walk of `tools/`. */
+function serverTreeSourcesByTool(): Map<string, string[]> {
+	const byTool = new Map<string, string[]>();
+	for (const rel of new Glob('*/server/**/*.ts').scanSync(join(REPO_ROOT, 'tools'))) {
+		if (rel.endsWith('.test.ts')) continue;
+		const tool = `tools/${rel.split('/')[0]}`;
+		const sources = byTool.get(tool) ?? [];
+		sources.push(readFileSync(join(REPO_ROOT, 'tools', rel), 'utf8'));
+		byTool.set(tool, sources);
+	}
+	return byTool;
+}
+
+function censusBackgroundWriters(): { tool: string; mints: boolean }[] {
+	const writing = closureWritingTools();
+	const trees = serverTreeSourcesByTool();
+	const out: { tool: string; mints: boolean; background: boolean }[] = [];
+	for (const [tool, sources] of trees) {
+		const index =
+			sources.length > 0 ? readFileSync(join(REPO_ROOT, tool, 'server', 'index.ts'), 'utf8') : '';
+		out.push({
+			tool,
+			mints: sources.some((source) => RUN_MINT.test(source)),
+			background: /\bbackgroundRunnable\s*:/.test(index),
+		});
+	}
+	// the closure's verdict and the background flag narrow the RESULTS, never the
+	// walk (census_derivation reads a guard on the root inside the loop as opaque)
+	return out
+		.filter((entry) => entry.background && writing.has(entry.tool))
+		.map(({ tool, mints }) => ({ tool, mints }))
+		.sort((a, b) => a.tool.localeCompare(b.tool));
+}
+
+describe('census — a background-runnable writer mints its run (RCX-146)', () => {
+	const writers = censusBackgroundWriters();
+
+	test('FLOOR: the census sees the known writers, and at least its banked size', () => {
+		const tools = writers.map((w) => w.tool);
+		expect(tools).toContain('tools/tool_numisdata_acquisition');
+		expect(tools).toContain('tools/tool_bibliography_acquisition');
+		expect(tools).toContain('tools/tool_import_dedalo_csv');
+		expect(tools.length).toBeGreaterThanOrEqual(BACKGROUND_WRITER_FLOOR);
+	});
+
+	test('every background writer mints a dd800 run (or is a reasoned PENDING / single-record)', () => {
+		const unminted = writers
+			.filter(
+				(w) =>
+					!w.mints &&
+					!PENDING_BACKGROUND_WRITERS.has(w.tool) &&
+					!SINGLE_RECORD_BACKGROUND_WRITERS.has(w.tool),
+			)
+			.map((w) => w.tool);
+		if (unminted.length > 0) {
+			throw new Error(
+				`Background-runnable tool(s) write records with no dd800 run:\n  ${unminted.join('\n  ')}\nMint one with createBulkProcessRecord before the first write, wrap the run in withLiveBulkRun, and thread its id into every create/save/delete — or the batch cannot be reverted as one.`,
+			);
+		}
+		expect(unminted).toEqual([]);
+	});
+
+	test('PENDING is shrink-only: an entry that now mints (or no longer writes) is removed', () => {
+		const stillPending = new Set(writers.filter((w) => !w.mints).map((w) => w.tool));
+		expect([...PENDING_BACKGROUND_WRITERS.keys()].filter((t) => !stillPending.has(t))).toEqual([]);
+	});
+
+	test('SINGLE-RECORD entries are live: each is still an unminted background writer', () => {
+		const unminted = new Set(writers.filter((w) => !w.mints).map((w) => w.tool));
+		expect([...SINGLE_RECORD_BACKGROUND_WRITERS.keys()].filter((t) => !unminted.has(t))).toEqual(
+			[],
+		);
+	});
+});
+
+/**
+ * EVERY WRITE OF A MINTING TOOL NAMES ITS RUN (review fold d8173b887b #1-#3). One mint
+ * anywhere in a tree satisfied the census above while any create/save of that tree
+ * could still drop `bulkProcessId` — its TM rows then fall outside the run and the
+ * revert misses them. DERIVED: in every tool server tree that mints, each call of a
+ * record writer passes `bulkProcessId` with a value that is not a `null`/`undefined`
+ * literal — or the acquisition's `...runBirth(` spread (its tuple type carries the
+ * run), or is the dd800 record's OWN write (`BULK_PROCESS_TIPOS.section` /
+ * `BULK_PROCESS_SECTION_TIPO` in its arguments). Comments and quoted strings are blanked.
+ * Lexical: a writer called through another name is not seen (the behavioural half per
+ * mode is tool_import_files_bounds_native + the acquisition commit gates).
+ */
+const STAMPED_WRITER =
+	/\b(createSectionRecord|saveComponentData|setComponentsData|deleteSectionRecord|duplicateSectionRecord)\s*\(/g;
+const RUN_NAMED =
+	/\bbulkProcessId\b(?!\s*:\s*(?:undefined|null)\b)|\.\.\.runBirth\(|\bBULK_PROCESS_(?:TIPOS\.section|SECTION_TIPO)\b/;
+
+function blankCommentsAndStrings(source: string): string {
+	return (
+		source
+			.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '))
+			.replace(/\/\/[^\n]*/g, (m) => ' '.repeat(m.length))
+			// quoted strings only: a template literal may nest `${…}` code with its own backticks
+			.replace(/'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"/g, (m) => m.replace(/[^\n]/g, ' '))
+	);
+}
+
+function callArgumentsAt(code: string, open: number): string {
+	let depth = 0;
+	for (let i = open; i < code.length; i++) {
+		const ch = code[i] as string;
+		if ('([{'.includes(ch)) depth += 1;
+		else if (')]}'.includes(ch)) {
+			depth -= 1;
+			if (depth === 0) return code.slice(open, i + 1);
+		}
+	}
+	return code.slice(open);
+}
+
+/** The record-writer calls of one source that name no run (`<label>:<line> <writer>`). */
+function unstampedWritesIn(label: string, source: string): string[] {
+	const code = blankCommentsAndStrings(source);
+	const out: string[] = [];
+	for (const match of code.matchAll(STAMPED_WRITER)) {
+		const at = match.index ?? 0;
+		if (/function\s+$/.test(code.slice(Math.max(0, at - 10), at))) continue;
+		const args = callArgumentsAt(code, at + match[0].length - 1);
+		if (RUN_NAMED.test(args)) continue;
+		out.push(`${label}:${code.slice(0, at).split('\n').length} ${match[1]}`);
+	}
+	return out;
+}
+
+describe('census — every record write of a minting tool names the run (RCX-146 review)', () => {
+	const trees = serverTreeSourcesByTool();
+	const minting = [...trees].filter(([, sources]) =>
+		sources.some((source) => RUN_MINT.test(source)),
+	);
+
+	test('FLOOR: the minting trees are seen, with their writes', () => {
+		const tools = minting.map(([tool]) => tool);
+		expect(tools).toContain('tools/tool_import_files');
+		expect(tools).toContain('tools/tool_numisdata_acquisition');
+		expect(tools.length).toBeGreaterThanOrEqual(6);
+		const writes = minting.flatMap(([, sources]) =>
+			sources.flatMap((source) => [...blankCommentsAndStrings(source).matchAll(STAMPED_WRITER)]),
+		);
+		expect(writes.length).toBeGreaterThanOrEqual(30);
+	});
+
+	test('no create/save/delete of a minting tool drops its run', () => {
+		const unstamped = minting.flatMap(([tool, sources]) =>
+			sources.flatMap((source, index) => unstampedWritesIn(`${tool}#${index}`, source)),
+		);
+		expect(unstamped).toEqual([]);
+	});
+
+	test('planted control: an unstamped or literal-null write is seen; a stamped, spread or dd800 write is not', () => {
+		const planted = `
+await saveComponentData({ componentTipo: t, sectionId: id }); // bulkProcessId in a comment
+await createSectionRecord(s, user, new Date(), undefined, { bulkProcessId: undefined });
+await setComponentsData({ ddoMap, label: 'bulkProcessId' });
+await saveComponentData({ componentTipo: t, sectionId: id, bulkProcessId: await runId() });
+await createSectionRecord(s, ...runBirth(context));
+await createSectionRecord(BULK_PROCESS_TIPOS.section, userId);
+await saveComponentData({ sectionTipo: BULK_PROCESS_TIPOS.section, sectionId: bulkId });
+`;
+		expect(unstampedWritesIn('p', planted)).toEqual([
+			'p:2 saveComponentData',
+			'p:3 createSectionRecord',
+			'p:4 setComponentsData',
+		]);
+	});
+});
+
 /* ═════════════════ THE TM ROWS, MEASURED ON THE SUITE DB ═════════════════ */
 
 async function tmRows(sectionId: number): Promise<{ tipo: string; bulk: number | null }[]> {
@@ -327,12 +566,17 @@ describe('the shared import executor attributes every TM row it writes', () => {
 
 	test('a per-record failure is REPORTED, not thrown away with the whole run', async () => {
 		requireReady();
-		// A component tipo that resolves no model: the record itself still writes,
-		// and the run keeps its report — the executor used to let an engine fault
-		// escape and discard createdIds with it.
+		// A field the mapper refused: the record itself still writes, and the run
+		// keeps its report — the executor used to let a per-record fault escape and
+		// discard createdIds with it. (An UNKNOWN tipo no longer reaches the record
+		// loop: it is not a member of the section, so the whole run is refused
+		// before the dd800 mint — RCD-50, import_section_membership_native.)
 		const report = await importMappedRecords(
 			[
-				{ sectionId: IMPORT_ID, fields: [{ component_tipo: 'test999999', values: ['x'] }] },
+				{
+					sectionId: IMPORT_ID,
+					fields: [{ component_tipo: TEXT, values: ['x'], refusal: 'refused by the gate mapper' }],
+				},
 				{ sectionId: CREATED_MARKER_ID, fields: [{ component_tipo: TEXT, values: ['survivor'] }] },
 			],
 			SECTION,

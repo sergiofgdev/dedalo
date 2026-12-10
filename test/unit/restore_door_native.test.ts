@@ -96,11 +96,17 @@ import {
 	verifyBackupArtifact,
 } from '../../src/core/area_maintenance/backup.ts';
 import {
+	MAINTENANCE_STAYS_ON,
 	type RestoreDoorReport,
 	restoreDatabaseNames,
 	runRestoreDoor,
 } from '../../src/core/area_maintenance/restore_door.ts';
+import {
+	type DatabaseIdentity,
+	readDatabaseIdentity,
+} from '../../src/core/area_maintenance/restore_sidecar_identity.ts';
 import { DedaloError } from '../../src/core/errors/dedalo_error.ts';
+import { provisionMediaTreeOrRefuse } from '../../src/core/install/media_tree.ts';
 import {
 	connArgs,
 	type DbConnDescriptor,
@@ -117,7 +123,7 @@ import { lastReconcileRun, REGISTERED_NAMES } from '../../src/core/reconcile/reg
 import { getServerState, setServerState } from '../../src/core/resolve/server_state.ts';
 import { useScratchMediaCopyStores } from '../helpers/media_copy_mock_agent.ts';
 import { escapeLikePattern } from '../helpers/regex_escape.ts';
-import { sweepOrphanScratchDatabases } from '../helpers/scratch_database.ts';
+import { pidIsAlive, sweepOrphanScratchDatabases } from '../helpers/scratch_database.ts';
 import { requireSuiteMariadb, SUITE_MARIADB_DATABASES } from '../helpers/suite_mariadb.ts';
 
 const SCRATCH_PREFIX = 'dedalo_rdoor';
@@ -129,7 +135,10 @@ function registryRecords(): string {
 	return JSON.stringify(REGISTERED_NAMES.map((name) => lastReconcileRun(name)));
 }
 /** What may follow the pid: the door's two derived names. */
-const DERIVED = /^_(?:restoring|pre_restore)_[0-9]{8}_[0-9]{6}$/;
+// The door's stamp is HHMMSS (6 digits); this gate's own nextStamp() minted 5 until
+// 2026-11-30, and the sweep never matched those — two 25 GB orphan sidecars sat on the
+// disk for two months. Both tails are swept; nextStamp() now mints the door's shape.
+const DERIVED = /^_(?:restoring|pre_restore)_[0-9]{8}_[0-9]{5,6}$/;
 
 const admin: DbConnDescriptor = {
 	database: 'postgres',
@@ -140,6 +149,9 @@ const admin: DbConnDescriptor = {
 	socket: config.db.socket,
 };
 const target: DbConnDescriptor = { ...admin, database: TARGET };
+/** The planted 5-digit-stamp orphan and how many of it the sweep left (0 = swept). */
+let plantedOrphan = '';
+let plantedOrphanLeft = -1;
 
 const scratch = mkdtempSync(join(tmpdir(), 'dedalo_restore_door_'));
 const CLEAN = join(scratch, 'clean.custom.backup');
@@ -236,7 +248,7 @@ let stampCounter = 0;
 /** Distinct, identifier-safe stamps per run (a real run uses the clock). */
 function nextStamp(): string {
 	stampCounter += 1;
-	return `20260903_${String(100000 + stampCounter).slice(1)}`;
+	return `20260903_${String(1000000 + stampCounter).slice(1)}`;
 }
 
 // The whole plan runs publication_apis (phase 4, dry) and media_copy (phase 5, APPLY),
@@ -246,6 +258,17 @@ function nextStamp(): string {
 // unarmed test process — door tripwire rule 7).
 let pubhostBase: ReturnType<typeof useScratchMediaCopyStores> | null = null;
 
+/** The target's database-level identity before any restore (RCX-067/068). */
+let targetIdentity: DatabaseIdentity | null = null;
+const identityCtx = { conn: admin, maintenanceDatabase: 'postgres' };
+
+/** The identity minus what legitimately differs between two databases (owner entries). */
+function comparable(identity: DatabaseIdentity | null) {
+	if (identity === null) return null;
+	const { owner: _owner, acl, ...rest } = identity;
+	return { ...rest, acl: acl.filter((entry) => !entry.is_owner) };
+}
+
 beforeAll(async () => {
 	pubhostBase = useScratchMediaCopyStores();
 	if (!READY) return;
@@ -253,14 +276,48 @@ beforeAll(async () => {
 	// per diffusion target the ontology declares: acquire the lane's suite MariaDB first
 	// (PUB-05) so every such pool is proved to land there, never on an installation's.
 	await requireSuiteMariadb(import.meta.path, SUITE_MARIADB_DATABASES());
+	// Legs 7/10 judge `held` over the REAL counters_media step, which reads the media
+	// tree: an INSTALLED root (the type folders the installer provisions), built here
+	// through the installer's own door — never inherited from a file that ran first. A
+	// root with no type folder is EMPTY (unjudgeable, held), a different situation.
+	// ASSERTED, not assumed (provisionMediaTreeOrRefuse): provisionMediaTree reports per-directory failures
+	// instead of throwing, and a half-built root would surface later as an
+	// unrelated `held` mismatch (counters_media EMPTY) instead of its cause.
+	// Named, never ambient (media_tree_provision_native: every test call names its
+	// root): the SUITE root, which exists only while the test-media seam is armed.
+	const suiteMediaRoot = config.media.testRoot;
+	if (suiteMediaRoot === null)
+		throw new Error('restore_door_native: the test-media seam is not armed');
+	provisionMediaTreeOrRefuse({ root: suiteMediaRoot }, 'restore_door_native');
+	// The orphan shape that once escaped the sweep (a 5-digit stamp, a dead pid):
+	// planted, then the sweep must drop it (red on the old {6}-only grammar).
+	let deadPid = 99_000;
+	while (pidIsAlive(deadPid)) deadPid += 1;
+	plantedOrphan = `${SCRATCH_PREFIX}${deadPid}_restoring_20260903_12345`;
+	await runPsql(admin, ['-c', `CREATE DATABASE "${plantedOrphan}"`]);
 	await sweepOrphanScratchDatabases(admin, SCRATCH_PREFIX, { derivedSuffix: DERIVED });
+	plantedOrphanLeft = (await databasesLike(plantedOrphan)).length;
+	await runPsql(admin, ['-c', `DROP DATABASE IF EXISTS "${plantedOrphan}" WITH (FORCE)`]);
 	for (const name of await databasesLike(TARGET)) {
 		await runPsql(admin, ['-c', `DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`]);
 	}
 	// The OLD contents: a database that is NOT the archive, so "untouched" and
 	// "the previous copy survives" are both distinguishable from the restore.
-	const created = await runPsql(admin, ['-c', `CREATE DATABASE "${TARGET}"`]);
-	expect(created.stderr).toBe('');
+	// RCX-067/068: a target the cluster's defaults would NOT reproduce — the C locale
+	// (template0 here is en_US.UTF-8), PUBLIC revoked as the installer does, one extra
+	// grant with its grant option — so a sidecar built from defaults is a visible diff.
+	const created = await runPsql(admin, [
+		'-v',
+		'ON_ERROR_STOP=1',
+		'-c',
+		`CREATE DATABASE "${TARGET}" TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C'`,
+		'-c',
+		`REVOKE CONNECT, TEMPORARY ON DATABASE "${TARGET}" FROM PUBLIC`,
+		'-c',
+		`GRANT CONNECT ON DATABASE "${TARGET}" TO pg_monitor WITH GRANT OPTION`,
+	]);
+	expect(created.exitCode).toBe(0);
+	targetIdentity = await readDatabaseIdentity(identityCtx, TARGET);
 	const seeded = await runPsql(target, [
 		'-c',
 		"CREATE TABLE restore_door_sentinel (v text); INSERT INTO restore_door_sentinel VALUES ('old contents')",
@@ -295,6 +352,11 @@ describe.if(READY)('restore door — the artifact, the writers, the failure, the
 		expect(await databasesLike(TARGET)).toEqual([TARGET]);
 		// The rehearsal leg relies on the scratch target NOT being the configured one.
 		expect(config.db.database).not.toBe(TARGET);
+	});
+
+	test("0. the orphan sweep drops a dead pid's 5-digit-stamp sidecar (the shape that leaked 25 GB)", () => {
+		expect(plantedOrphan).toContain('_restoring_20260903_12345');
+		expect(plantedOrphanLeft).toBe(0);
 	});
 
 	test('1. a truncated artifact is refused before any write', async () => {
@@ -432,6 +494,9 @@ describe.if(READY)('restore door — the artifact, the writers, the failure, the
 			expect(error.code).toBe('recovery.restore_failed');
 			expect(error.message).toContain('sidecar dropped');
 			expect(error.message).toContain('end of file');
+			// RCX-213: a refusal after the quiesce phase says the stamp stays on
+			expect(error.message).toContain(MAINTENANCE_STAYS_ON);
+			expect(error.coordinates?.maintenance_mode).toBe('on');
 			expect(await databasesLike(TARGET)).toEqual([TARGET]);
 			expect(await fingerprint(TARGET)).toBe(before);
 			expect(await scalar(TARGET, 'SELECT v FROM restore_door_sentinel')).toBe('old contents');
@@ -441,6 +506,37 @@ describe.if(READY)('restore door — the artifact, the writers, the failure, the
 			// restore failed still wants a restarted engine to refuse ordinary logins.
 			expect(getServerState().maintenance_mode).toBe(true);
 			setServerState({ maintenance_mode: false });
+		},
+		RESTORE_TIMEOUT_MS,
+	);
+
+	test(
+		'3b. a REHEARSAL refused after the quiesce phase does NOT claim maintenance mode is on (W8 review2 #5)',
+		async () => {
+			// Same genuine mid-restore failure as leg 3 (its wrapper), but no
+			// configuredDatabase: the door compares against the suite config, so this is
+			// `--database other` — nothing was stamped, and the refusal must not say so.
+			setServerState({ maintenance_mode: false });
+			const wrapper = join(scratch, 'pg_restore_midfail.sh');
+			expect(existsSync(wrapper)).toBe(true);
+			const seam = recorder();
+			const error = await refusal(
+				runRestoreDoor({
+					artifact: CLEAN,
+					connection: target,
+					pgRestoreBin: wrapper,
+					reconcile: seam.run,
+					journalDir: JOURNAL_DIR,
+					stamp: nextStamp(),
+				}),
+			);
+			expect(error.code).toBe('recovery.restore_failed');
+			expect(error.message).toContain('end of file');
+			expect(error.message).not.toContain(MAINTENANCE_STAYS_ON);
+			expect(error.coordinates?.maintenance_mode).toBeUndefined();
+			expect(getServerState().maintenance_mode).toBe(false);
+			expect(await databasesLike(TARGET)).toEqual([TARGET]);
+			expect(seam.calls).toEqual([]);
 		},
 		RESTORE_TIMEOUT_MS,
 	);
@@ -468,6 +564,15 @@ describe.if(READY)('restore door — the artifact, the writers, the failure, the
 			});
 			// The target IS the archive now.
 			expect(await scalar(TARGET, 'SELECT count(*) FROM dd_ontology')).toBe(suiteOntologyRows);
+			// …and still the SAME DATABASE to the cluster (RCX-067/068): UTF8, the target's
+			// locale, its ACL — PUBLIC still cannot connect, pg_monitor's grant survives.
+			expect(targetIdentity?.collate).toBe('C');
+			expect(comparable(await readDatabaseIdentity(identityCtx, TARGET))).toEqual(
+				comparable(targetIdentity),
+			);
+			expect(
+				await scalar('postgres', `SELECT has_database_privilege('public', '${TARGET}', 'CONNECT')`),
+			).toBe('f');
 			expect(await scalar(TARGET, "SELECT to_regclass('public.restore_door_sentinel')::text")).toBe(
 				'',
 			);
@@ -651,6 +756,37 @@ describe.if(READY)('restore door — the artifact, the writers, the failure, the
 			const journal = JSON.parse(readFileSync(join(JOURNAL_DIR, `${stamp}.json`), 'utf8'));
 			expect(journal.mode).toBe('rehearsal');
 			expect(journal.reconcile).toBeNull();
+		},
+		RESTORE_TIMEOUT_MS,
+	);
+
+	test(
+		'12. no target yet: the restored database gets the installer isolation (PUBLIC cannot connect) and UTF8',
+		async () => {
+			for (const name of await databasesLike(TARGET)) {
+				await runPsql(admin, ['-c', `DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`]);
+			}
+			const report = await runRestoreDoor({
+				artifact: CLEAN,
+				connection: target,
+				pgRestoreBin: pgRestoreBin as string,
+				reconcile: recorder().run,
+				journalDir: JOURNAL_DIR,
+				stamp: nextStamp(),
+			});
+			expect(report.previous).toBeNull();
+			const fresh = await readDatabaseIdentity(identityCtx, TARGET);
+			expect(fresh?.encoding).toBe('UTF8');
+			expect(fresh?.acl.filter((entry) => !entry.is_owner)).toEqual([]);
+			expect(
+				await scalar('postgres', `SELECT has_database_privilege('public', '${TARGET}', 'CONNECT')`),
+			).toBe('f');
+			expect(
+				await scalar(
+					'postgres',
+					`SELECT has_database_privilege('public', '${TARGET}', 'TEMPORARY')`,
+				),
+			).toBe('f');
 		},
 		RESTORE_TIMEOUT_MS,
 	);

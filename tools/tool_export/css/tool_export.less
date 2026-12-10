@@ -939,6 +939,12 @@
 				min-width: 2.2rem;
 				padding: 0.2rem 0.6rem;
 
+				// phone: a tap target (@phone_hit_target, tool_responsive.less): « ‹ › » were 33px wide
+				@media screen and (max-width: @width_break_point_phone) {
+					min-width: 44px;
+					min-height: 44px;
+				}
+
 				&:disabled {
 					opacity: 0.35;
 					cursor: not-allowed;
@@ -1035,6 +1041,16 @@
 				line-height: 1.45;
 				color: @color_grey_4;
 				font-variant-numeric: tabular-nums;
+
+				// phone: stays a TABLE at its content width. tool_responsive's
+				// last-resort `table {display:block; max-width:100%}` crushed the
+				// columns to the screen (a link cell 17px wide); this grid already
+				// scrolls inside .export_data_container, its own box
+				@media screen and (max-width: @width_break_point_phone) {
+					display: table;
+					max-width: none;
+					overflow-x: visible;
+				}
 
 				// sticky header
 				.row_header > th {

@@ -22,6 +22,7 @@
 import { mkdir, open, readdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { privateDir } from '../../../config/env.ts';
+import { wireMessage } from '../../errors/convert.ts';
 import { DedaloError, isDedaloError } from '../../errors/dedalo_error.ts';
 import { writeTextFileDurablyAsync } from '../../files/durable_async.ts';
 import type { ReleasePlan, ReleaseStep } from '../catalog_file.ts';
@@ -118,6 +119,12 @@ export interface RunJournal {
 	 * restore). Until then the run blocks every new run (unclosedRestore, D-2).
 	 */
 	restore_closed?: { at: string; note: string };
+	/**
+	 * ROLLED_BACK_CODE closed by a human (`bun run update abort <note>`) who keeps
+	 * the run's target tree on purpose (RCX-152). Until then the order stands: the
+	 * target tree boots red and never confirms (orderedRollback, run/boot.ts).
+	 */
+	rollback_closed?: { at: string; note: string };
 }
 
 /**
@@ -163,13 +170,16 @@ export function createRunJournal(input: {
 }
 
 /**
- * The journal's sentence for a failure: the vetted public sentence of a
+ * The journal's sentence for a failure: the disclosure-laddered sentence of a
  * DedaloError, else a pointer to the log — the raw exception text goes to the
  * server log under `where`, never into the journal the panel shows (SEC-18).
  */
 export function failureSentence(where: string, error: unknown): string {
 	console.error(`[update run] ${where}:`, error);
-	if (isDedaloError(error) && error.publicMessage !== undefined) return error.publicMessage;
+	// THE disclosure ladder (convert.ts wireMessage): a public code's vetted
+	// sentence; an operator/internal code's REGISTRY sentence — its publicMessage
+	// never reaches the panel journal (W5 review 3 #4)
+	if (isDedaloError(error) && error.publicMessage !== undefined) return wireMessage(error);
 	return `${where} (see the server log)`;
 }
 
@@ -328,9 +338,85 @@ export async function unclosedRestore(root: string): Promise<RunJournal | null> 
 	return open?.ok === true ? open.journal : null;
 }
 
+/**
+ * THE CODE ROLLBACK A RUN ORDERED AND NOBODY CARRIED OUT (RCX-152), or null: the
+ * NEWEST journal, when it ended ROLLED_BACK_CODE and no human closed it. The order
+ * lives in the journal, not in the process that gave it — so a restart of the
+ * target tree (Restart=always, a reboot) still boots red and never confirms. A
+ * newer run supersedes it; whether THIS tree is the one ordered out is the boot's
+ * question (run/boot.ts, runsTargetTree). An unreadable newest file → null here:
+ * blockingRun already refuses on it.
+ */
+export async function orderedRollback(root: string): Promise<RunJournal | null> {
+	const newest = (await readRunJournals(root)).at(-1);
+	if (newest?.ok !== true) return null;
+	const { journal } = newest;
+	return journal.state === 'ROLLED_BACK_CODE' && journal.rollback_closed === undefined
+		? journal
+		: null;
+}
+
+/** The human's close of an ordered code rollback (pure; the caller writes it). */
+export function closeRollback(journal: RunJournal, note: string): RunJournal {
+	return { ...journal, rollback_closed: { at: new Date().toISOString(), note } };
+}
+
 /** The human's close of a NEEDS_DB_RESTORE run (pure; the caller writes it). */
 export function closeRestore(journal: RunJournal, note: string): RunJournal {
 	return { ...journal, restore_closed: { at: new Date().toISOString(), note } };
+}
+
+/**
+ * WHY THE RUN DOOR REFUSES A NEW RUN NOW, or null (RCX-302) — the ONE answer both
+ * the start door (executor.ts refuseWhileInFlight) and the panel's `update_run`
+ * readiness line (status.ts) read, so the panel can never say ready while the
+ * door refuses. Order is the door's: an unclosed database restore first (D-2),
+ * then a torn journal, then a run in flight.
+ */
+export interface RunDoorBlock {
+	reason: 'restore_pending' | 'journal_unreadable' | 'run_in_flight';
+	run_id: string | null;
+	state: RunState | null;
+	/** journal_unreadable: the file and why. */
+	file?: string;
+	cause?: string;
+}
+
+export async function runDoorBlock(root: string): Promise<RunDoorBlock | null> {
+	try {
+		return await journalDoorBlock(root);
+	} catch (error) {
+		// A runs root that cannot be LISTED (ENOTDIR, EACCES, EIO…) proves no run
+		// is out of flight either: the door's own typed answer, never a raw fs
+		// error escaping the start door (W9 review3 #11). A non-fs throw is a bug.
+		const cause = (error as { code?: unknown }).code;
+		if (typeof cause !== 'string') throw error;
+		return { reason: 'journal_unreadable', run_id: null, state: null, file: root, cause };
+	}
+}
+
+/** {@link runDoorBlock} over a listable root. */
+async function journalDoorBlock(root: string): Promise<RunDoorBlock | null> {
+	const pending = await unclosedRestore(root);
+	if (pending !== null) {
+		return { reason: 'restore_pending', run_id: pending.run_id, state: pending.state };
+	}
+	const blocking = await blockingRun(root);
+	if (blocking === null) return null;
+	if (!blocking.ok) {
+		return {
+			reason: 'journal_unreadable',
+			run_id: null,
+			state: null,
+			file: blocking.file,
+			cause: blocking.reason,
+		};
+	}
+	return {
+		reason: 'run_in_flight',
+		run_id: blocking.journal.run_id,
+		state: blocking.journal.state,
+	};
 }
 
 /**

@@ -22,6 +22,7 @@
  *
  * PURE, ZERO-DEPENDENCY: node: builtins and ../layout only.
  */
+import { DATABASE_NAME } from '../exec_contract';
 import type { WebServer } from '../layout';
 
 /** The v2.env keys init sets (every other template line is kept). */
@@ -63,7 +64,8 @@ export const VALUE_GRAMMARS = Object.freeze({
   socket: /^\/[A-Za-z0-9._/-]{1,200}$/,
   port: /^[0-9]{1,5}$/,
   user: /^[A-Za-z0-9_.@-]{1,80}$/,
-  db: /^[A-Za-z0-9_.@-]{1,80}$/,
+  // THE one database-name grammar (exec_contract.ts DATABASE_NAME): the same object, never a copy.
+  db: DATABASE_NAME,
   entity: /^[A-Za-z0-9_.-]{1,80}$/,
   // Any VISIBLE character, letters of every script included (ñ, ç, ü…): written as UTF-8, read
   // back as the same bytes by PHP, Bun and systemd. Refused: whitespace, control/format/private/
@@ -123,6 +125,201 @@ export function checkValue(field: string, cls: ValueClass, value: unknown): stri
     if (port < 1 || port > 65535) throw new ApiConfigRefused(field, 'must be a port between 1 and 65535');
   }
   return value;
+}
+
+/* ── the databases the draft names, and the account that reads them ──────────────────── */
+
+/**
+ * The draft-only `databases` block (draft.ts DraftDatabases): the NAMES of the MariaDB databases
+ * the public APIs read — never an account, never a password (owner decision 2026-11-28). Why a
+ * block would be refused, or null: each name in the `db` grammar (the one DB_NAMES and
+ * `$DEFAULT_DDBB` are written under), `v2` not empty and without a repeat.
+ */
+export function databaseNamesProblem(databases: { readonly v2?: unknown; readonly v1?: unknown }): string | null {
+  const { v2, v1 } = databases;
+  if (v2 === undefined && v1 === undefined) return 'databases names no database (v2 and v1 are both missing)';
+  if (v2 !== undefined) {
+    if (!Array.isArray(v2) || v2.length === 0) return 'databases.v2 must be a list of at least one database name';
+    for (const [index, name] of v2.entries()) {
+      if (typeof name !== 'string' || !VALUE_GRAMMARS.db.test(name)) return `databases.v2[${index}] is not a database name (${VALUE_GRAMMARS.db.source})`;
+    }
+    if (new Set(v2).size !== v2.length) return 'databases.v2 names a database twice';
+  }
+  if (v1 !== undefined && (typeof v1 !== 'string' || !VALUE_GRAMMARS.db.test(v1))) return `databases.v1 is not a database name (${VALUE_GRAMMARS.db.source})`;
+  return null;
+}
+
+/**
+ * The host part of the MariaDB account an API connects as, from how that API reaches MariaDB:
+ * through the local socket MariaDB sees the client as `localhost`; over TCP as the address the
+ * connection comes from — `127.0.0.1` for a MariaDB on this server (never `localhost`: MariaDB
+ * keeps the two apart), and any host (`%`) for a MariaDB on another machine, which sees this
+ * server under an address init cannot know.
+ */
+export function accountHostPart(connection: { readonly socket: string | null; readonly host: string }): string {
+  if (connection.socket !== null) return 'localhost';
+  return connection.host === '127.0.0.1' ? connection.host : '%';
+}
+
+/** What stands for the password in the printed statements: it is typed after them and never shown. */
+export const PASSWORD_PLACEHOLDER = '<the password you will type next>';
+
+/**
+ * The exact MariaDB statements that create the READ-ONLY account the public APIs connect as: one
+ * CREATE USER per host part, one `GRANT SELECT` per database and host part — SELECT and nothing
+ * else, on the named databases and nothing else. Every value passed its grammar (no quote, no
+ * backtick, no backslash can be in a `user` or `db`), so the lines paste as they are. A `_` in a
+ * database name is written `\_`: in a database-level GRANT MariaDB reads a bare `_` as "any one
+ * character", so `web_a` would also grant `webXa`.
+ */
+export function readOnlyAccountStatements(user: string, hostParts: readonly string[], databases: readonly string[]): string[] {
+  checkValue('the account', 'user', user);
+  for (const [index, name] of databases.entries()) checkValue(`database ${index + 1}`, 'db', name);
+  const hosts = [...new Set(hostParts)];
+  for (const host of hosts) if (host !== '%') checkValue('the account host', 'host', host);
+  const names = [...new Set(databases)];
+  return [
+    ...hosts.map(host => `CREATE USER IF NOT EXISTS '${user}'@'${host}' IDENTIFIED BY '${PASSWORD_PLACEHOLDER}';`),
+    ...hosts.flatMap(host => names.map(name => `GRANT SELECT ON \`${name.replace(/_/g, '\\_')}\`.* TO '${user}'@'${host}';`)),
+  ];
+}
+
+/* ── the account init creates itself (owner decision 2026-11-30) ─────────────────────── */
+
+/**
+ * THE CHARACTER CLASSES OF A GENERATED PASSWORD — at least one of each, so that a MariaDB with a
+ * password-rule plugin takes it (simple_password_check's defaults ask for an upper-case letter, a
+ * lower-case one, a digit and one other character; review d85c7665e6 F2: forty letters and digits
+ * were refused with ERROR 1819, and every later run sent the same shape again).
+ *
+ * The signs are the few that mean nothing to ANY reader of the password: MariaDB's `'…'` string
+ * and the client that carries it, the option file's `password='…'`, v2.env's `KEY='…'` as Bun,
+ * systemd and the agent's parser read it, and the v1 configuration's single-quoted literal. So
+ * no quote, backslash, `$`, `#`, `;`, `=`, space or shell sign: `-` `_` `.` `+` `:` only.
+ */
+export const GENERATED_PASSWORD_CLASSES = Object.freeze(['ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz', '0123456789', '-_.+:'] as const);
+/** Every character a generated password may hold. */
+export const GENERATED_PASSWORD_ALPHABET = GENERATED_PASSWORD_CLASSES.join('');
+export const GENERATED_PASSWORD_LENGTH = 40;
+/** How many times a draw may be thrown away (it lacked a class, or the source gave unusable bytes) before the source is called broken. */
+const GENERATED_PASSWORD_DRAWS = 64;
+
+/** GENERATED_PASSWORD_LENGTH characters drawn evenly from the alphabet (a byte that would favour its first characters is passed over); shorter when the source ran dry. */
+function drawPassword(random: (count: number) => Uint8Array): string {
+  const size = GENERATED_PASSWORD_ALPHABET.length;
+  const even = 256 - (256 % size);
+  const usable = [...random(4 * GENERATED_PASSWORD_LENGTH)].filter(byte => byte < even).slice(0, GENERATED_PASSWORD_LENGTH);
+  return usable.map(byte => GENERATED_PASSWORD_ALPHABET[byte % size]).join('');
+}
+
+/** Whole, and holding a character of every class. */
+function passwordFits(password: string): boolean {
+  if (password.length !== GENERATED_PASSWORD_LENGTH) return false;
+  return GENERATED_PASSWORD_CLASSES.every(cls => [...password].some(char => cls.includes(char)));
+}
+
+/**
+ * The password of the account init creates: GENERATED_PASSWORD_LENGTH characters drawn evenly
+ * from GENERATED_PASSWORD_ALPHABET, drawn again whole until it holds one of every class (every
+ * password that does is as likely as any other). `random` is node:crypto's randomBytes in
+ * production. Never shown, never logged.
+ */
+export function generatedPassword(random: (count: number) => Uint8Array): string {
+  for (let draw = 0; draw < GENERATED_PASSWORD_DRAWS; draw += 1) {
+    const password = drawPassword(random);
+    if (passwordFits(password)) return checkValue('the generated password', 'secret', password);
+  }
+  throw new ApiConfigRefused('the generated password', 'the random source gave no usable byte');
+}
+
+/** The account one API configuration file already holds, and where that file says MariaDB is. */
+export interface WrittenAccount {
+  readonly user: string;
+  readonly password: string;
+  readonly socket: string | null;
+}
+
+function writtenAccount(user: string | undefined, password: string | undefined, socket: string | undefined): WrittenAccount | null {
+  try {
+    return {
+      user: checkValue('the account', 'user', user),
+      password: checkValue('the password', 'secret', password),
+      socket: socket === undefined || socket === '' ? null : checkValue('the socket', 'socket', socket),
+    };
+  } catch (error) {
+    if (error instanceof ApiConfigRefused) return null;
+    throw error;
+  }
+}
+
+/**
+ * The account a v2.env on this server holds (`parse`: src/env_file.ts parseEnvFile, injected as
+ * for the round trip), or null when the file does not read as one init wrote: every value must
+ * pass the grammar it was written under.
+ */
+export function readV2Account(text: string, parse: (text: string, path: string) => Record<string, string>): WrittenAccount | null {
+  let env: Record<string, string>;
+  try {
+    env = parse(text, 'v2.env');
+  } catch {
+    return null;
+  }
+  return writtenAccount(env.DB_USER, env.DB_PASSWORD, env.DB_SOCKET);
+}
+
+/**
+ * The account AND where it connects, as one API's configuration file on this server holds them:
+ * the last screen's read-only check on a run that wrote neither file (C8 S1 F4 / S2 F5 / S3 F3:
+ * a re-run said nothing about the account). Never printed but its user and databases.
+ */
+export interface HeldConnection extends WrittenAccount {
+  readonly host: string;
+  readonly port: string;
+  readonly databases: readonly string[];
+}
+
+/** The v2.env connection (readV2Account + DB_HOST, DB_PORT, DB_NAMES), or null as readV2Account. */
+export function readV2Connection(text: string, parse: (text: string, path: string) => Record<string, string>, defaultPort: string): HeldConnection | null {
+  const account = readV2Account(text, parse);
+  if (account === null) return null;
+  const env = parse(text, 'v2.env'); // readV2Account parsed it already
+  const databases = (env.DB_NAMES ?? '').split(',').filter(name => DATABASE_NAME.test(name));
+  return { ...account, host: env.DB_HOST || 'localhost', port: env.DB_PORT || defaultPort, databases };
+}
+
+/** The v1 connection (readV1Account + host, port, `$DEFAULT_DDBB`), or null as readV1Account. */
+export function readV1Connection(text: string, defaultPort: string): HeldConnection | null {
+  const account = readV1Account(text);
+  if (account === null) return null;
+  const { lines } = split(text);
+  const one = (pattern: RegExp): string | undefined => {
+    const found = lines.flatMap(line => pattern.exec(line)?.slice(1, 2) ?? []);
+    return found.length === 1 ? found[0] : undefined;
+  };
+  const db = one(/^\s*\$DEFAULT_DDBB\s*=\s*'([^'\\]*)'\s*;\s*$/);
+  const port = one(/^\s*define\(\s*'MYSQL_DEDALO_DB_PORT_CONN'\s*,\s*'?(\d{1,5})'?\s*\);\s*$/);
+  return {
+    ...account,
+    host: v1Defined(lines, 'MYSQL_DEDALO_HOSTNAME_CONN') ?? 'localhost',
+    port: port ?? defaultPort,
+    databases: db !== undefined && DATABASE_NAME.test(db) ? [db] : [],
+  };
+}
+
+/** One `define('KEY', '<value>');` of the v1 configuration, as init writes it; undefined when absent, repeated or not a plain literal. */
+function v1Defined(lines: readonly string[], key: string): string | undefined {
+  const pattern = new RegExp(`^\\s*define\\(\\s*'${escapeRegex(key)}'\\s*,\\s*'([^'\\\\]*)'\\s*\\);\\s*$`);
+  const found = lines.flatMap(line => {
+    const match = pattern.exec(line);
+    return match === null ? [] : [match[1] as string];
+  });
+  return found.length === 1 ? found[0] : undefined;
+}
+
+/** The account a v1 `server_config_api.php` on this server holds, or null (as readV2Account). */
+export function readV1Account(text: string): WrittenAccount | null {
+  const { lines } = split(text);
+  return writtenAccount(v1Defined(lines, 'MYSQL_DEDALO_USERNAME_CONN'), v1Defined(lines, 'MYSQL_DEDALO_PASSWORD_CONN'), v1Defined(lines, 'MYSQL_DEDALO_SOCKET_CONN'));
 }
 
 /* ── the templates: exactly-one-line replacement ─────────────────────────────────────── */

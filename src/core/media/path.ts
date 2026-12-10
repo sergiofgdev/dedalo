@@ -20,6 +20,7 @@
  */
 
 import { resolve, sep } from 'node:path';
+import { catalogEntry } from '../../config/catalog/index.ts';
 import { config } from '../../config/config.ts';
 import {
 	assertValidQuality,
@@ -112,6 +113,22 @@ export interface MediaLocation {
  * {@link mediaFileId}, which an image's `properties.image_id` stem overrides.
  * Both tipos pass the identifier gate; section_id must be a positive integer.
  */
+/**
+ * THE media file-name grammar's variable parts — ONE definition, read by the
+ * builder below AND by every parser of an engine-named file
+ * (counter_reconcile.MEDIA_IDENTIFIER), so a name the engine writes is always one
+ * the engine reads back (RCX-097 review).
+ *
+ * A media lang is `lg-` + lower-case letters/digits: NO underscore. The `_` is the
+ * identifier's field separator; a lang carrying one let a user-named file smuggle
+ * a forged `_{section}_{id}` tail past an end-anchored parser.
+ */
+export const MEDIA_LANG_GRAMMAR = 'lg-[a-z0-9]+';
+/** A media file extension: letters/digits, either case (PHP-era masters keep `.TIF`). */
+export const MEDIA_EXTENSION_GRAMMAR = '[A-Za-z0-9]+';
+const MEDIA_LANG = new RegExp(`^${MEDIA_LANG_GRAMMAR}$`);
+const MEDIA_EXTENSION = new RegExp(`^${MEDIA_EXTENSION_GRAMMAR}$`);
+
 export function buildMediaIdentifier(identity: MediaIdentity): string {
 	const componentTipo = assertValidTipo(identity.componentTipo, 'media identifier component_tipo');
 	const sectionTipo = assertValidTipo(identity.sectionTipo, 'media identifier section_tipo');
@@ -125,7 +142,7 @@ export function buildMediaIdentifier(identity: MediaIdentity): string {
 	if (identity.lang !== null && identity.lang !== '') {
 		// lang is a controlled 'lg-*' code; the gate lives in the section read layer,
 		// here we only guard the charset so it can't inject a path separator.
-		if (!/^lg-[a-z0-9_]+$/.test(identity.lang)) {
+		if (!MEDIA_LANG.test(identity.lang)) {
 			throw new DedaloError('media.invalid_identifier', {
 				message: `Invalid media identifier lang '${identity.lang}'`,
 				coordinates: { section_tipo: sectionTipo, component_tipo: componentTipo },
@@ -144,8 +161,11 @@ export function buildMediaIdentifier(identity: MediaIdentity): string {
  *
  * - a path separator (`/`, `\`), NUL or any control character, and the whole
  *   value `.` / `..` — a stem names a file, never a folder;
- * - `"`, `<`, `>` — the T0-10 attribute law (`normalizeAdditionalPath` refuses
- *   the same set for the bucket);
+ * - `"`, `<`, `>` — the T0-10 attribute law — and `&`, `#`, `?`, `%`, which
+ *   change what the stem MEANS where it is spelled raw (RCD-17, see
+ *   NOT_A_FILE_STEM); `normalizeAdditionalPath` refuses the same characters
+ *   (bar the interior `/`) for the bucket folder, which reaches the same URLs
+ *   and href;
  * - a stem the media-protection grammar (`protection.ts MEDIA_FILENAME_GRAMMAR`)
  *   parses as ANOTHER record's file — with a TIPO-shaped section token (letters
  *   then digits); an all-digit token (a camera default, IMG_20230512_142233) names no record. The web server maps a file to its record
@@ -155,7 +175,7 @@ export function buildMediaIdentifier(identity: MediaIdentity): string {
  *   is accepted; one that does not parse at all stays login-only by design.
  */
 export function assertMediaFileStem(value: string, identity: MediaIdentity): string {
-	const why = stemRefusal(value, identity);
+	const why = mediaFileStemRefusal(value, identity);
 	if (why !== null) {
 		throw new DedaloError('media.invalid_identifier', {
 			message: `image_id file name '${value}' for ${identity.componentTipo} on ${identity.sectionTipo}/${identity.sectionId} ${why}`,
@@ -180,10 +200,27 @@ export function isMediaFileStemName(value: string): boolean {
 	return !NOT_A_FILE_STEM.test(value);
 }
 
-/** Why a stem is refused (see assertMediaFileStem), or null when it is a file name of THIS record. */
-function stemRefusal(value: string, identity: MediaIdentity): string | null {
+/**
+ * Whether a STORED value can name a file in a folder at all — one path segment:
+ * not empty, `.` or `..`, no `/` and no NUL. Wider than the stem law on purpose
+ * (RCD-17 residual): a stem written before the law narrowed (`R&D_1`, `inv#3`,
+ * a PHP-era `"`) is refused at every media door, yet its masters are on disk
+ * under exactly that name. The stem LOCK must still SEE them
+ * ({@link buildStoredStemLocation}), or a rename silently orphans them.
+ */
+export function isStoredStemSegment(value: string): boolean {
+	return !NOT_A_PATH_SEGMENT.test(value);
+}
+
+/**
+ * Why a stem is refused (see assertMediaFileStem), or null when it is a file name
+ * of THIS record — pure. The stem lock asks it to word its refusal: files under a
+ * refused stored stem cannot be reached by the record's media doors, so their
+ * remedy is not "delete the media first".
+ */
+export function mediaFileStemRefusal(value: string, identity: MediaIdentity): string | null {
 	if (NOT_A_FILE_STEM.test(value)) {
-		return 'is not a file name (empty, a path segment, a control character or one of / \\ " < >)';
+		return 'is not a file name (empty, a path segment, a control character or one of / \\ " < > & # ? %)';
 	}
 	const owner = stemRecord(value);
 	if (owner === null) return null;
@@ -203,7 +240,7 @@ function stemRefusal(value: string, identity: MediaIdentity): string | null {
  * section tipo can be — no record's marker exists for them, so the web server
  * publishes nothing by them, and no door reads them as another record's file.
  */
-function stemRecord(value: string): { sectionTipo: string; sectionId: number } | null {
+export function stemRecord(value: string): { sectionTipo: string; sectionId: number } | null {
 	const parsed = MEDIA_FILE_RECORD_GRAMMAR.exec(`${value}.x`);
 	const sectionTipo = parsed?.[1] ?? '';
 	if (!isValidTipo(sectionTipo)) return null;
@@ -213,10 +250,20 @@ function stemRecord(value: string): { sectionTipo: string; sectionId: number } |
 /**
  * What a file stem may not be: empty, `.` or `..`, or carry a separator, NUL or
  * any C0 control / DEL (a control character IS the refusal, hence the lint
- * suppression), or the T0-10 attribute set.
+ * suppression), the T0-10 attribute set, or a character that changes what the
+ * stem MEANS where it is spelled raw (RCD-17): `#` `?` end a URL path (every
+ * media URL — mediaUrlOf, defaultRasterUrl, the client — is a plain
+ * concatenation), `%` starts an escape (`a%20b` would address `a b`), and `&`
+ * starts an XML entity in the SVG envelope's xlink:href. The stem is a FILE
+ * NAME the curator types, so one law here — refused at every door — is the
+ * whole fix; no URL producer escapes it.
  */
 // biome-ignore lint/suspicious/noControlCharactersInRegex: the control range IS the refusal
-const NOT_A_FILE_STEM = /^\.{0,2}$|[/\\\u0000-\u001f\u007f"<>]/;
+const NOT_A_FILE_STEM = /^\.{0,2}$|[/\\\u0000-\u001f\u007f"<>&#?%]/;
+
+/** What can be no single path segment (see isStoredStemSegment). */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: NUL IS the refusal
+const NOT_A_PATH_SEGMENT = /^\.{0,2}$|[/\u0000]/;
 
 /** The media-protection filename grammar, anchored (see assertMediaFileStem). */
 const MEDIA_FILE_RECORD_GRAMMAR = new RegExp(`^${MEDIA_FILENAME_GRAMMAR}`);
@@ -260,10 +307,49 @@ export function buildMediaLocation(
 	extension: string,
 	opts: MediaPathOptions,
 ): MediaLocation {
+	return locationNamed(spec, identity, quality, extension, opts, () => mediaFileId(identity, opts));
+}
+
+/**
+ * The location of a file named by a STORED image_id stem, WITHOUT the stem law —
+ * for the stem LOCK alone (media/stem_rules.ts filesUnderStem), which asks
+ * whether files exist under the value a save is about to replace. That value may
+ * be one the law now refuses (written before it narrowed, RCD-17) or one naming
+ * another record's files; its files are still on disk under it. Only a value
+ * that is no single path segment is refused here (`media.invalid_identifier`),
+ * and the result is confined to the media root like every location.
+ * `opts.fileIdOverride` is ignored: the stem is the argument.
+ */
+export function buildStoredStemLocation(
+	spec: MediaTypeSpec,
+	identity: MediaIdentity,
+	stem: string,
+	quality: string,
+	extension: string,
+	opts: MediaPathOptions,
+): MediaLocation {
+	if (!isStoredStemSegment(stem)) {
+		throw new DedaloError('media.invalid_identifier', {
+			message: `stored image_id value '${stem}' for ${identity.componentTipo} on ${identity.sectionTipo}/${identity.sectionId} is no single path segment`,
+			coordinates: { section_tipo: identity.sectionTipo, section_id: identity.sectionId },
+		});
+	}
+	return locationNamed(spec, identity, quality, extension, opts, () => stem);
+}
+
+/** One location grammar for both builders; `nameOf` is asked after the quality check (error order). */
+function locationNamed(
+	spec: MediaTypeSpec,
+	identity: MediaIdentity,
+	quality: string,
+	extension: string,
+	opts: MediaPathOptions,
+	nameOf: () => string,
+): MediaLocation {
 	const safeQuality = assertValidQuality(spec, quality);
-	const identifier = mediaFileId(identity, opts);
+	const identifier = nameOf();
 	const cleanExtension = String(extension).replace(/^\./, '');
-	if (!/^[A-Za-z0-9]+$/.test(cleanExtension)) {
+	if (!MEDIA_EXTENSION.test(cleanExtension)) {
 		throw new DedaloError('media.invalid_extension', {
 			message: `Invalid media extension '${extension}'`,
 			coordinates: { model: spec.model },
@@ -293,6 +379,48 @@ export type MediaSegment = 'posterframe';
 const MEDIA_SEGMENTS: ReadonlySet<string> = new Set<MediaSegment>(['posterframe']);
 
 /**
+ * The raster extensions a posterframe may be configured to (DEDALO_AV_POSTERFRAME_EXTENSION)
+ * — still images every browser renders as an inert <img>, never a document. ONE source:
+ * the catalog entry's `choices`, which the config reader enforces at BOOT (an off-list
+ * value stops the server, naming the key) — so the read path never meets one.
+ */
+export const POSTERFRAME_EXTENSIONS: ReadonlySet<string> = new Set(
+	catalogEntry('DEDALO_AV_POSTERFRAME_EXTENSION').choices ?? [],
+);
+
+/**
+ * A segment's file extension — SERVER-OWNED, never a caller's argument (RCX-003).
+ *
+ * The segment builder used to take the extension as a parameter, and the 3D
+ * posterframe door passed the CLIENT's `file_data.name` suffix through it: any
+ * `[a-z0-9]+` was accepted, so `.svgz` / `.rdf` / `.atom` — served inline as
+ * active `+xml` documents and outside every serving denylist — landed in the media
+ * tree as a same-origin document. A segment has exactly one extension, the
+ * configured one. The boot already refused an off-list value; this re-check is the
+ * BACKSTOP for a config mutated after load, and it is an operator/engine fault —
+ * `internal.invariant`, never a caller 400 (every AV/3D read reaches here through
+ * posterframeLocation).
+ */
+export function mediaSegmentExtension(segment: MediaSegment): string {
+	return segmentExtensionFor(segment, config.media.avExtras.posterframeExtension);
+}
+
+/**
+ * The backstop itself, with the configured value as an ARGUMENT — config is frozen
+ * after the boot check, so this is the only way a gate can hand it an off-list value
+ * and prove the answer is `internal.invariant`, not a caller error.
+ */
+export function segmentExtensionFor(segment: MediaSegment, configuredValue: unknown): string {
+	const configured = String(configuredValue).replace(/^\./, '').toLowerCase();
+	if (segment !== 'posterframe' || !POSTERFRAME_EXTENSIONS.has(configured)) {
+		throw new DedaloError('internal.invariant', {
+			message: `segment '${segment}' has no allowed extension (configured '${configured}'; allowed: ${[...POSTERFRAME_EXTENSIONS].join(', ')})`,
+		});
+	}
+	return configured;
+}
+
+/**
  * A segment file's location — same grammar as a quality
  * (`{folder}{initial_media_path}/{segment}{bucket}/{id}.{ext}`), with the quality
  * ladder gate replaced by the segment allowlist above.
@@ -310,7 +438,6 @@ export function buildMediaSegmentLocation(
 	spec: MediaTypeSpec,
 	identity: MediaIdentity,
 	segment: MediaSegment,
-	extension: string,
 	opts: MediaPathOptions,
 ): MediaLocation {
 	if (!MEDIA_SEGMENTS.has(segment)) {
@@ -320,13 +447,7 @@ export function buildMediaSegmentLocation(
 		});
 	}
 	const identifier = mediaFileId(identity, opts);
-	const cleanExtension = String(extension).replace(/^\./, '');
-	if (!/^[A-Za-z0-9]+$/.test(cleanExtension)) {
-		throw new DedaloError('media.invalid_extension', {
-			message: `Invalid media extension '${extension}'`,
-			coordinates: { model: spec.model },
-		});
-	}
+	const cleanExtension = mediaSegmentExtension(segment);
 	const bucket =
 		opts.additionalPathOverride != null && opts.additionalPathOverride !== ''
 			? opts.additionalPathOverride
@@ -351,13 +472,7 @@ export function posterframeLocation(
 	opts: MediaPathOptions,
 ): MediaLocation | null {
 	if (!hasPosterframe(spec.model)) return null;
-	return buildMediaSegmentLocation(
-		spec,
-		identity,
-		'posterframe',
-		config.media.avExtras.posterframeExtension,
-		opts,
-	);
+	return buildMediaSegmentLocation(spec, identity, 'posterframe', opts);
 }
 
 /**
@@ -429,7 +544,7 @@ export function absoluteFromRelative(relativePath: string, mediaRoot?: string): 
 export function subtitlesRelativePath(identity: MediaIdentity, lang: string): string {
 	const spec = mediaTypeOf('component_av');
 	if (spec === null) throw new Error('component_av media spec is not registered');
-	if (!/^lg-[a-z0-9_]+$/.test(lang)) {
+	if (!MEDIA_LANG.test(lang)) {
 		throw new DedaloError('media.invalid_identifier', {
 			message: `Invalid subtitles lang '${lang}'`,
 		});

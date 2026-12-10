@@ -59,7 +59,10 @@ export type MatrixJsonbColumn = (typeof MATRIX_JSONB_COLUMNS)[number];
  * (timestamp) on top of the standard set; the standard reader works for them
  * because it projects explicit columns only.
  */
-export const MATRIX_TABLE_ALLOWLIST: readonly string[] = [
+// FROZEN (review 913a66a8e7..cfd31e67de #1): the §7.6 identifier gate is closed at
+// run time — a `readonly` type alone let a gate cast it away and push a table in.
+// Gate: sql_confinement_tripwire T2 "the identifier allowlist is frozen".
+export const MATRIX_TABLE_ALLOWLIST: readonly string[] = Object.freeze([
 	'matrix',
 	'matrix_activities',
 	'matrix_activity',
@@ -78,13 +81,17 @@ export const MATRIX_TABLE_ALLOWLIST: readonly string[] = [
 	'matrix_notes',
 	'matrix_ontology',
 	'matrix_ontology_main',
+	// dd1604 Pending tasks (RCD-24): the activity shape — section_id from its
+	// OWN sequence (matrix_write.ts SEQUENCE_ID_MATRIX_TABLES), never a counter;
+	// one writer, section_record/pending_task_store.ts
+	'matrix_pending_task',
 	'matrix_profiles',
 	'matrix_projects',
 	'matrix_stats',
 	'matrix_test',
 	'matrix_tools',
 	'matrix_users',
-];
+]);
 
 /** A matrix row: structural columns + parsed JSONB + raw text twins for parity. */
 export interface MatrixRecord {
@@ -101,6 +108,34 @@ export interface MatrixRecord {
 export function isMatrixTable(tableName: string): boolean {
 	return MATRIX_TABLE_ALLOWLIST.includes(tableName);
 }
+
+/**
+ * The CAPABILITY-GUARDED matrix tables (RCD-24): table → its ONE writer module.
+ * Every matrix_write.ts door refuses such a table unless the call carries the
+ * owner's capability Symbol (matrix_write.ts assertWritableTable). A raw-SQL walk
+ * over the record tables (the update transforms, the locator sweep script) holds
+ * no capability, so it walks {@link BULK_WRITABLE_MATRIX_TABLES} instead — a
+ * rewritten section_tipo would drop a dd1604 row out of its store's reach, and
+ * the obligation it records would never be replayed (gate: sql_confinement T2).
+ */
+export const CAPABILITY_GUARDED_MATRIX_TABLES: Readonly<Record<string, string>> = Object.freeze({
+	matrix_pending_task: 'src/core/section_record/pending_task_store.ts',
+});
+
+/** Is `tableName` one only its owner may write (see CAPABILITY_GUARDED_MATRIX_TABLES)? */
+export function isCapabilityGuardedTable(tableName: string): boolean {
+	return Object.hasOwn(CAPABILITY_GUARDED_MATRIX_TABLES, tableName);
+}
+
+/**
+ * The record tables a bulk RAW-SQL walk may rewrite: the allowlist minus the
+ * capability-guarded tables. Every module that issues its own matrix DML over a
+ * set of tables (sql_confinement T2_DML_OUTSIDE_WRITER / the psql channel) walks
+ * THIS list, never MATRIX_TABLE_ALLOWLIST (gate: sql_confinement T2).
+ */
+export const BULK_WRITABLE_MATRIX_TABLES: readonly string[] = Object.freeze(
+	MATRIX_TABLE_ALLOWLIST.filter((table) => !isCapabilityGuardedTable(table)),
+);
 
 /** Throws unless tableName is a known matrix table (identifier gate). */
 export function assertMatrixTable(tableName: string): void {
@@ -216,7 +251,76 @@ export async function readSectionIdsByFoldedValue(
 }
 
 /**
- * The OTHER records of `sectionTipo` (never `exceptSectionId`) whose component
+ * The FREE-NAME candidates of tool_import_files' matcher (RCX-080): the records of
+ * `sectionTipo` whose component `componentTipo` (items in `column`) has a FIRST
+ * stored item — the first one that is neither null nor '' (readComponentItems'
+ * hole filter), any lang — that may carry the extension-stripped basename
+ * `basename`. Each answer carries that first item, verbatim, so the caller
+ * decides with its own exact comparison (import_files_match.ts basenamesMatch).
+ *
+ * A SOUND, TIGHT narrowing, with every value bound: fileBasename strips the
+ * directory (up to the LAST '/' or '\') and then the extension after the last
+ * '.', so a stored string whose basename equals `basename` has a LAST SEGMENT that
+ * IS it, or is `basename + '.' + <no further '.'>` (review fold 72cdbc1a9b #7: the
+ * '/<basename>' anywhere test admitted 'dir/<basename>_0001.jpg', and a deep shared
+ * tree filled the refused window with false candidates). The segment regex is a
+ * constant; the basename is bound. A first item that is not a plain string value
+ * (a number, a nested value) cannot be judged here and is always a candidate. Ids and that one item only — never the record's other
+ * columns. At most `limit` rows (the caller asks one more than it accepts and
+ * refuses a full window: truncation is not an answer).
+ */
+export async function readFirstItemBasenameCandidates(
+	tableName: string,
+	sectionTipo: string,
+	column: MatrixJsonbColumn,
+	componentTipo: string,
+	basename: string,
+	limit: number,
+): Promise<{ section_id: number; item: unknown }[]> {
+	assertMatrixTable(tableName);
+	if (!(MATRIX_JSONB_COLUMNS as readonly string[]).includes(column)) {
+		throw new DedaloError('internal.invariant', {
+			message: `readFirstItemBasenameCandidates: '${column}' is not a matrix jsonb column`,
+			coordinates: { table: tableName },
+		});
+	}
+	// Table + column are allowlist-validated identifiers; every value is bound.
+	const rows = (await sql.unsafe(
+		`SELECT m.section_id, f.item
+		   FROM "${tableName}" AS m
+		   CROSS JOIN LATERAL (
+		     SELECT e.item,
+		            CASE WHEN jsonb_typeof(e.item) = 'string' THEN e.item #>> '{}'
+		                 WHEN jsonb_typeof(e.item) = 'object'
+		                      AND jsonb_typeof(e.item->'value') = 'string' THEN e.item->>'value'
+		                 WHEN jsonb_typeof(e.item) = 'object'
+		                      AND jsonb_typeof(e.item->'value') IS NULL THEN ''
+		            END AS text
+		       FROM jsonb_array_elements(
+		              CASE WHEN jsonb_typeof(m."${column}"->$2) = 'array' THEN m."${column}"->$2
+		                   ELSE jsonb_build_array(m."${column}"->$2) END
+		            ) WITH ORDINALITY AS e(item, ord)
+		      WHERE e.item IS NOT NULL AND e.item <> 'null'::jsonb AND e.item <> '""'::jsonb
+		      ORDER BY e.ord
+		      LIMIT 1
+		   ) AS f
+		   CROSS JOIN LATERAL (SELECT regexp_replace(f.text, '^.*[/\\\\]', '') AS seg) AS s
+		  WHERE m.section_tipo = $1
+		    AND (f.text IS NULL
+		         OR s.seg = $3
+		         OR (left(s.seg, length($3) + 1) = $3 || '.'
+		             AND strpos(substr(s.seg, length($3) + 2), '.') = 0))
+		  ORDER BY m.section_id
+		  LIMIT $4`,
+		[sectionTipo, componentTipo, basename, limit],
+	)) as { section_id: number; item: unknown }[];
+	return rows.map((row) => ({ section_id: Number(row.section_id), item: row.item }));
+}
+
+/**
+ * The records of `sectionTipo` (never `exceptSectionId`; `null` excepts none —
+ * the media-address probe of media/stem_address.ts, where the owner's OWN record
+ * under another sibling is a holder too) whose component
  * `componentTipo` stores an item whose `value` is `value` BYTE-EXACT, ascending,
  * at most `limit`. The one read behind the `properties.image_id` stem
  * uniqueness rule (media/stem_rules.ts): ONE containment probe on the whole
@@ -229,6 +333,9 @@ export async function readSectionIdsByFoldedValue(
  * NO PRINCIPAL, NO PROJECT FILTER: a uniqueness check must see every record of
  * the section, whatever the curator may read — it answers ids only, never a
  * stored value.
+ *
+ * `afterSectionId` (keyset page, RCD-37 review): only ids above it — the
+ * address probe reads EVERY holder page by page instead of a silent cap.
  */
 export async function readOtherSectionIdsHoldingValue(
 	tableName: string,
@@ -236,8 +343,9 @@ export async function readOtherSectionIdsHoldingValue(
 	column: MatrixJsonbColumn,
 	componentTipo: string,
 	value: string,
-	exceptSectionId: number,
+	exceptSectionId: number | null,
 	limit = 5,
+	afterSectionId: number | null = null,
 ): Promise<number[]> {
 	assertMatrixTable(tableName);
 	if (!(MATRIX_JSONB_COLUMNS as readonly string[]).includes(column)) {
@@ -253,11 +361,12 @@ export async function readOtherSectionIdsHoldingValue(
 		`SELECT m.section_id
 		   FROM "${tableName}" AS m
 		  WHERE m.section_tipo = $1
-		    AND m.section_id <> $2
-		    AND m."${column}" @> $3::text::jsonb
+		    AND m."${column}" @> $2::text::jsonb
+		    AND ($3::integer IS NULL OR m.section_id <> $3::integer)
+		    AND ($4::integer IS NULL OR m.section_id > $4::integer)
 		  ORDER BY m.section_id
 		  LIMIT ${Math.max(1, Math.trunc(limit))}`,
-		[sectionTipo, exceptSectionId, probe],
+		[sectionTipo, probe, exceptSectionId, afterSectionId],
 	)) as { section_id: number }[];
 	return rows.map((row) => Number(row.section_id));
 }

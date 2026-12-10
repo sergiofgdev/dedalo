@@ -43,6 +43,7 @@ import {
 import { otherClaims } from './registry.ts';
 import type { CommandRunner, RunResult } from './runner.ts';
 import type { StackFacts } from './stack/facts.ts';
+import { bodyCapsFromEnvText, DEFAULT_BODY_CAPS, type EngineBodyCaps } from './web/body_limits.ts';
 import {
 	type AddressClaim,
 	CATCH_ALL_STAMP,
@@ -51,6 +52,7 @@ import {
 	portDefaults,
 } from './web/catch_all.ts';
 import {
+	APACHE_MODULE_LINE,
 	apacheRoots,
 	apacheSites,
 	type HttpName,
@@ -142,6 +144,13 @@ export interface HostFacts {
 	sourceIsGit: boolean;
 	/** docker/trial only: the compose stack's facts (stack/facts.ts), frozen by stack_preflight. */
 	stack?: StackFacts;
+	/**
+	 * The engine body caps the instance's own `private/.env` sets (web/body_limits.ts
+	 * bodyCapsFromEnvText): the web site's limits are derived from them, so a raised
+	 * key is followed by the next render. No file yet: the defaults. Optional: a state
+	 * frozen before it existed renders the defaults.
+	 */
+	bodyCaps?: EngineBodyCaps;
 }
 
 /** One read-only probe: argv → result (never throws: a missing binary is a non-zero exit). */
@@ -243,7 +252,7 @@ async function apacheFacts(
 		version: /Apache\/(\d+\.\d+\.\d+)/.exec(version.stdout)?.[1] ?? null,
 		sites: apacheSitesWithRoots(sites, fs),
 		httpNames: [],
-		apacheModules: [...modules.matchAll(/^\s*(\w+)_module/gm)].map((m) => m[1] as string),
+		apacheModules: [...modules.matchAll(APACHE_MODULE_LINE)].map((m) => m[1] as string),
 		probeFailures: failures,
 		defaults: [],
 		catchAll: 'absent',
@@ -388,11 +397,17 @@ async function selinuxFacts(runner: CommandRunner, fs: HostFs, row: OsRow): Prom
 	return mode === 'enforcing' || mode === 'permissive' ? mode : 'disabled';
 }
 
+/**
+ * `SELINUXTYPE=<name>` alone on its line. Horizontal whitespace only around it
+ * (W3 ReDoS lint): the retired multiline `^\s*…\s*$` crossed line breaks — the
+ * same lines match, as a multiline `$` stops at the first break of the run.
+ */
+export const SELINUX_TYPE_LINE =
+	/^[^\S\n\r\u2028\u2029]*SELINUXTYPE=([A-Za-z0-9_-]+)[^\S\n\r\u2028\u2029]*$/m;
+
 /** The loaded policy's name (/etc/selinux/config SELINUXTYPE=, else `targeted`). */
 function selinuxPolicy(fs: HostFs): string {
-	const type = /^\s*SELINUXTYPE=([A-Za-z0-9_-]+)\s*$/m.exec(
-		fs.readText('/etc/selinux/config') ?? '',
-	);
+	const type = SELINUX_TYPE_LINE.exec(fs.readText('/etc/selinux/config') ?? '');
 	return type?.[1] ?? 'targeted';
 }
 
@@ -535,6 +550,30 @@ function unsupportedFacts(os: { os: OsRowId | null; osName: string }, euid: numb
 	};
 }
 
+/** The most of an instance's private/.env read for its body caps (a real one is a few KiB). */
+export const ENV_READ_MAX_BYTES = 1024 * 1024;
+
+/**
+ * The caps a plan renders the web server's limits AND their record from (the site,
+ * the server drop-in): the frozen fact, or the defaults for a state frozen before
+ * the fact existed. ONE reader, so the two can never be derived from different caps.
+ */
+export function planBodyCaps(facts: Pick<HostFacts, 'bodyCaps'>): EngineBodyCaps {
+	return facts.bodyCaps ?? DEFAULT_BODY_CAPS;
+}
+
+/**
+ * The engine body caps the instance's own private/.env sets — the web site's
+ * limits follow them (web/body_limits.ts). The service user writes that file,
+ * so it is read as untrusted (no symlink, bounded); none yet: the defaults.
+ */
+export function instanceBodyCaps(
+	fs: HostFs,
+	paths: Pick<InstancePaths, 'privateDir'>,
+): EngineBodyCaps {
+	return bodyCapsFromEnvText(fs.readUntrustedText(`${paths.privateDir}/.env`, ENV_READ_MAX_BYTES));
+}
+
 /** The facts before host_preflight measured anything (only the preflight runs with these). */
 export function pendingFacts(): HostFacts {
 	return unsupportedFacts({ os: null, osName: 'not measured yet' }, -1);
@@ -608,5 +647,9 @@ export async function gatherHostFacts(
 		selinuxSubs: selinuxSubsFacts(fs, row),
 		firewall: await firewallFacts(runner, fs, row),
 		sourceIsGit: existsSync(join(source, '.git')),
+		// The service user writes .env: read it as untrusted (no symlink, bounded).
+		bodyCaps: bodyCapsFromEnvText(
+			fs.readUntrustedText(`${paths.privateDir}/.env`, ENV_READ_MAX_BYTES),
+		),
 	};
 }

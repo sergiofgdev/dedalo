@@ -35,6 +35,23 @@
  * `SET LOCAL lock_timeout`. Every other ALTER — DROP/RENAME/ALTER COLUMN, a
  * default, a validated constraint, an untagged or unbounded file — stays red.
  *
+ * THE SECOND SCHEMA EXCEPTION (2026-11-28, 0016_matrix_pending_task.sql,
+ * RCD-24): a "SHARED-SCHEMA NEW MATRIX TABLE". A section the master ontology
+ * adds with its own matrix table (dd1604 → dd1618 `matrix_pending_task`) has
+ * no other road onto an existing install either. A file tagged
+ * `-- SHARED-SCHEMA NEW MATRIX TABLE:` that bounds its lock wait may CREATE a
+ * shared table, and is admitted ONLY when EVERY statement of the file is one of:
+ * `SET LOCAL lock_timeout`, the seed's own `CREATE SEQUENCE` of a sequence the
+ * table's defaults name (spelled `IF NOT EXISTS`), the seed's `CREATE TABLE`
+ * (spelled `IF NOT EXISTS`, the seed's constraints inline under the seed's
+ * names), the seed's `COMMENT ON TABLE`, the seed's `ALTER SEQUENCE … OWNED
+ * BY`. "The seed's" = install/db/seed/schema.sql, statement for statement
+ * (whitespace-normalized): a migrated install and a fresh one hold the SAME
+ * table. The seed may carry no index or trigger on such a table (the migration
+ * could not build it; db_assets declares none). And matrix_pending_task itself
+ * is pinned to the EXACT matrix_activity shape (owner ruling: own section_id
+ * sequence, never matrix_counter — see the migration header).
+ *
  * ANTI-VACUITY: 0004 is pinned as the positive control (it must be found, it
  * must be tagged, its UPDATEs must be `@>`-pinned), and every matcher fires on
  * a synthetic offender.
@@ -45,6 +62,7 @@
 import { describe, expect, test } from 'bun:test';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { parse } from '@babel/parser';
 
 const REPO = join(import.meta.dir, '..', '..');
 const MIGRATIONS_DIR = join(REPO, 'install', 'db', 'migrations');
@@ -55,6 +73,203 @@ const SHARED_ROW_CORRECTION_TAG = '-- SHARED-ROW SEED CORRECTION:';
 
 /** The tag a shared-schema additive-column file MUST carry (verbatim). */
 const ADDITIVE_COLUMN_TAG = '-- SHARED-SCHEMA ADDITIVE COLUMN:';
+
+/** The tag a shared-schema new-matrix-table file MUST carry (verbatim). */
+const NEW_TABLE_TAG = '-- SHARED-SCHEMA NEW MATRIX TABLE:';
+
+/**
+ * CONSTRAINT 4 of the new-table exception (migrate.ts header): every table the
+ * lane creates is LEDGERED — its wire-contract entry (engineering/wire_contract/,
+ * which must name the table and the migration file) and its WRITER HOME.
+ *
+ * "One writer" is enforced at RUN TIME, not by this scan (RCD-24 fourth review:
+ * four rounds showed a source census of who names the table never converges —
+ * barrel re-exports, `export *`, `await import()`). Every matrix_write door
+ * refuses the table unless the call carries its CAPABILITY, a Symbol only the
+ * writer holds (matrix_write.ts assertWritableTable; the behavioural gate is
+ * durable_observer_obligation_native K). What THIS gate claims, and all it
+ * claims, is the static half that makes the runtime check mean something: the
+ * writer home declares the capability (`const X = Symbol(…)`), registers it for
+ * the table (`registerTableWriteCapability(<table>, X)`), and never lets it out —
+ * every other use of X is the LAST argument of a call to a door it imports from
+ * matrix_write.ts. An export (any form), a return, an assignment, a property, a
+ * call to anything else is red. Raw SQL on the table outside the writer homes
+ * is sql_confinement_tripwire T2's. A new-table file whose table has no row here
+ * is refused, whatever its statements.
+ */
+interface NewTableLedger {
+	wc: string;
+	writer: string;
+}
+const NEW_TABLE_LEDGER: Readonly<Record<string, NewTableLedger>> = {
+	matrix_pending_task: {
+		wc: 'WC-2026-11-28-durable-observer-obligations',
+		writer: 'src/core/section_record/pending_task_store.ts',
+	},
+};
+
+/** The matrix_write door that records a table's capability. */
+const REGISTER_CAPABILITY = 'registerTableWriteCapability';
+
+/** A Babel AST node, as far as the walk needs it. */
+type AstNode = { type: string; [key: string]: unknown };
+
+const isAstNode = (value: unknown): value is AstNode =>
+	typeof value === 'object' && value !== null && typeof (value as AstNode).type === 'string';
+
+/** Every node of `root` with its parent (pre-order). */
+function walkAst(root: AstNode, visit: (node: AstNode, parent: AstNode | null) => void): void {
+	const stack: [AstNode, AstNode | null][] = [[root, null]];
+	while (stack.length > 0) {
+		const [node, parent] = stack.pop() as [AstNode, AstNode | null];
+		visit(node, parent);
+		for (const [key, value] of Object.entries(node)) {
+			if (key === 'loc' || key === 'start' || key === 'end' || key.endsWith('Comments')) continue;
+			for (const child of Array.isArray(value) ? value : [value]) {
+				if (isAstNode(child)) stack.push([child, node]);
+			}
+		}
+	}
+}
+
+/** The local names `source` imports from db/matrix_write.ts. */
+function matrixWriteImports(program: AstNode): Set<string> {
+	const names = new Set<string>();
+	for (const statement of program.body as AstNode[]) {
+		if (statement.type !== 'ImportDeclaration') continue;
+		if (!String((statement.source as { value: string }).value).endsWith('db/matrix_write.ts'))
+			continue;
+		for (const specifier of statement.specifiers as AstNode[]) {
+			if (specifier.type === 'ImportSpecifier')
+				names.add((specifier.local as { name: string }).name);
+		}
+	}
+	return names;
+}
+
+/** The top-level `const NAME = '<table>'` names of a module (the table's constant, if any). */
+function tableConstants(program: AstNode, table: string): Set<string> {
+	const names = new Set<string>();
+	for (const statement of program.body as AstNode[]) {
+		const declaration =
+			statement.type === 'ExportNamedDeclaration'
+				? (statement.declaration as AstNode | null)
+				: statement;
+		if (declaration?.type !== 'VariableDeclaration' || declaration.kind !== 'const') continue;
+		for (const declarator of declaration.declarations as AstNode[]) {
+			const init = declarator.init as AstNode | null;
+			const id = declarator.id as AstNode;
+			if (id.type === 'Identifier' && init?.type === 'StringLiteral' && init.value === table)
+				names.add(id.name as string);
+		}
+	}
+	return names;
+}
+
+/**
+ * The capability verdict of one writer home (see {@link NEW_TABLE_LEDGER}): the
+ * module source is parsed, never pattern-matched.
+ */
+function writerViolations(file: string, table: string, writer: string, source: string): string[] {
+	let program: AstNode;
+	try {
+		program = (
+			parse(source, { sourceType: 'module', plugins: ['typescript'] }) as unknown as AstNode
+		).program as AstNode;
+	} catch (error) {
+		return [`${file}: writer home '${writer}' does not parse: ${String(error)}`];
+	}
+	// the capability: a TOP-LEVEL, UNEXPORTED `const X = Symbol(…)`
+	const declared: string[] = [];
+	for (const statement of program.body as AstNode[]) {
+		if (statement.type !== 'VariableDeclaration' || statement.kind !== 'const') continue;
+		for (const declarator of statement.declarations as AstNode[]) {
+			const init = declarator.init as AstNode | null;
+			const callee = init?.type === 'CallExpression' ? (init.callee as AstNode) : null;
+			const id = declarator.id as AstNode;
+			if (id.type === 'Identifier' && callee?.type === 'Identifier' && callee.name === 'Symbol')
+				declared.push(id.name as string);
+		}
+	}
+	if (declared.length !== 1) {
+		return [
+			`${file}: writer home '${writer}' declares ${declared.length} top-level unexported \`const … = Symbol(…)\` capabilities — exactly one`,
+		];
+	}
+	const capability = declared[0] as string;
+	const doors = matrixWriteImports(program);
+	const tableNames = tableConstants(program, table);
+	const violations: string[] = [];
+	let registered = 0;
+	walkAst(program, (node, parent) => {
+		if (node.type !== 'Identifier' || node.name !== capability || parent === null) return;
+		if (parent.type === 'VariableDeclarator' && parent.id === node) return; // the declaration
+		const call = parent.type === 'CallExpression' ? parent : null;
+		const callee = call?.callee as AstNode | undefined;
+		const args = (call?.arguments as AstNode[] | undefined) ?? [];
+		const isLastArgument = args.at(-1) === node;
+		if (callee?.type === 'Identifier' && doors.has(callee.name as string) && isLastArgument) {
+			if (callee.name !== REGISTER_CAPABILITY) return; // a door call carrying it
+			const named = args[0];
+			const forTable =
+				(named?.type === 'StringLiteral' && named.value === table) ||
+				(named?.type === 'Identifier' && tableNames.has(named.name as string));
+			if (forTable && args.length === 2) registered += 1;
+			else
+				violations.push(
+					`${file}: '${writer}' registers ${capability} for something that is not '${table}'`,
+				);
+			return;
+		}
+		const line = (node.loc as { start: { line: number } } | undefined)?.start.line;
+		violations.push(
+			`${file}: '${writer}':${line} lets ${capability} out (${parent.type}) — it may only be the LAST argument of a matrix_write door call`,
+		);
+	});
+	if (registered !== 1) {
+		violations.push(
+			`${file}: '${writer}' registers ${capability} for '${table}' ${registered} time(s) through ${REGISTER_CAPABILITY} — exactly once`,
+		);
+	}
+	return violations;
+}
+
+/** Constraint 4 for one created table (see {@link NEW_TABLE_LEDGER}). */
+function ledgerViolations(
+	file: string,
+	table: string,
+	ledger: Readonly<Record<string, NewTableLedger>>,
+	writerSource?: string,
+): string[] {
+	const entry = ledger[table];
+	if (entry === undefined) {
+		return [
+			`${file}: new table '${table}' has no NEW_TABLE_LEDGER row (its WC entry + writer home)`,
+		];
+	}
+	const read = (path: string): string | null => {
+		try {
+			return readFileSync(join(REPO, path), 'utf8');
+		} catch {
+			return null;
+		}
+	};
+	const violations: string[] = [];
+	const wc = read(join('engineering', 'wire_contract', `${entry.wc}.md`));
+	if (wc === null || !wc.includes(table) || !wc.includes(file)) {
+		violations.push(`${file}: '${entry.wc}' is missing or does not name '${table}' and '${file}'`);
+	}
+	const writer = writerSource ?? read(entry.writer);
+	if (writer === null) {
+		violations.push(`${file}: writer home '${entry.writer}' is missing`);
+		return violations;
+	}
+	violations.push(...writerViolations(file, table, entry.writer, writer));
+	return violations;
+}
+
+/** The seed schema a new-table file is judged against, statement for statement. */
+const SEED_SCHEMA = join(REPO, 'install', 'db', 'seed', 'schema.sql');
 
 /** The shared-schema tables the TS-owned lane does not own. */
 const SHARED_TABLE = String.raw`(?:public\.)?(?:matrix_[a-z0-9_]*|matrix|dd_ontology[a-z0-9_]*)`;
@@ -110,7 +325,7 @@ const ONLINE_TAG = '-- ONLINE MIGRATION:';
  */
 const BOOT_INDEX_GRANDFATHERED: Readonly<Record<string, string>> = {
 	'0006_declared_indexes.sql':
-		'applied on every install before the ONLINE class (2026-09-27); its IF NOT EXISTS indexes are no-ops after the first boot',
+		'sealed before the ONLINE class (2026-09-27): it cannot move lanes. Its IF NOT EXISTS indexes are no-ops once built, but a v6-migrated database reaches its first v7 boot with 0006 still pending, so there it IS a long pre-listen full-heap build (RCX-196, stated in install/db/migrate.ts)',
 };
 
 /** The one admissible shape: an UPDATE, whose statement text is then inspected. */
@@ -144,6 +359,162 @@ function isAdmittedAdditive(raw: string, body: string, index: number, verb: stri
 	return ADDITIVE_SHAPES.some((shape) => shape.test(statement));
 }
 
+/** Whitespace-normalized statement text (runs collapse; none around `(`, `)`, `,`). */
+function normalizeStatement(text: string): string {
+	return text
+		.replace(/\s+/g, ' ')
+		.replace(/\s*([(),])\s*/g, '$1')
+		.trim();
+}
+
+/** A regex-safe literal. */
+function escapeRegex(text: string): string {
+	return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** What the seed declares for ONE table, as the normalized statements a new-table file must spell. */
+interface SeedTableShape {
+	/** `CREATE TABLE IF NOT EXISTS public.<t> (<columns>, CONSTRAINT …)` — null when the seed has no such table. */
+	create: string | null;
+	/** The column lines of the seed's CREATE TABLE, verbatim order (normalized). */
+	columns: string[];
+	/** `CONSTRAINT <name> <definition>` per seed constraint, seed order. */
+	constraints: string[];
+	/** Sequence name → `CREATE SEQUENCE IF NOT EXISTS public.<seq> …` for every sequence the defaults name. */
+	sequences: Map<string, string>;
+	/** The seed's `COMMENT ON TABLE` and `ALTER SEQUENCE … OWNED BY` statements on the table. */
+	extras: string[];
+	/** Index / trigger DDL the seed puts on the table (a migrated install could not have it). */
+	assets: string[];
+}
+
+/** Parse the seed's declaration of `table` (pure over the seed text, so probes reuse it). */
+function seedTableShape(seed: string, table: string): SeedTableShape {
+	const name = escapeRegex(table);
+	const createMatch = new RegExp(String.raw`CREATE TABLE public\.${name} \(\n([\s\S]*?)\n\);`).exec(
+		seed,
+	);
+	const columns = (createMatch?.[1] ?? '')
+		.split(',\n')
+		.map((line) => normalizeStatement(line))
+		.filter((line) => line !== '');
+	const constraints = [
+		...seed.matchAll(
+			new RegExp(
+				String.raw`ALTER TABLE ONLY public\.${name}\n\s+ADD CONSTRAINT (\S+) ([^;]+);`,
+				'g',
+			),
+		),
+	].map((hit) => normalizeStatement(`CONSTRAINT ${hit[1]} ${hit[2]}`));
+	const sequences = new Map<string, string>();
+	for (const hit of (createMatch?.[1] ?? '').matchAll(/nextval\('public\.([a-z0-9_]+)'/g)) {
+		const sequence = hit[1] ?? '';
+		const body = new RegExp(
+			String.raw`CREATE SEQUENCE public\.${escapeRegex(sequence)}\n([^;]*);`,
+		).exec(seed);
+		if (body !== null) {
+			sequences.set(
+				sequence,
+				normalizeStatement(`CREATE SEQUENCE IF NOT EXISTS public.${sequence} ${body[1]}`),
+			);
+		}
+	}
+	const extras = [
+		...seed.matchAll(new RegExp(String.raw`COMMENT ON TABLE public\.${name} IS '[^']*';`, 'g')),
+		...seed.matchAll(
+			new RegExp(
+				String.raw`ALTER SEQUENCE public\.[a-z0-9_]+ OWNED BY public\.${name}\.[a-z_]+;`,
+				'g',
+			),
+		),
+	].map((hit) => normalizeStatement(hit[0].replace(/;$/, '')));
+	const assets = [
+		...seed.matchAll(
+			new RegExp(
+				String.raw`CREATE (?:UNIQUE )?(?:INDEX|TRIGGER) [^;]*\bON public\.${name}\b[^;]*;`,
+				'g',
+			),
+		),
+	].map((hit) => hit[0]);
+	const create =
+		createMatch === null
+			? null
+			: `CREATE TABLE IF NOT EXISTS public.${table}(${[...columns, ...constraints].join(',')})`;
+	return { create, columns, constraints, sequences, extras, assets };
+}
+
+/** The tables a new-table file CREATEs (comment-stripped body). */
+function createdTables(body: string): string[] {
+	return [
+		...body.matchAll(/\bCREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+(?:public\.)?([a-z0-9_]+)/gi),
+	].map((hit) => hit[1] ?? '');
+}
+
+/** Every normalized statement a tagged new-table file may hold, for the tables it creates. */
+function admissibleNewTableStatements(
+	seed: string,
+	tables: readonly string[],
+): {
+	admissible: Set<string>;
+	violations: string[];
+} {
+	const admissible = new Set<string>();
+	const violations: string[] = [];
+	for (const table of tables) {
+		const shape = seedTableShape(seed, table);
+		if (shape.create === null) {
+			violations.push(`creates '${table}', which install/db/seed/schema.sql does not declare`);
+			continue;
+		}
+		if (shape.assets.length > 0) {
+			violations.push(
+				`the seed puts index/trigger DDL on '${table}' that the boot lane cannot build: ${shape.assets.join(' | ')}`,
+			);
+		}
+		admissible.add(normalizeStatement(shape.create));
+		for (const statement of [...shape.sequences.values(), ...shape.extras])
+			admissible.add(statement);
+	}
+	return { admissible, violations };
+}
+
+/**
+ * Judge a file tagged as a NEW MATRIX TABLE: every statement is admissible (see
+ * the header). Returns the tables it may create and the violations (both empty
+ * for an untagged file — the ordinary matchers then judge it).
+ */
+function judgeNewTableFile(
+	file: string,
+	raw: string,
+	body: string,
+	seed: string,
+	ledger: Readonly<Record<string, NewTableLedger>>,
+): { tables: string[]; violations: string[] } {
+	if (!raw.includes(NEW_TABLE_TAG)) return { tables: [], violations: [] };
+	const tables = createdTables(body);
+	const { admissible, violations } = admissibleNewTableStatements(seed, tables);
+	const named = violations.map((violation) => `${file}: ${violation}`);
+	for (const table of tables) named.push(...ledgerViolations(file, table, ledger));
+	if (tables.length === 0) named.push(`${file}: tagged '${NEW_TABLE_TAG}' but creates no table`);
+	if (!/\bSET\s+LOCAL\s+lock_timeout\b/i.test(body)) {
+		named.push(`${file}: a new-table file must bound its lock wait (SET LOCAL lock_timeout)`);
+	}
+	for (const statement of body.split(';').map((part) => normalizeStatement(part))) {
+		if (
+			statement === '' ||
+			/^SET LOCAL lock_timeout='[^']+'$/i.test(statement.replace(/ = /, '='))
+		) {
+			continue;
+		}
+		if (!admissible.has(statement)) {
+			named.push(
+				`${file}: '${statement.slice(0, 100)}' is not the seed's own statement for the table it creates`,
+			);
+		}
+	}
+	return { tables: named.length === 0 ? tables : [], violations: named };
+}
+
 /** Strip `--` line comments (the only comment form these files use). */
 function stripSqlComments(sql: string): string {
 	return sql
@@ -163,19 +534,28 @@ interface FileVerdict {
 	sharedUpdates: number;
 	/** ALTERs admitted as shared-schema additive statements. */
 	additives: number;
+	/** Tables admitted as shared-schema new matrix tables. */
+	newTables: string[];
 	violations: string[];
 }
 
 /** Judge ONE migration file's text against the rule. Pure, so the anti-vacuity probes reuse it. */
-function judgeMigration(file: string, raw: string): FileVerdict {
-	const violations: string[] = [];
+function judgeMigration(
+	file: string,
+	raw: string,
+	seed: string = readFileSync(SEED_SCHEMA, 'utf8'),
+	ledger: Readonly<Record<string, NewTableLedger>> = NEW_TABLE_LEDGER,
+): FileVerdict {
 	const body = stripSqlComments(raw);
+	const newTable = judgeNewTableFile(file, raw, body, seed, ledger);
+	const violations: string[] = [...newTable.violations];
 	let additives = 0;
 	for (const hit of body.matchAll(FORBIDDEN_DML)) {
 		if (isAdmittedAdditive(raw, body, hit.index ?? 0, hit[1] ?? '')) {
 			additives += 1;
 			continue;
 		}
+		if (isAdmittedNewTable(newTable.tables, hit[0], hit[1] ?? '')) continue;
 		violations.push(
 			`${file}: '${hit[0].trim()}' — only an UPDATE may correct a shared row, and only a tagged, lock-bounded ADD COLUMN IF NOT EXISTS (nullable, no default) or ADD CONSTRAINT … NOT VALID may extend a shared table`,
 		);
@@ -201,7 +581,14 @@ function judgeMigration(file: string, raw: string): FileVerdict {
 			);
 		}
 	}
-	return { file, sharedUpdates: updates.length, additives, violations };
+	return { file, sharedUpdates: updates.length, additives, newTables: newTable.tables, violations };
+}
+
+/** A CREATE TABLE hit naming a table its tagged file was admitted to create. */
+function isAdmittedNewTable(tables: readonly string[], hit: string, verb: string): boolean {
+	if (!/^CREATE\s+TABLE$/i.test(verb.trim())) return false;
+	const table = /([a-z0-9_]+)"?\s*$/i.exec(hit.trim())?.[1] ?? '';
+	return tables.includes(table);
 }
 
 function migrationFiles(): string[] {
@@ -239,6 +626,163 @@ describe('migration shared-row tripwire — install/db/migrations/*.sql', () => 
 		expect(header).toContain('seed-defect correction');
 		expect(header).toContain(ADDITIVE_COLUMN_TAG.replace('-- ', ''));
 		expect(header).toContain('shared-schema additive column');
+		expect(header).toContain(NEW_TABLE_TAG.replace('-- ', ''));
+		expect(header).toContain('shared-schema new matrix table');
+	});
+
+	test('anti-vacuity: the positive control 0016 is scanned and IS an admitted new matrix table', () => {
+		const control = verdicts.find((v) => v.file === '0016_matrix_pending_task.sql');
+		expect(control).toBeDefined();
+		expect(control?.newTables).toEqual(['matrix_pending_task']);
+		expect(control?.violations).toEqual([]);
+	});
+
+	test('matrix_pending_task is the EXACT matrix_activity shape in the seed (own sequence, never matrix_counter)', () => {
+		const seed = readFileSync(SEED_SCHEMA, 'utf8');
+		const pending = seedTableShape(seed, 'matrix_pending_task');
+		const activity = seedTableShape(seed, 'matrix_activity');
+		expect(activity.columns.length).toBeGreaterThan(10);
+		const asPending = (line: string): string =>
+			line.replaceAll('matrix_activity', 'matrix_pending_task').replace("'dd542'", "'dd1604'");
+		expect(pending.columns).toEqual(activity.columns.map(asPending));
+		expect(pending.constraints).toEqual(activity.constraints.map(asPending));
+		// the section_id default is the table's OWN sequence (the activity lane)
+		expect(pending.columns).toContain(
+			"section_id integer DEFAULT nextval('public.matrix_pending_task_section_id_seq'::regclass)",
+		);
+		expect([...pending.sequences.keys()].sort()).toEqual([
+			'matrix_pending_task_id_seq',
+			'matrix_pending_task_section_id_seq',
+		]);
+		expect(pending.assets).toEqual([]);
+	});
+
+	test('anti-vacuity: the new-table exception admits ONLY the seed statements of the table', () => {
+		const raw = readFileSync(join(MIGRATIONS_DIR, '0016_matrix_pending_task.sql'), 'utf8');
+		const variants: [string, string][] = [
+			['untagged', raw.replace(NEW_TABLE_TAG, '-- NOTE:')],
+			['no lock_timeout', raw.replace(/SET LOCAL lock_timeout = '5s';/, '')],
+			['column dropped', raw.replace('    meta jsonb,\n', '')],
+			['column type changed', raw.replace('misc jsonb,', 'misc json,')],
+			[
+				'counter allocation (no section_id default)',
+				raw.replace(/section_id integer DEFAULT nextval\([^)]*\)/, 'section_id integer'),
+			],
+			[
+				'constraint renamed',
+				raw.replace('CONSTRAINT matrix_pending_task_pkey', 'CONSTRAINT probe_pkey'),
+			],
+			[
+				'constraint dropped',
+				raw.replace(
+					/,\n\s+CONSTRAINT matrix_pending_task_section_id_section_tipo_key UNIQUE \(section_id, section_tipo\)/,
+					'',
+				),
+			],
+			['sequence differs', raw.replace('CACHE 1;\n\nCREATE TABLE', 'CACHE 5;\n\nCREATE TABLE')],
+			['extra statement', `${raw}\nALTER TABLE matrix_pending_task ADD COLUMN probe integer;`],
+			['extra index', `${raw}\nCREATE INDEX probe_idx ON matrix_pending_task (section_id);`],
+			['other table created', raw.replaceAll('matrix_pending_task', 'matrix_probe_table')],
+			['without IF NOT EXISTS', raw.replace('CREATE TABLE IF NOT EXISTS', 'CREATE TABLE')],
+		];
+		for (const [label, text] of variants) {
+			expect(text, `variant '${label}' did not change the file`).not.toBe(raw);
+			const judged = judgeMigration('9999_probe.sql', text);
+			expect(judged.violations.length, `admitted: ${label}`).toBeGreaterThan(0);
+		}
+		// constraint 4: an unledgered table, a WC entry that does not name it, a writer home that does not
+		const zero = '0016_matrix_pending_task.sql';
+		const ledgered = NEW_TABLE_LEDGER.matrix_pending_task as NewTableLedger;
+		for (const [label, ledger] of [
+			['no ledger row', {}],
+			['WC entry missing', { matrix_pending_task: { ...ledgered, wc: 'WC-1999-01-01-probe' } }],
+			[
+				'WC entry names another table',
+				{ matrix_pending_task: { ...ledgered, wc: 'WC-2026-11-28-username-unique-on-save' } },
+			],
+			[
+				'writer home names another table',
+				{ matrix_pending_task: { ...ledgered, writer: 'src/core/db/postgres.ts' } },
+			],
+		] as [string, Record<string, NewTableLedger>][]) {
+			const judged = judgeMigration(zero, raw, readFileSync(SEED_SCHEMA, 'utf8'), ledger);
+			expect(judged.violations.length, `admitted: ${label}`).toBeGreaterThan(0);
+		}
+		// the writer holds its capability and never lets it out: the shipped store is clean
+		const writerPath = ledgered.writer;
+		const store = readFileSync(join(REPO, writerPath), 'utf8');
+		expect(
+			writerViolations(zero, 'matrix_pending_task', writerPath, store),
+			'the shipped writer home',
+		).toEqual([]);
+		const CAP = 'PENDING_TASK_WRITE_CAPABILITY';
+		const declaration = /const PENDING_TASK_WRITE_CAPABILITY = Symbol\([^)]*\);/;
+		expect(store, 'FLOOR: the store declares its capability').toMatch(declaration);
+		const leaks: readonly (readonly [string, string])[] = [
+			['exported at its declaration', store.replace(declaration, (d) => `export ${d}`)],
+			['an export specifier', `${store}\nexport { ${CAP} };`],
+			['an aliased export specifier', `${store}\nexport { ${CAP} as handle };`],
+			['a default export', `${store}\nexport default ${CAP};`],
+			['returned by a function', `${store}\nexport function handle() { return ${CAP}; }`],
+			['an arrow body', `${store}\nexport const handle = () => ${CAP};`],
+			['a property of an exported object', `${store}\nexport const box = { ${CAP} };`],
+			// a leak onto globalThis — spelled as a call so mock_isolation's assignment scan
+			// (a real global stub needs teardown) does not read this probe TEXT as one
+			['assigned onto globalThis', `${store}\nObject.assign(globalThis, { c: ${CAP} });`],
+			[
+				'handed to a non-door callback',
+				`${store}\nexport function give(f: (s: symbol) => void) { f(${CAP}); }`,
+			],
+			[
+				'a door call, not as the last argument',
+				`${store}\nvoid deleteMatrixRecord(PENDING_TASK_TABLE, ${CAP} as never, 1);`,
+			],
+			[
+				'registered a second time',
+				`${store}\nregisterTableWriteCapability(PENDING_TASK_TABLE, ${CAP});`,
+			],
+			[
+				'registered for another table',
+				store.replace(
+					'registerTableWriteCapability(PENDING_TASK_TABLE,',
+					"registerTableWriteCapability('matrix_activity',",
+				),
+			],
+			['never registered', store.replace(/^registerTableWriteCapability\(.*\);$/m, '')],
+			[
+				'no capability declared',
+				store.replace(declaration, '').replace(/^registerTableWriteCapability\(.*\);$/m, ''),
+			],
+			['a second capability', `${store}\nconst OTHER_CAPABILITY = Symbol('x');`],
+		];
+		for (const [label, source] of leaks) {
+			expect(source, `FLOOR: the probe '${label}' changed the source`).not.toBe(store);
+			expect(
+				writerViolations(zero, 'matrix_pending_task', writerPath, source).length,
+				`admitted: ${label}`,
+			).toBeGreaterThan(0);
+		}
+		// not over-broad: a comment naming it, or a door call carrying it last, is clean
+		for (const source of [
+			`${store}\n// ${CAP} never leaves this module`,
+			`${store}\nexport const settle = (id: number) => deleteMatrixRecord(PENDING_TASK_TABLE, 'dd1604', id, ${CAP});`,
+		]) {
+			expect(writerViolations(zero, 'matrix_pending_task', writerPath, source)).toEqual([]);
+		}
+		// the whole ledger judges the writer too (a leaked store refuses the migration file)
+		expect(
+			ledgerViolations(
+				zero,
+				'matrix_pending_task',
+				NEW_TABLE_LEDGER,
+				`${store}\nexport { ${CAP} };`,
+			).length,
+		).toBeGreaterThan(0);
+		// a seed that puts an index on the table refuses the file too
+		const seed = readFileSync(SEED_SCHEMA, 'utf8');
+		const indexed = `${seed}\nCREATE INDEX probe_idx ON public.matrix_pending_task USING btree (section_id);\n`;
+		expect(judgeMigration('9999_probe.sql', raw, indexed).violations.length).toBeGreaterThan(0);
+		expect(judgeMigration('0016_matrix_pending_task.sql', raw).violations).toEqual([]);
 	});
 
 	test('anti-vacuity: the additive-column exception admits ONLY its exact shape', () => {
@@ -298,6 +842,42 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS probe_idx ON matrix_time_machine (sectio
 				`${file} still builds a shared index`,
 			).toBeGreaterThan(0);
 		}
+	});
+
+	test('every repo path a migration names exists — a sealed wrong one is an erratum naming the true path (RCX-193)', () => {
+		// A migration is sha-sealed: a wrong path in its comment cannot be edited, so
+		// it is listed here WITH the path that is true, and that one must exist.
+		const SEALED_ERRATA: Readonly<Record<string, string>> = {
+			'0016_matrix_pending_task.sql src/core/db/pending_task_store.ts':
+				'src/core/section_record/pending_task_store.ts',
+		};
+		const exists = (path: string) => {
+			try {
+				readFileSync(join(REPO, path));
+				return true;
+			} catch {
+				return false;
+			}
+		};
+		const named: string[] = [];
+		const missing: string[] = [];
+		for (const file of migrationFiles()) {
+			const raw = readFileSync(join(MIGRATIONS_DIR, file), 'utf8');
+			for (const [path] of raw.matchAll(
+				/\b(?:src|install|scripts|tools|engineering)\/[\w./-]*\w\.(?:ts|sql|md|json)\b/g,
+			)) {
+				named.push(path);
+				const erratum = SEALED_ERRATA[`${file} ${path}`];
+				if (erratum !== undefined) {
+					if (exists(path) || !exists(erratum))
+						missing.push(`${file}: erratum ${path} → ${erratum} is stale`);
+				} else if (!exists(path)) {
+					missing.push(`${file}: names ${path}, which does not exist`);
+				}
+			}
+		}
+		expect(named.length).toBeGreaterThan(3); // anti-vacuity: the migrations do name files
+		expect(missing).toEqual([]);
 	});
 
 	test('anti-vacuity: each matcher fires on a synthetic offender', () => {

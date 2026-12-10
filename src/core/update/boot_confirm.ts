@@ -77,6 +77,14 @@ export interface CodeUpdateSentinel {
 	 * before 2026-08-31, which is why it is optional.
 	 */
 	backup_waived?: boolean;
+	/**
+	 * The update run that set `needs_restore` before crossing the data model
+	 * (markCrossingSentinel, RCD-11): the sentinel's own record of WHICH run's
+	 * journal decides it. Evidence for the human — the boot reads the journal
+	 * (run/boot.ts: an unclosed NEEDS_DB_RESTORE run is never confirmed by a
+	 * restart). Absent: set by a failed boot migration, or before 2026-11-28.
+	 */
+	needs_restore_run?: string;
 }
 
 /**
@@ -124,7 +132,12 @@ function bootedTreeMatches(
  * so the watchdog never sees a red /health beside a still-pending sentinel of a
  * moved schema; this post-listen call repeats it idempotently.
  * A sentinel already at `needs_restore` is confirmed by a later boot of the SAME
- * tree whose verdict is `ok` (a human repaired the database forward).
+ * tree whose verdict is `ok` (a human repaired the database forward) — but the
+ * boot never calls this while an update run that ENDED NEEDS_DB_RESTORE is
+ * unclosed (RCD-11, run/boot.ts settleBootConfirmation: `needsRestoreConfirmable`
+ * false): that boot cannot tell a repair from a restart of the failure; the
+ * human's `update abort` says it. A PENDING sentinel (a code restore's) is still
+ * confirmed then — left pending, the watchdog would roll the restore back.
  * `null` = no migration run happened (smoke boot / legacy caller): confirm as before.
  *
  * `afterConfirmed` (publication host phase 4, L5) runs ONLY after THIS tree flipped
@@ -139,9 +152,14 @@ export async function confirmBootedCodeUpdate(
 	runningDigest: string | null = INSTALLED_DIGEST,
 	afterConfirmed: (() => void) | null = null,
 	schema: BootSchemaVerdict | null = null,
+	/** False while a NEEDS_DB_RESTORE run is unclosed (RCD-11): only `pending` is confirmable. */
+	needsRestoreConfirmable = true,
 ): Promise<void> {
 	try {
-		const pending = await readUnconfirmedSentinel(sentinelPath, schema?.state === 'ok');
+		const pending = await readUnconfirmedSentinel(
+			sentinelPath,
+			needsRestoreConfirmable && schema?.state === 'ok',
+		);
 		if (pending === null) return;
 		const { sentinel, path } = pending;
 		if (!bootedTreeMatches(sentinel, runningVersion, runningDigest)) {
@@ -254,7 +272,11 @@ export async function markCrossingSentinel(
 		if (!bootedTreeMatches(pending.sentinel, runningVersion, runningDigest)) return;
 		await writeTextFileDurablyAsync(
 			pending.path,
-			JSON.stringify({ ...pending.sentinel, status: 'needs_restore' }, null, '\t'),
+			JSON.stringify(
+				{ ...pending.sentinel, status: 'needs_restore', needs_restore_run: runId },
+				null,
+				'\t',
+			),
 		);
 		console.log(
 			`[code update] update run ${runId} crosses the data model at ${crossing}: the sentinel says needs_restore until the run confirms, so no supervisor rolls this code back. Should the run fail from here, it ends NEEDS_DB_RESTORE and names the database backup to restore with the previous code at ${pending.sentinel.backupDir}.`,

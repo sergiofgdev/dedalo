@@ -260,7 +260,7 @@ pg_restore --host localhost --username <v7 user> --dbname <v7 db> --no-owner --n
 
 Do **not** pass `--clean`: the target is empty by requirement. The [backup page](../administration/backup.md#restore-a-backup-for-the-work-system) covers the general restore, including the existing-database case, as background.
 
-The database user that owns the target database must be able to `CREATE EXTENSION`: `pg_trgm`, `unaccent` and `btree_gin` are required. If policy forbids that, have a superuser create the three extensions in the empty database first.
+The database user that owns the target database must be able to `CREATE EXTENSION`: `pg_trgm`, `unaccent` and `btree_gin` are required. If policy forbids that, have a superuser create the three extensions in the empty database first. The installer accepts extensions that another role owns. `pg_restore` may then report `must be owner of extension` for the extensions' comments. Those errors are harmless: the comments carry no meaning for Dédalo, and everything else is restored.
 
 Then copy the media tree. The per-type folder names do not change between v6 and v7 — `image`, `av`, `pdf`, `3d`, `svg` — so the subtree carries over as it is. **Only the root moves.** Whatever absolute directory contains those folders on the new host is the value you will set as `MEDIA_PATH` in the next phase.
 
@@ -322,7 +322,8 @@ v6 computed some settings instead of stating them — the host from the request,
 | --- | --- |
 | `MEDIA_PATH` | the absolute media root on the **new** host — the directory holding `image/`, `av/`, `pdf/`, `3d/`, `svg/` |
 | `DEDALO_HOST`, `DEDALO_PROTOCOL` | the server's real public hostname and scheme |
-| `DEDALO_BACKUP_PATH`, `ONTOLOGY_DATA_IO_DIR`, `UPDATE_LOG_FILE` | paths on the new host |
+| `ONTOLOGY_DATA_IO_DIR`, `UPDATE_LOG_FILE` | paths on the new host |
+| `DEDALO_BACKUP_DIR` (listed as `DEDALO_BACKUP_PATH_DB → DEDALO_BACKUP_DIR`) | the directory for **database dumps** on the new host — your v6 `<backup root>/db`. Put it on other storage than the database: a dump on the same disk is not a backup. Do **not** set `DEDALO_BACKUP_PATH`: in v7 that key is only where a code update keeps the previous tree, it normally stays unset, and the tool drops the v6 line |
 | `DEDALO_APPLICATION_LANG`, `DEDALO_DATA_LANG` | the defaults you used in v6 |
 | `DEDALO_FILTER_SECTION_TIPO_DEFAULT` | as in v6, if you set it |
 | `AREAS_DENY` | your denied areas, as a JSON array of tipos — v6 did not express them as a setting |
@@ -363,7 +364,7 @@ If the result is wrong, nothing is destroyed: the previous file is at `.env.bak.
     The full v6 → v7 settings map, key by key, is [what changed in v7](../whats_changed_v7.md).
 
 !!! warning "Retired keys refuse the boot"
-    A v6 `.env` carried over may still name a key v7 has retired. The server names the key and the file and refuses to start until you rename the line — the full list is in [upgrading](upgrading.md#retired-configuration-keys).
+    A v6 `.env` carried over may still name a key v7 has retired. The server renames it itself, by appending the new key with the same value; it refuses to start only when the key is set in the process environment or the file is not writable — the full list is in [upgrading](upgrading.md#retired-configuration-keys).
 
 ## 6. Phase D — first v7 boot
 
@@ -432,8 +433,8 @@ Once this has run and [§7](#7-verify) passes, the v6 config copy on the v7 host
 !!! warning "The first boot can take minutes before it serves"
     The search-store backfill is exactly the post-migration case: the stores are empty while the data is not. It is loudly logged. Until it finishes, relation searches refuse with a maintenance message rather than returning wrong results.
 
-!!! note "A green health check does not prove the migrations applied"
-    A failed migration run logs and the server keeps serving on lazy fallbacks. Read the boot log, not just `/health`.
+!!! note "A red health check after the first boot"
+    A failed boot migration run turns `/health` red (503, `"boot_schema": "failed"`), and so does a database whose data version is ahead of the code or was never migrated from v6. The server keeps answering, and the boot log names the cause.
 
 ### 6.4 Operator actions the boot does not do for you
 
@@ -614,7 +615,7 @@ Most trouble is found by the deep preflight, **before** the migration. The rule 
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| The server log says `[boot] DATABASE NOT MIGRATED`, `/health` answers 503 with `"data_version": {"state": "unreachable"}`, and the *Update data* panel says the database is a Dédalo v6 database | the v7 engine was started on a database still at a 6.x data version: Phase A never ran on it. No *Update data* of v7 starts from a v6 database | stop the v7 server and run [Phase A](#3-phase-a-transform-the-data-on-v6) on the v6 install, then start v7 again |
+| The server log says `[boot] DATABASE NOT MIGRATED`, `/health` answers 503 with `"data_version": {"state": "unreachable"}`, and the *Update data* panel says the database is a Dédalo v6 database | the v7 engine was started on a database still at a 6.x data version: Phase A never ran on it. No *Update data* of v7 starts from a v6 database | v7 ran no migration on it and the watchdog does not restart it, but the fix is not on v7's side: the v7 database is the copy restored in [Phase B](#4-phase-b-move-the-database-and-the-media), so running Phase A on v6 alone changes nothing here. Stop the v7 server; run [Phase A](#3-phase-a-transform-the-data-on-v6) on the v6 install; dump it again; drop and re-create the **empty** v7 database (production step 7); restore the new dump into it as in Phase B; then start v7 |
 | Nobody can log in, and the server log says `[boot] LEGACY PASSWORDS` | the passwords were not migrated | [migrate the passwords](#62-migrate-the-passwords) |
 | A component shows the wrong or no value | the row failed to reformat and was carried past the stamp | search the log, re-run the migration (it is idempotent), or fix the record |
 | Widget with a subsidiary form shows nothing / duplicated rows | dataframe frames left legacy or orphaned | [dataframe frames](#92-dataframe-frames-v7) |

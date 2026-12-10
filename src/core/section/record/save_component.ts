@@ -46,11 +46,13 @@ import { INSTALLED_DATA_LANGS } from '../../../config/config.ts';
 import {
 	getComponentModel,
 	getImportAppendPolicy,
+	isLangSlicedKey,
 	isLangSlicedModel,
 	isMonovalueModel,
 } from '../../components/registry.ts';
 import { adoptStoredItemIds } from '../../concepts/item_value.ts';
 import { isOtherLangItem } from '../../concepts/lang_region.ts';
+import { compareLocators, type Locator } from '../../concepts/locator.ts';
 import { dataframePairingOf } from '../../concepts/rqo.ts';
 import { isConsultationOnlySection } from '../../concepts/section.ts';
 import type { DataframePairing } from '../../concepts/subdatum.ts';
@@ -74,6 +76,7 @@ import {
 	dataframeTargetsOf,
 } from '../../relations/dataframe.ts';
 import { componentDeclaresOrder } from '../../relations/order_locators.ts';
+import { assertAddedParentLinksAllowed } from '../../relations/parent_link_rule.ts';
 import {
 	adoptStoredLocatorIds,
 	applyAddNewElement,
@@ -95,17 +98,27 @@ import {
 } from '../../resolve/data_item_emptiness.ts';
 import {
 	lockLocatorTargets,
+	type ModifiedAuditTipo,
 	persistAppendedKeyItems,
 	persistRecordKeys,
 	removedLocators,
 	type WriteReceipt,
 } from '../../section_record/index.ts';
+import { ownedCopy } from '../../section_record/owned_value.ts';
 import type { Principal } from '../../security/permissions.ts';
 import { currentPrincipal } from '../../security/request_context.ts';
 import type { AppendMergeResult, RelationAppendValidator } from './append_merge.ts';
 import { beginSaveHistory, finishSaveHistory } from './bulk_capture.ts';
 import { iriLabelIdRefusal } from './iri_label_guard.ts';
 import { applyItemGate } from './item_gates.ts';
+import { clientItemIdRefusal, introducedDuplicateIds } from './item_id_law.ts';
+import {
+	assertItemLaneTargets,
+	isItemLaneKey,
+	itemLaneSaveLang,
+	untaggedScope,
+} from './item_lanes.ts';
+import { assertSectionStoresTipo } from './stored_members.ts';
 import { valueShapeRefusal } from './value_shape.ts';
 import { applyWriteValueGates } from './write_value_gates.ts';
 
@@ -175,6 +188,13 @@ export interface SaveRequest {
 	 * — an unstamped interactive save is an unauditable one.
 	 */
 	skipModifiedStamp?: boolean;
+	/**
+	 * Stamp ONLY this half of the dd197/dd201 pair (an `AUDIT_TIPOS` key), in the
+	 * same update as the value: the caller writes the OTHER half itself (the CSV
+	 * import's one-sided modified column — the missing half is the importer's,
+	 * now). Ignored under `skipModifiedStamp`.
+	 */
+	modifiedStampOnly?: ModifiedAuditTipo;
 	/**
 	 * DECLARED ESCAPE for a LANGUAGE MIGRATION IN PROGRESS (DATA-01/DATA-25).
 	 *
@@ -717,6 +737,23 @@ export { isLangSlicedModel };
  * (WC-2026-08-08) that closes PHP's append-and-warn fallback (:4209-4213).
  */
 
+/**
+ * An id-less update of a lang slice: appended — or, for a MONOVALUE ITEM LANE,
+ * the slice's one item REPLACED (the WC-2026-08-08 monovalue law, PER LANE: a
+ * translatable media key holds one item per language). A lang-sliced CLASS
+ * (translatable literals) keeps the PHP append.
+ */
+function slicedAppend(
+	slice: readonly Record<string, unknown>[],
+	value: unknown,
+	monovalue: boolean,
+	inheritId: (id: unknown) => void,
+): unknown[] {
+	if (!monovalue || slice.length !== 1) return [...slice, value];
+	inheritId((slice[0] as { id?: unknown }).id ?? null);
+	return [value];
+}
+
 /** COMP-02: numeric-string ids normalize to int, else strict matching
  * appends duplicates instead of updating. */
 export function normalizeItemId(id: unknown): unknown {
@@ -839,6 +876,57 @@ function releasedByCollapse(
 		released.push({ targetId: id, removedEntries: [] });
 	}
 	return released;
+}
+
+/**
+ * What a REPLACE releases (RCX-308, WC-2026-11-30-replace-releases-frames) —
+ * `set_data` and `clear` drop items exactly
+ * as a `remove` does, so they feed the same deferred frame cascade:
+ *   - a MAIN: one release per item id the component held before and holds in NO
+ *     item (any language) after — the frames paired with it are stripped and
+ *     each slot applies its policy. Ids a `remove` of the batch already
+ *     released are not released twice.
+ *   - a `component_dataframe` SLOT: the frame entries whose TARGET record no
+ *     entry after addresses any more (loose section_id) — one release carrying
+ *     them, so the slot's delete policy reaches exactly the unlinked targets; a
+ *     target still linked under another entry is never handed to it.
+ */
+function releasedByReplace(
+	before: readonly unknown[],
+	after: readonly unknown[],
+	isSlot: boolean,
+	alreadyRemoved: readonly AppliedRemove[],
+): AppliedRemove[] {
+	if (isSlot) {
+		const unlinked = before.filter(
+			(entry) =>
+				entry !== null &&
+				typeof entry === 'object' &&
+				!after.some(
+					(kept) =>
+						kept !== null &&
+						typeof kept === 'object' &&
+						compareLocators(kept as Locator, entry as Locator, ['section_tipo', 'section_id']),
+				),
+		);
+		return unlinked.length === 0 ? [] : [{ targetId: 'replace', removedEntries: unlinked }];
+	}
+	const kept = new Set(after.map(itemIdKey).filter((key) => key !== null));
+	return releasedByCollapse(
+		before.filter((item) => {
+			const key = itemIdKey(item);
+			return key !== null && !kept.has(key);
+		}),
+		alreadyRemoved,
+	);
+}
+
+/** An item's id as a comparison key (numeric strings equal numbers), or null. */
+function itemIdKey(item: unknown): string | null {
+	const id = (item as { id?: unknown } | null)?.id;
+	if (typeof id === 'number') return String(id);
+	if (typeof id === 'string' && id !== '') return String(Number(id) || id);
+	return null;
 }
 
 /** The items a change CARRIES: `insert` / `update` one, `set_data` its array, any other none. */
@@ -997,11 +1085,33 @@ function withoutItemId(items: unknown[], targetId: number | string): unknown[] {
 	});
 }
 
+/**
+ * THE ID-LESS UPDATE THAT NAMES A STORED ITEM (item-id law, RCX-155 follow-up):
+ * an `update` with no target id whose VALUE carries the id of an item already
+ * stored in `candidates` addresses that item — it is never appended beside it
+ * as a second item holding one id (law B would refuse that write). The MCP
+ * save door documents exactly this shape (`value: {id, value, lang}`, item_id
+ * only for remove). Null when the value names no stored item: the update
+ * appends, as it always did.
+ */
+function storedIdNamedByValue(change: ChangedDataItem, candidates: readonly unknown[]): unknown {
+	const named = plainItemId(change.value);
+	if (named === null || named === '') return null;
+	return candidates.some((item) => plainItemId(item) === named) ? named : null;
+}
+
+/** The normalized `id` of a plain (non-array) object item; null for anything else. */
+function plainItemId(item: unknown): unknown {
+	if (item === null || typeof item !== 'object' || Array.isArray(item)) return null;
+	return normalizeItemId((item as { id?: unknown }).id ?? null);
+}
+
 export function applyUpdate(
 	items: unknown[],
 	change: ChangedDataItem,
 	sliceLang: string | null,
 	monovalue = false,
+	itemLane = false,
 ): unknown[] {
 	let targetId: unknown = normalizeItemId(change.id ?? null);
 
@@ -1027,6 +1137,7 @@ export function applyUpdate(
 	if (sliceLang === null) {
 		// Non-sliced (relations & non-translatable classes): positional replace
 		// on the full array, first-match stop.
+		if (targetId === null) targetId = storedIdNamedByValue(change, items);
 		if (targetId === null) {
 			// MONOVALUE law (DELIBERATE PHP DIVERGENCE, WC-2026-08-08; the law is
 			// the `monovalue` descriptor facet, isMonovalueModel):
@@ -1073,8 +1184,10 @@ export function applyUpdate(
 
 	// PHP :4169-4180: id-less update with a key position resolves the shared id
 	// from the sibling languages, so a first translation reuses the existing id
-	// instead of minting a fresh one.
-	if (targetId === null && change.key !== undefined && change.key !== null) {
+	// instead of minting a fresh one. A TRANSLATION rule: never on an ITEM lane
+	// (item_lanes.ts — a media item's id is its own, unique across languages;
+	// inheriting a sibling's put two languages under one id).
+	if (!itemLane && targetId === null && change.key !== undefined && change.key !== null) {
 		const resolved = getIdFromKey(items, Number(change.key), [sliceLang]);
 		if (resolved !== null) {
 			targetId = resolved;
@@ -1082,9 +1195,10 @@ export function applyUpdate(
 		}
 	}
 
+	if (targetId === null) targetId = storedIdNamedByValue(change, slice);
 	let newSlice: unknown[];
 	if (targetId === null) {
-		newSlice = [...slice, change.value];
+		newSlice = slicedAppend(slice, change.value, monovalue && itemLane, inheritId);
 	} else {
 		let matched = false;
 		newSlice = slice.map((item) => {
@@ -1115,7 +1229,9 @@ export function applyUpdate(
  * Save component data changes. AUTHORIZATION is the caller's responsibility —
  * dispatch enforces both the permission level (>= 2 on the component) AND the
  * per-record projects scope (isRecordInScope) with the request principal before
- * calling here. This function performs no authorization of its own.
+ * calling here. This function authorizes nothing about the record it writes; it
+ * judges only what a VALUE adds beyond it — a relation's target (the insert
+ * door), a parent link's new node (relations/parent_link_rule.ts, RCD-21).
  *
  * TRANSACTIONAL (S1-02 / DEC-01): the whole change application runs in ONE
  * transaction, so the FOR UPDATE row lock holds to COMMIT and the data write +
@@ -1128,7 +1244,12 @@ export function applyUpdate(
  * owns that choice). A THROWN error rolls back as always. The wire answer is
  * unchanged.
  */
-export async function saveComponentData(request: SaveRequest): Promise<SaveResult> {
+export async function saveComponentData(givenRequest: SaveRequest): Promise<SaveResult> {
+	// THE COPY-ON-WRITE LAW (RCX-026, section_record/owned_value.ts): the engine
+	// below stamps item ids, langs and date `time`s IN PLACE, and a bulk door hands
+	// the SAME value object to every record's save. Everything below works on the
+	// door's own deep copy; the caller's values are never written.
+	const request = ownedSaveRequest(givenRequest);
 	// Consultation-only sections (Activity dd542, Time Machine dd15, …) are
 	// read-only for EVERY save door — the client API save handler already denies
 	// with a 403 (PHP dd_core_api:1330 "Illegal save to activity"); this is the
@@ -1167,6 +1288,17 @@ export async function saveComponentData(request: SaveRequest): Promise<SaveResul
 	// there is nothing to roll back and no row to lock (see assertNotExternalWrite).
 	// After the alias hop, so an alias door onto an external tipo is refused too.
 	await assertNotExternalWrite(effectiveRequest.componentTipo, effectiveRequest.sectionTipo);
+	// THE SECTION-MEMBERSHIP LAW (stored_members.ts; RCD-50 sibling,
+	// WC-2026-11-28-save-section-membership): a tipo the record's section does not
+	// store is data of nothing — a foreign key no form, list or diffusion reads —
+	// and no LEVEL can refuse it (a global admin holds 3 on every tipo). Same
+	// pre-transaction reasoning: a property of the ontology. The alias door is a
+	// member when the ALIAS is (its data tipo lands wherever the target lives).
+	await assertSectionStoresTipo(
+		effectiveRequest.sectionTipo,
+		[request.componentTipo, dataTipo],
+		effectiveRequest.sectionId,
+	);
 	// ONT-TLD, same pre-transaction reasoning: the required value is a property of
 	// the section, so nothing to roll back and no row to lock.
 	const tldRefusal = ontologyTldRefusal(effectiveRequest);
@@ -1231,6 +1363,11 @@ export async function saveComponentData(request: SaveRequest): Promise<SaveResul
 			},
 		});
 	}
+
+	// THE ITEM-ID LAW, leg A (item_id_law.ts; RCX-155): an id the caller names in a
+	// value is a positive integer within ITEM_ID_MAX, or absent — the engine mints
+	// it. Same pre-transaction reasoning: a property of the incoming changes alone.
+	assertClientItemIds(effectiveRequest, dataModel);
 
 	// THE NO-FIELD REFUSAL (fieldlessValueRefusal above; B3 review M2). Same
 	// pre-transaction reasoning, AFTER the shape law (items are objects by then):
@@ -1327,6 +1464,29 @@ export async function saveComponentData(request: SaveRequest): Promise<SaveResul
 	return result;
 }
 
+/**
+ * The SaveRequest fields that carry caller VALUES (objects the engine reads and
+ * stamps). Every other field is a scalar or an identity (the principal, the
+ * tool access) that is never written.
+ */
+const SAVE_REQUEST_VALUE_FIELDS = [
+	'changedData',
+	'callerDataframe',
+	'appendImport',
+] as const satisfies readonly (keyof SaveRequest)[];
+
+/**
+ * The request with every VALUE field replaced by the door's own deep copy
+ * (RCX-026); the rest passed through as it is.
+ */
+function ownedSaveRequest(request: SaveRequest): SaveRequest {
+	const owned: Record<string, unknown> = { ...request };
+	for (const field of SAVE_REQUEST_VALUE_FIELDS) {
+		if (field in request) owned[field] = ownedCopy(request[field]);
+	}
+	return owned as unknown as SaveRequest;
+}
+
 // ---------------------------------------------------------------------------
 // A REFUSED SAVE LEAVES NO TRACE (2026-09-29).
 //
@@ -1348,6 +1508,59 @@ export async function saveComponentData(request: SaveRequest): Promise<SaveResul
 // (refuseAbsentRecord, WC-2026-11-10-save-never-creates), so no refused part
 // can leave a NEW activity row or bulk-run BIRTH marker behind.
 // ---------------------------------------------------------------------------
+
+/**
+ * Leg A of the item-id law, thrown typed (clientItemIdRefusal). NOT asked of an
+ * APPEND-IMPORT save: its incoming ids are FILE ids — pairing keys for the
+ * executor's `appendedIdMap` (a CSV id, tool_import's `appendLabelKey`
+ * '#t012-label:<lang>:<n>') that the merge strips before anything is stored
+ * (append_merge.ts; AppendImportOptions: "a file id is never a stored id"). The
+ * ids it does store are the engine's (allocation) or the executor's
+ * pre-allocated ones; leg B still judges the written value under the lock.
+ */
+function assertClientItemIds(request: SaveRequest, model: string | null): void {
+	if (isAppendImport(request)) return;
+	const why = clientItemIdRefusal(request.changedData);
+	if (why !== null) throw itemIdLawError(request, model, why);
+}
+
+function itemIdLawError(request: SaveRequest, model: string | null, why: string): DedaloError {
+	const message = `${model ?? 'unknown model'} '${request.componentTipo}': ${why}`;
+	return new DedaloError('request.invalid_data', {
+		message: `saveComponentData: ${message}`,
+		publicMessage: message,
+		coordinates: {
+			tipo: request.componentTipo,
+			model: model ?? 'unknown',
+			section_tipo: request.sectionTipo,
+			section_id: request.sectionId,
+		},
+	});
+}
+
+/**
+ * LEG B of the item-id law (item_id_law.ts): the value about to be written
+ * holds no (lang, id) pair twice that the stored value did not already hold
+ * twice — no id twice at all on an item-lane key (`idAlone`: a media item's id
+ * is unique across languages). A throw: the enclosing transaction rolls every
+ * allocation back.
+ */
+function assertNoIntroducedDuplicateIds(
+	request: SaveRequest,
+	model: string,
+	stored: readonly unknown[],
+	written: readonly unknown[] | null,
+	idAlone: boolean,
+): void {
+	if (written === null) return;
+	const introduced = introducedDuplicateIds(stored, written, idAlone);
+	if (introduced.length === 0) return;
+	throw itemIdLawError(
+		request,
+		model,
+		`two items would hold one id (${introduced.join(', ')}); each item keeps its own id`,
+	);
+}
 
 /** The refusal in flight — thrown inside the transaction, caught right here. */
 /**
@@ -1826,6 +2039,17 @@ async function preLockLinkTargets(
 }
 
 /** The transactional body of saveComponentData (see the wrapper above). */
+/** The save's modified stamp (skipModifiedStamp / modifiedStampOnly — see SaveRequest). */
+function saveAuditStamp(
+	request: SaveRequest,
+	userId: number,
+): { userId: number; only?: ModifiedAuditTipo } | false {
+	if (request.skipModifiedStamp === true) return false;
+	return request.modifiedStampOnly === undefined
+		? { userId }
+		: { userId, only: request.modifiedStampOnly };
+}
+
 async function applySaveComponentData(
 	request: SaveRequest,
 	receipt: WriteReceipt,
@@ -1866,9 +2090,21 @@ async function applySaveComponentData(
 
 	// PHP lang-slice gate (isLangSlicedModel above — shared with the temporal door).
 	const langSliced = isLangSlicedModel(model);
+	// THE LANGUAGE REGION of this key (registry.ts isLangSlicedKey): every
+	// lang-sliced class, plus a translatable media key — its items each carry their
+	// language, so a save in one language replaces that language's items only
+	// (owner ruling 2026-12-06, WC-2026-12-06-translatable-media-lanes). The
+	// literal-class laws (emptiness, collapse, sibling ids, append) stay on
+	// `langSliced`; the history capture derives the same law (bulk_capture.ts).
+	const laneSliced = isLangSlicedKey(model, translatable);
 	// PHP's effective lang (resolver.ts effectiveSaveLang): a transliterable
 	// (with_lang_versions) component keeps the request lang like a translatable one.
-	const effectiveLang = await effectiveSaveLang(componentTipo, model, lang);
+	// A translatable media key is filed in a REAL language (item_lanes.ts).
+	const effectiveLang = itemLaneSaveLang(
+		model,
+		translatable,
+		await effectiveSaveLang(componentTipo, model, lang),
+	);
 
 	// SERIALIZED read-modify-write (S1-02, DEC-01: deliberately STRONGER than
 	// the PHP oracle, whose save flow has no lock/tx and loses one of two
@@ -1903,7 +2139,6 @@ async function applySaveComponentData(
 		column,
 		componentTipo,
 		model,
-		sliced: langSliced,
 		translatable,
 		lang: effectiveLang,
 		requestLang: lang,
@@ -1985,7 +2220,16 @@ async function applySaveComponentData(
 	const monovalue = isMonovalueModel(model);
 	let createdSectionId: number | null = null;
 	let appendOutcome: AppendMergeResult | null = null;
+	// ITEM-LANGUAGE LANES (item_lanes.ts): a translatable media save never edits
+	// another language's item and never drops an untagged one.
+	assertItemLaneTargets({ model, translatable, lane: effectiveLang }, items, changedData, {
+		section_tipo: sectionTipo,
+		section_id: sectionId,
+		tipo: componentTipo,
+	});
+	const untagged = untaggedScope(model, translatable);
 	for (const change of changedData) {
+		items = untagged.begin(change.action, items);
 		if (
 			change.action !== 'update' &&
 			change.action !== 'insert' &&
@@ -2063,6 +2307,8 @@ async function applySaveComponentData(
 						principal: request.principal ?? currentPrincipal(),
 						membership: 'target_sections',
 					},
+					// the new target is born into the save's run (bulk revert removes it)
+					bulkProcessId: request.bulkProcessId,
 				},
 			);
 			if (outcome === null) {
@@ -2145,8 +2391,16 @@ async function applySaveComponentData(
 					attributedUserId: request.userId,
 				});
 			} else {
-				items = replaceLiteralItems(items, rawItems, langSliced, effectiveLang);
+				items = replaceLiteralItems(items, rawItems, laneSliced, effectiveLang);
 			}
+			appliedRemoves.push(
+				...releasedByReplace(
+					storedItemsBaseline,
+					items,
+					model === 'component_dataframe',
+					appliedRemoves,
+				),
+			);
 			hasRemovals = true; // force the full-array write path
 			continue;
 		}
@@ -2159,15 +2413,12 @@ async function applySaveComponentData(
 			// lang. A caller that means one language sends the remaining items as
 			// `set_data` (lang-sliced) or removes by id.
 			//
-			// No dataframe cascade HERE, exactly as the branch it replaces (PHP
-			// update_data_value :4235-4243 does not cascade on the clear-all path
-			// either): for a relation or an unsliced literal the paired frames of
-			// the cleared items are left in their slots. That is INHERITED, not
-			// endorsed — it is the same orphan the old path made, and it stays a
-			// known gap rather than an unreviewed extra deletion smuggled into a
-			// data-loss fix. A LANG-SLICED literal is the exception since T2-SL-4:
-			// its cleared value is all-empty, so the literal collapse below removes
-			// the key and cascades the released ids (releasedByCollapse).
+			// The cleared items release their frames exactly as a `remove` of each
+			// would (RCX-308; releasedByReplace) — the old "inherited gap" of the
+			// clear-all path, which orphaned the frames of every cleared item.
+			appliedRemoves.push(
+				...releasedByReplace(items, [], model === 'component_dataframe', appliedRemoves),
+			);
 			hasRemovals = true;
 			items = [];
 			continue;
@@ -2202,7 +2453,7 @@ async function applySaveComponentData(
 		// correcting a mismatched/missing lang); other translatable components
 		// only fill a missing lang (PHP set_data lang-orphan guard :983-988).
 		if (change.value !== null && typeof change.value === 'object') {
-			if (langSliced) {
+			if (laneSliced) {
 				(change.value as { lang?: string }).lang = effectiveLang;
 			} else if (translatable && (change.value as { lang?: string }).lang === undefined) {
 				(change.value as { lang?: string }).lang = lang;
@@ -2273,7 +2524,7 @@ async function applySaveComponentData(
 				// reader serves while the record keeps the stale one. The replaced
 				// slot is a read-modify-write under the row lock, so it takes the
 				// full-array persist below, never the atomic concatenation.
-				items = langSliced
+				items = laneSliced
 					? [...items.filter((item) => isOtherLangItem(item, effectiveLang)), value]
 					: [value];
 				hasReplacingInserts = true;
@@ -2322,8 +2573,15 @@ async function applySaveComponentData(
 			if (validated === null) continue;
 			effectiveChange = { ...change, value: validated };
 		}
-		items = applyUpdate(items, effectiveChange, langSliced ? effectiveLang : null, monovalue);
+		items = applyUpdate(
+			items,
+			effectiveChange,
+			laneSliced ? effectiveLang : null,
+			monovalue,
+			isItemLaneKey(model, translatable),
+		);
 	}
+	items = untagged.end(items);
 
 	// The model's ITEM GATE over the FINAL items (`itemGate` facet; item_gates.ts) —
 	// component_geolocation's sources/legend: validation, normal form and the
@@ -2364,6 +2622,23 @@ async function applySaveComponentData(
 	});
 	items = collapse.items;
 
+	// THE PARENT-LINK RULE (relations/parent_link_rule.ts, RCD-21 — the rule the
+	// tree move asks): every component_relation_parent link this save ADDS over
+	// the key read under the lock (`items` carries the atomic appends too) needs
+	// level 2 on the new parent's section and a node whose tree renders the
+	// term. After every branch settled the items, before the write. Any other
+	// model answers at once.
+	await assertAddedParentLinksAllowed({
+		model,
+		componentTipo,
+		sectionTipo,
+		sectionId,
+		principal: request.principal,
+		userId,
+		before: storedValue,
+		after: items,
+	});
+
 	const hasUpdates = await needsFullArrayWrite(changedData, collapse.rewrites, () =>
 		declaredOrderInserts(atomicInserts, column, componentTipo, sectionTipo),
 	);
@@ -2374,8 +2649,7 @@ async function applySaveComponentData(
 	// The modified stamp rides in the SAME update as the value (the PHP
 	// save_component_data contract) — unless the caller owns that metadata itself
 	// (the CSV import writing dd197/dd201 from the file); see skipModifiedStamp.
-	const auditStamp: { userId: number } | false =
-		request.skipModifiedStamp === true ? false : { userId };
+	const auditStamp = saveAuditStamp(request, userId);
 
 	// PHP set_data invariant (class.component_common.php:988-990): EVERY persisted
 	// data item carries an id — any id-less object is stamped with a fresh
@@ -2420,6 +2694,13 @@ async function applySaveComponentData(
 			callerDataframe,
 			componentTipo,
 		);
+		assertNoIntroducedDuplicateIds(
+			request,
+			model,
+			storedValue,
+			merged,
+			isItemLaneKey(model, translatable),
+		);
 		await persistRecordKeys(
 			writeTarget,
 			[{ column, key: componentTipo, value: merged }],
@@ -2428,6 +2709,13 @@ async function applySaveComponentData(
 		);
 		items = merged ?? [];
 	} else if (hasUpdates) {
+		assertNoIntroducedDuplicateIds(
+			request,
+			model,
+			storedValue,
+			items,
+			isItemLaneKey(model, translatable),
+		);
 		// Per-KEY write (PHP update_by_key / jsonb_set): only this component's
 		// tipo key changes — sibling components untouched. The echo is the value
 		// AS STORED: the chokepoint's key save rules may have re-sorted it (a
@@ -2442,6 +2730,14 @@ async function applySaveComponentData(
 		);
 		items = echo.valueOr(items);
 	} else if (atomicInserts.length > 0) {
+		// `items` is the stored value plus the inserts (insert branch above).
+		assertNoIntroducedDuplicateIds(
+			request,
+			model,
+			storedValue,
+			items,
+			isItemLaneKey(model, translatable),
+		);
 		// Pure inserts: atomic concatenation — concurrent inserts both survive.
 		// (Deliberate divergence from the read-modify-write chokepoint shape.) The
 		// chokepoint's APPEND entry carries every obligation of the branch: the

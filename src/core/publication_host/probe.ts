@@ -71,7 +71,7 @@
  * or the registry.
  */
 
-import { lstat } from 'node:fs/promises';
+import { lstat, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { config } from '../../config/config.ts';
 import { DedaloError } from '../errors/dedalo_error.ts';
@@ -97,9 +97,12 @@ import {
 	type PinnedHopDeps,
 	refusedRedirectLocation,
 } from '../security/ssrf_guard.ts';
-import { hostMediaManifest, hostStatus } from './agent_client.ts';
+import { hostMediaManifestHolds, hostStatus } from './agent_client.ts';
+import { PROBE_NOT_SET_UP } from './host_status.ts';
 import { getHost, loadRegistry, type PublicationHostRecord } from './registry.ts';
 import { type HostRuntime, loadRuntime, updateHostRuntime } from './runtime.ts';
+
+export { PROBE_NOT_SET_UP };
 
 export type GateProbe = HostRuntime['probe'];
 export type ProbeCause = 'apply_rules' | 'copy_batch';
@@ -253,7 +256,7 @@ async function checkProbePath(
 /** P1. `{ok:true}` only when both paths mean exactly what they claim, today. */
 export async function validateProbePaths(record: PublicationHostRecord): Promise<Validation> {
 	const { published, unpublished } = record.probe;
-	if (published === null || unpublished === null) return refused('probe paths are not set');
+	if (published === null || unpublished === null) return refused(PROBE_NOT_SET_UP);
 	if (published === unpublished) {
 		return refused('the published and unpublished probe paths are the same file');
 	}
@@ -262,6 +265,120 @@ export async function validateProbePaths(record: PublicationHostRecord): Promise
 	if (publishedProblem !== null) return refused(publishedProblem);
 	const unpublishedProblem = await checkProbePath(unpublished, qualities, false);
 	return unpublishedProblem === null ? { ok: true } : refused(unpublishedProblem);
+}
+
+// ---------------------------------------------------------------------------
+// P1b — the proposal (C8 F6: the two fields were empty, with nothing to copy from)
+// ---------------------------------------------------------------------------
+
+/** The most directory entries one proposal reads: a bounded look, never a walk of the archive. */
+export const PROBE_PROPOSAL_MAX_ENTRIES = 5000;
+
+export interface ProbeProposal {
+	/** A file under a public quality whose record IS published (its `pub/<key>` marker exists); null: none seen. */
+	published: string | null;
+	/** A file under a public quality whose record is NOT published; null: none seen. */
+	unpublished: string | null;
+	/** Directory entries read. */
+	examined: number;
+	/** The look stopped at the bound before finding both. */
+	capped: boolean;
+}
+
+interface ProposalWalk {
+	readonly root: string;
+	readonly base: string;
+	readonly qualities: readonly string[];
+	budget: number;
+	examined: number;
+	published: string | null;
+	unpublished: string | null;
+}
+
+const walkDone = (walk: ProposalWalk): boolean =>
+	walk.budget <= 0 || (walk.published !== null && walk.unpublished !== null);
+
+/** One file: a path the validation would accept takes the side its marker says, when that side is free. */
+async function considerProbeFile(walk: ProposalWalk, rel: string): Promise<void> {
+	const parsed = parseProbePath(rel, walk.qualities);
+	if (typeof parsed === 'string') return;
+	const published = await isRegularFile(join(walk.base, 'pub', parsed.key));
+	if (published) walk.published ??= rel;
+	else walk.unpublished ??= rel;
+}
+
+/** The entries of one directory, by name; a directory that is not there or cannot be listed has none. */
+async function sortedEntries(dir: string) {
+	try {
+		const entries = await readdir(dir, { withFileTypes: true });
+		return entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+	} catch {
+		return [];
+	}
+}
+
+/** Breadth-first below one quality directory, in name order, within the walk's budget. Links are never followed. */
+async function walkQuality(walk: ProposalWalk, quality: string): Promise<void> {
+	const queue = [quality];
+	while (queue.length > 0 && !walkDone(walk)) {
+		const rel = queue.shift() as string;
+		for (const entry of await sortedEntries(join(walk.root, rel))) {
+			if (walkDone(walk)) return;
+			await visitEntry(walk, queue, `${rel}/${entry.name}`, entry);
+		}
+	}
+}
+
+/** One directory entry, counted: a directory is queued, a regular file considered, anything else (a link) passed by. */
+async function visitEntry(
+	walk: ProposalWalk,
+	queue: string[],
+	child: string,
+	entry: { isDirectory(): boolean; isFile(): boolean },
+): Promise<void> {
+	walk.budget -= 1;
+	walk.examined += 1;
+	if (entry.isDirectory()) queue.push(child);
+	else if (entry.isFile()) await considerProbeFile(walk, child);
+}
+
+/** A fresh walk over the work media tree, or null when the installation has no media root. */
+function newProposalWalk(record: PublicationHostRecord, budget: number): ProposalWalk | null {
+	const root = mediaRoot();
+	const base = markerStoreBase();
+	if (root === null || base === null) return null;
+	return {
+		root,
+		base,
+		qualities: hostQualities(record),
+		budget,
+		examined: 0,
+		published: null,
+		unpublished: null,
+	};
+}
+
+/**
+ * Two probe files the validation above accepts TODAY, found in the work media tree: the first
+ * (by name, breadth-first, quality by quality) file of a published record and the first of an
+ * unpublished one, under the host's public qualities. Reads at most `maxEntries` directory
+ * entries. A PROPOSAL: nothing is stored (the operator saves), and P1 judges the saved paths
+ * again at every probe — a record published or withdrawn since then is caught there.
+ */
+export async function proposeProbePaths(
+	record: PublicationHostRecord,
+	maxEntries: number = PROBE_PROPOSAL_MAX_ENTRIES,
+): Promise<ProbeProposal> {
+	const walk = newProposalWalk(record, maxEntries);
+	if (walk === null) return { published: null, unpublished: null, examined: 0, capped: false };
+	for (const quality of walk.qualities) await walkQuality(walk, quality);
+	return {
+		published: walk.published,
+		unpublished: walk.unpublished,
+		examined: walk.examined,
+		// stopped by the budget, not by having found both
+		capped: walk.budget <= 0 && (walk.published === null || walk.unpublished === null),
+	};
 }
 
 // ---------------------------------------------------------------------------
@@ -508,8 +625,8 @@ async function takesCopy(name: string): Promise<boolean | { unknown: string }> {
 
 async function manifestHolds(name: string, path: string): Promise<CopyHolding> {
 	try {
-		const manifest = await hostMediaManifest(name);
-		return manifest.entries.some((entry) => entry.path === path) ? 'held' : 'not_held';
+		// Paged only until the path is found — never the whole manifest held (RCX-077).
+		return (await hostMediaManifestHolds(name, path)) ? 'held' : 'not_held';
 	} catch {
 		return { unknown: "the copy host's manifest could not be read" };
 	}

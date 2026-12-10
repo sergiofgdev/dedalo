@@ -19,26 +19,37 @@
  *      claim would sit there until the next unrelated install;
  *   4. nothing is pending or in flight — one update at a time;
  *   5. a developer (-dev) target is refused, whatever the installation runs:
- *      Docker has no nightly images (VERSIONING_SPEC §2, §3, S3). The refusal
- *      carries nightlyImageMessage (update/release_identity.ts). The host
+ *      Docker has no nightly images (VERSIONING_SPEC §2, §3, S3). Its own id,
+ *      `nightly_image` (never `version_refused`: that one's remedy — install
+ *      the releases in order — never yields a nightly image), carrying
+ *      nightlyImageMessage (update/release_identity.ts). The host
  *      updater refuses the same tags (deploy/dedalo-image-updater.sh
  *      host_floor_refusal);
  *   6. the target is a legal step of the IDENTITY walk from what this engine
  *      calls itself (version_walk.ts identityWalkRefusal, THE rule the tree
  *      swap and the host CLI's check-target use): a prerelease target is
  *      named by its release identity (`release`, a prerelease item's own —
- *      code_manifest.ts), never by the bare triple its `version` carries.
+ *      code_manifest.ts), never by the bare triple its `version` carries;
+ *   7. the installed data version equals the one this code declares
+ *      (preconditions.ts requireDataVersionCurrent, U-04 — THE door the tree
+ *      swap refuses on; RCX-150): a pending rung, a database ahead of the code,
+ *      one from an unreachable older major or an unreadable version refuses
+ *      with that verdict's own id (`data_version_<state>` — each needs its own
+ *      remedy, W9 review3 #4), the door's sentence carried. NOT yet asked by the
+ *      host's check-target (a DB-free leaf CLI) — a host-run `--version` update
+ *      is still gated only by the walk (RCX-150 host half, open).
  * Refusals are returned as machine ids; the widget turns them into
- * `maintenance.action_refused` with `coordinates.reason`, the client words them.
+ * `update.image_request_refused` with the id in `details.refusal`, the client
+ * words them (update_code_image_refused_<id>).
  *
  * Gate: test/unit/image_update_request_native.test.ts.
  */
 
 import { randomUUID } from 'node:crypto';
 import { projectRoot } from '../../config/env.ts';
-import { DedaloError } from '../errors/index.ts';
-
+import { DedaloError, isDedaloError } from '../errors/index.ts';
 import { type Principal, SUPERUSER_ID } from '../security/permissions.ts';
+import type { DataVersionStateName } from './boot_state.ts';
 import { DEDALO_ENGINE_VERSION } from './build_stamp.ts';
 import { type DeploymentChannel, detectDeploymentChannel } from './channel.ts';
 import {
@@ -52,7 +63,7 @@ import {
 	requestOutstanding,
 	writeRequest,
 } from './image_update_channel.ts';
-import { checkUpdatePreconditions } from './preconditions.ts';
+import { checkUpdatePreconditions, requireDataVersionCurrent } from './preconditions.ts';
 import { nightlyImageMessage, parseReleaseVersion } from './release_identity.ts';
 import { type ImageTag, parseImageTag, type WalkRefusal, walkRefusalOf } from './version_walk.ts';
 
@@ -62,11 +73,40 @@ export type ImageRequestRefusal =
 	| 'host_updater_not_alive'
 	| 'request_pending'
 	| 'malformed_version'
-	| 'version_refused';
+	| 'version_refused'
+	| 'nightly_image'
+	| DataVersionRefusal;
+
+/**
+ * The data-version door's refusal, one id per verdict (each says its own
+ * remedy) — DERIVED from the verdict type (W9 review4 #6): a new verdict is a
+ * new id, and the exhaustive map below fails `tsc` until it is named.
+ */
+export type DataVersionRefusal = `data_version_${Exclude<DataVersionStateName, 'ok'>}`;
+
+/** Every refused verdict → its id (exhaustive: a missing verdict is a type error). */
+const DATA_VERSION_REFUSALS: Readonly<
+	Record<Exclude<DataVersionStateName, 'ok'>, DataVersionRefusal>
+> = Object.freeze({
+	pending: 'data_version_pending',
+	ahead: 'data_version_ahead',
+	unreachable: 'data_version_unreachable',
+	unknown: 'data_version_unknown',
+});
+
+/** The closed data-version ids, from the map (the gate walks them). */
+export const DATA_VERSION_REFUSAL_IDS: readonly DataVersionRefusal[] = Object.freeze(
+	Object.values(DATA_VERSION_REFUSALS),
+);
 
 export type ImageRequestResult =
 	| { ok: true; request: PendingRequestView }
-	| { ok: false; reason: ImageRequestRefusal; walk?: WalkRefusal; message?: string };
+	| {
+			ok: false;
+			reason: ImageRequestRefusal;
+			walk?: WalkRefusal;
+			message?: string;
+	  };
 
 /** Test seams — production passes none. */
 export interface ImageRequestSeams {
@@ -79,6 +119,14 @@ export interface ImageRequestSeams {
 	 * checkout a suite runs in is `.dev` on a branch and the tag on a release commit.
 	 */
 	running?: string;
+	/** The installed data version the U-04 gate reads (default: the strict DB read). */
+	installedDataVersion?: () => Promise<number[]>;
+	/**
+	 * The data-version door itself (default: preconditions.ts
+	 * requireDataVersionCurrent) — a gate plants a refusal whose rule names no
+	 * verdict, to prove it is thrown, never narrowed (W9 review5 #2/#4).
+	 */
+	dataVersionDoor?: (installedDataVersion?: () => Promise<number[]>) => Promise<unknown>;
 }
 
 /** The tag suffix of each channel a manifest item can carry (an absent channel is a release). */
@@ -124,7 +172,7 @@ async function stateRefusal(
 /** Gate 5: Docker has no nightly images — a -dev target is refused, whatever runs now (S3). */
 function devImageRefusal(target: ImageTag): ImageRequestResult | null {
 	if (target.channel !== 'dev') return null;
-	return { ok: false, reason: 'version_refused', message: nightlyImageMessage(target.tag) };
+	return { ok: false, reason: 'nightly_image', message: nightlyImageMessage(target.tag) };
 }
 
 /** The request record a valid target becomes. */
@@ -203,7 +251,43 @@ export async function requestImageUpdate(
 	if (target === null) return { ok: false, reason: 'malformed_version' };
 	const devRefusal = devImageRefusal(target);
 	if (devRefusal !== null) return devRefusal;
+	const dataRefusal = await dataVersionRefusal(seams);
+	if (dataRefusal !== null) return dataRefusal;
 	return recordTarget(target, principal, seams, dir);
+}
+
+/**
+ * RCX-150 (U-04): the tree swap's own data-version door, asked here too — the
+ * image channel walked the code past a pending (or ahead) data rung. The door's
+ * typed refusal becomes this module's returned id, its sentence and verdict kept.
+ */
+async function dataVersionRefusal(seams: ImageRequestSeams): Promise<ImageRequestResult | null> {
+	try {
+		await (seams.dataVersionDoor ?? requireDataVersionCurrent)(seams.installedDataVersion);
+		return null;
+	} catch (error) {
+		if (!isDedaloError(error) || error.code !== 'update.refused') throw error;
+		return {
+			ok: false,
+			reason: dataVersionRefusalId(error.coordinates),
+			message: String(error.publicMessage ?? '').replace(/^Error\. /, ''),
+		};
+	}
+}
+
+/**
+ * The door's rule IS the id (data_version_<state>). A rule outside the closed
+ * set is an engine defect (the door and this map disagree) — thrown, never
+ * narrowed into another verdict's id and remedy (W9 review4 #6).
+ */
+function dataVersionRefusalId(coordinates: unknown): DataVersionRefusal {
+	const rule = String((coordinates as { rule?: unknown } | undefined)?.rule ?? '');
+	if ((DATA_VERSION_REFUSAL_IDS as readonly string[]).includes(rule))
+		return rule as DataVersionRefusal;
+	throw new DedaloError('internal.invariant', {
+		message: `image update request: the data-version door refused with rule '${rule}', which names no data_version_<state> id`,
+		coordinates: { module: 'core/update/image_update_request.ts', rule },
+	});
 }
 
 /**

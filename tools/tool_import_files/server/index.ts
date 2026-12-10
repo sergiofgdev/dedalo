@@ -4,9 +4,10 @@
  *
  * get_media_section_match_from_souce: walk a SOURCE record's relation locators to
  *   the target section, match by stored filename basename (relation-driven).
- * get_media_section_match: free-name match via an SQO filter on the
- *   target_filename component path (sanitizeClientSqo + buildSearchSql — the
- *   PHP :1490 search), confirmed by the exact basename comparison.
+ * get_media_section_match: free-name match — one exact-anchored, bounded
+ *   narrowing of the target_filename component's first item (db/matrix.ts
+ *   readFirstItemBasenameCandidates, RCX-080), confirmed by the exact basename
+ *   comparison; reports only records in the reader's scope (RCX-233).
  * file_processor: run a REGISTERED named processor on a staged file (SEC-053 →
  *   allowlist: only registered names run. crop_50 — the numisdata coin-split
  *   splitter — is the first ported entry, registered at module load below; the
@@ -39,8 +40,16 @@
 import { copyFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type { MediaTypeSpec } from '../../../src/core/concepts/media.ts';
-import { sanitizeClientSqo } from '../../../src/core/concepts/sqo.ts';
-import { readMatrixRecord } from '../../../src/core/db/matrix.ts';
+import { INT4_MAX } from '../../../src/core/concepts/section_id.ts';
+import { CLIENT_MAX_LIMIT } from '../../../src/core/concepts/sqo.ts';
+import { assertExplicitIdHeadroom } from '../../../src/core/db/explicit_id_guard.ts';
+import {
+	isMatrixTable,
+	type MatrixJsonbColumn,
+	readFirstItemBasenameCandidates,
+	readMatrixRecord,
+} from '../../../src/core/db/matrix.ts';
+import { readMatrixKeyForUpdate } from '../../../src/core/db/matrix_write.ts';
 import { withTransaction } from '../../../src/core/db/postgres.ts';
 import { DedaloError, ok } from '../../../src/core/errors/index.ts';
 import { getMediaFileDate, withDedaloTime } from '../../../src/core/media/file_date.ts';
@@ -50,31 +59,36 @@ import { requireMediaSpec } from '../../../src/core/media/ingest/process_uploade
 import { resolveStagedName } from '../../../src/core/media/ingest/staged_files.ts';
 import { resolveMediaToolContext } from '../../../src/core/media/tool_support.ts';
 import { cropCoinPair } from '../../../src/core/media/tools/crop_coin_pair.ts';
+import { resolveDataTipo } from '../../../src/core/ontology/alias.ts';
 import {
 	getColumnNameByModel,
 	getMatrixTableFromTipo,
 	getModelByTipo,
-	getNode,
 	getTranslatableByTipo,
 } from '../../../src/core/ontology/resolver.ts';
-import { buildRequestConfigForElement } from '../../../src/core/relations/request_config/build.ts';
-import { extractSqoSectionTipos } from '../../../src/core/relations/request_config/explicit.ts';
 import { toolAddNewElementAccess } from '../../../src/core/relations/save.ts';
 import { readComponentItems } from '../../../src/core/resolve/component_data.ts';
 import { currentDataLang } from '../../../src/core/resolve/request_lang.ts';
-import { runSearch } from '../../../src/core/search/search_statement.ts';
-import { buildSearchSql } from '../../../src/core/search/sql_assembler.ts';
 import {
 	bornInCurrentTransaction,
 	createSectionRecord,
 } from '../../../src/core/section/record/create_record.ts';
 import { saveComponentData } from '../../../src/core/section/record/save_component.ts';
 import { getPermissions, type Principal } from '../../../src/core/security/permissions.ts';
-import { assertRecordWriteTarget } from '../../../src/core/security/record_scope.ts';
+import {
+	assertRecordWriteTarget,
+	principalCanAccessRecord,
+} from '../../../src/core/security/record_scope.ts';
 import {
 	authorizeRecordAccess,
 	authorizeSectionTarget,
 } from '../../../src/core/security/write_door.ts';
+import {
+	type FirstWriteRun,
+	withRunMintedOnFirstWrite,
+} from '../../../src/core/tools/bulk_run_registry.ts';
+import { parseRecordIdCell } from '../../../src/core/tools/import_csv.ts';
+import { createBulkProcessRecord } from '../../../src/core/tools/import_execute.ts';
 import {
 	basenamesMatch,
 	type FileProcessorOutput,
@@ -84,6 +98,10 @@ import {
 } from '../../../src/core/tools/import_files_match.ts';
 import { formValueItems, type TempDataEntry } from '../../../src/core/tools/import_form_values.ts';
 import {
+	CONFIRM_LARGE_RAISE_OPTION,
+	largeRaiseConfirmed,
+} from '../../../src/core/tools/large_raise_confirm.ts';
+import {
 	type ToolActionContext,
 	type ToolResponse,
 	type ToolServerModule,
@@ -91,6 +109,13 @@ import {
 	type WriteTarget,
 } from '../../../src/core/tools/module.ts';
 import { parseFilename } from './filename_grammar.ts';
+import {
+	assertImportedComponentMember,
+	assertImportFilesMembers,
+	type MemberMemo,
+	portalTargetSectionTipo,
+	processorPortalTipos,
+} from './import_files_members.ts';
 
 // Registered at module load — the tool loader imports this module once, so
 // this runs exactly once per process. Keeps the SEC-053 allowlist model
@@ -160,6 +185,42 @@ async function readStoredItems(
 	return readComponentItems(record, componentTipo, model) ?? [];
 }
 
+/**
+ * THE FILL-WHEN-EMPTY DECISION IS TAKEN ON THE LOCKED ROW (RCD-40 twin). The
+ * target_filename / target_date roles write only into an EMPTY component, and
+ * the destination may be a pre-existing record a curator is editing: an
+ * unlocked check let a human save committed between the check and the
+ * `set_data` be overwritten. `readMatrixKeyForUpdate` holds the row to COMMIT
+ * (and refuses outside a transaction, so the lock cannot be silently lost); the
+ * items are then decoded through the read chokepoint on the same connection,
+ * after the lock — the version the save that follows is judged against. A
+ * vanished row reads as empty: the save that follows refuses it (saveRefused).
+ */
+async function readLockedStoredItems(grant: {
+	sectionTipo: string;
+	sectionId: number;
+	componentTipo: string;
+}): Promise<unknown[]> {
+	const { sectionTipo, sectionId, componentTipo } = grant;
+	const table = await getMatrixTableFromTipo(sectionTipo);
+	const model = await getModelByTipo(componentTipo);
+	const column = model === null ? null : getColumnNameByModel(model);
+	if (table === null || model === null || column === null) {
+		throw new DedaloError('request.invalid_tipo', {
+			coordinates: { tipo: componentTipo, section_tipo: sectionTipo },
+		});
+	}
+	const locked = await readMatrixKeyForUpdate(
+		table,
+		sectionTipo,
+		sectionId,
+		column as MatrixJsonbColumn,
+		componentTipo,
+	);
+	const record = locked === null ? null : await readMatrixRecord(table, sectionTipo, sectionId);
+	return record === null ? [] : (readComponentItems(record, componentTipo, model) ?? []);
+}
+
 /** Read the first stored value of a (filename) component on a record. */
 async function readFilenameValue(
 	sectionTipo: string,
@@ -212,83 +273,89 @@ async function matchFromSource(
 }
 
 /**
- * Basenames the string builder's begins-with branch treats literally: leading
- * alphanumeric (no '!'/'='/'-'/'*'/quote operator prefixes), then characters
- * that are regex-inert or only BROADEN the anchored match ('.' = any-char).
- * Anything else falls back to the not-empty prefilter — still sound, because
- * basenamesMatch() below is the authoritative comparison either way.
- */
-const SQL_SAFE_BASENAME = /^[A-Za-z0-9][A-Za-z0-9 ._,-]*$/;
-
-/**
- * Free-name match (PHP get_media_section_match :1490): an SQO with a `$and`
- * filter on the target_filename component path, run through the search
- * subsystem (sanitizeClientSqo → buildSearchSql — identifier gating + the
- * per-model string builder), then confirmed with the exact extension-stripped
- * basename comparison. One indexed query instead of the previous
- * read-every-record scan; the RESULT SET is identical to that scan:
+ * Free-name match (PHP get_media_section_match :1490): the records of the target
+ * section whose FIRST stored filename item has the uploaded file's
+ * extension-stripped basename (basenamesMatch — first stored item, any lang,
+ * readFilenameValue's contract).
  *
- * - the SQL stage is a SOUND overapproximation of basename equality — plain
- *   basenames ride a begins-with anchor (`'<basename>*'`: any stored value
- *   whose extension-stripped basename equals the uploaded one starts with
- *   it), basenames with search-operator/regex characters use the not-empty
- *   filter (`'*'`);
- * - basenamesMatch() applies the exact semantics to the candidates in memory
- *   (first stored item, any lang — readFilenameValue's contract).
+ * RCX-080: the SQL stage is ONE exact-anchored narrowing in the record store's
+ * read home (db/matrix.ts readFirstItemBasenameCandidates), every value bound —
+ * so ANY basename (accents, parentheses, a leading '_') narrows, never the old
+ * not-empty `'*'` fallback that pulled every record of the section with all ten
+ * jsonb columns, once per file. It selects the id and the one item, and at most
+ * CLIENT_MAX_LIMIT candidates: a full window is REFUSED (`resource.conflict`),
+ * because a truncated candidate set is no answer — the exact holder could lie
+ * outside it.
  *
- * Deliberately NOT PHP's q shape: PHP searches contains-'<basename>.' where
- * the '.' rides into the regex as any-char, so PHP both over-matches
- * ('my_image' hits 'my_image2.jpg') and misses extension-less stored values.
- * The TS matcher keeps the exact comparison this module has always shipped.
+ * Unscoped by design for the IMPORT loop (PHP skip_projects_filter: imports
+ * match across projects; every hit is then proven writable by
+ * assertWritableRecord). The standalone wire READ passes `principal` (RCX-233):
+ * a hit outside the reader's scope is not reported.
  */
 async function matchFreeName(
 	fullName: string,
 	filenameTipo: string,
 	targetSectionTipo: string,
+	principal?: Principal,
 ): Promise<number[]> {
-	const basename = fileBasename(fullName);
-	const q = SQL_SAFE_BASENAME.test(basename) ? `${basename}*` : '*';
-	// The inputs are client-supplied (tool options / ontology config), so the
-	// SQO takes the full untrusted-gate path (PHP sanitize_client_sqo parity).
-	const sqo = sanitizeClientSqo({
-		section_tipo: [targetSectionTipo],
-		filter: {
-			$and: [{ q, path: [{ section_tipo: targetSectionTipo, component_tipo: filenameTipo }] }],
-		},
-		limit: 1,
-	});
-	// Server-side override AFTER the gate: the matcher must see every candidate
-	// (PHP sqo->set_limit(0) = no limit; the clamp is for untrusted listings).
-	sqo.limit = 'all';
-	// No principal → the projects filter is skipped, matching PHP's explicit
-	// skip_projects_filter(true) (imports match records across projects).
-	const query = await buildSearchSql(sqo);
-	const rows = (await runSearch(query)) as ({
-		section_id: number;
-	} & Record<string, unknown>)[];
-
-	// Confirm candidates with the EXACT comparison on the first stored item —
-	// the rows already carry the component's data column, so no per-record read.
-	const model = await getModelByTipo(filenameTipo);
-	const column = model !== null ? getColumnNameByModel(model) : null;
-	if (column === null) return [];
+	const candidates = await freeNameCandidates(fullName, filenameTipo, targetSectionTipo);
 	const matches: number[] = [];
-	for (const row of rows) {
-		const payload = row[column] as Record<string, unknown> | null | undefined;
-		const rawItems = payload?.[filenameTipo];
-		// readComponentItems' coercion + null/'' hole filter (same read contract).
-		const items = (Array.isArray(rawItems) ? rawItems : rawItems == null ? [] : [rawItems]).filter(
-			(item) => item !== null && item !== '',
-		);
-		const first = items[0];
-		if (first === null || first === undefined) continue;
-		const value =
-			typeof first === 'object'
-				? String((first as { value?: unknown }).value ?? '')
-				: String(first);
-		if (basenamesMatch(value, fullName)) matches.push(Number(row.section_id));
+	for (const candidate of candidates) {
+		if (!basenamesMatch(firstItemText(candidate.item), fullName)) continue;
+		if (await reportable(targetSectionTipo, candidate.section_id, principal)) {
+			matches.push(candidate.section_id);
+		}
 	}
 	return matches;
+}
+
+/**
+ * The bounded candidate window of {@link matchFreeName}; a full window is refused.
+ * `cap` is CLIENT_MAX_LIMIT on every door (exported with it for the gate, which pins
+ * a small window instead of minting the host's DEDALO_SEARCH_CLIENT_MAX_LIMIT + 1).
+ */
+export async function freeNameCandidates(
+	fullName: string,
+	filenameTipo: string,
+	targetSectionTipo: string,
+	cap: number = CLIENT_MAX_LIMIT,
+): Promise<{ section_id: number; item: unknown }[]> {
+	const table = await getMatrixTableFromTipo(targetSectionTipo);
+	// The stored key: a component_alias stores under its target's tipo.
+	const dataTipo = await resolveDataTipo(filenameTipo);
+	const column = getColumnNameByModel((await getModelByTipo(dataTipo)) ?? '');
+	if (table === null || column === null || !isMatrixTable(table)) return [];
+	const candidates = await readFirstItemBasenameCandidates(
+		table,
+		targetSectionTipo,
+		column as MatrixJsonbColumn,
+		dataTipo,
+		fileBasename(fullName),
+		cap + 1,
+	);
+	if (candidates.length <= cap) return candidates;
+	const sentence = `${fullName}: more than ${cap} records of ${targetSectionTipo} may hold this file name, so the match cannot be trusted either way. Nothing was matched.`;
+	throw new DedaloError('resource.conflict', {
+		message: sentence,
+		publicMessage: sentence,
+		coordinates: { section_tipo: targetSectionTipo, component_tipo: filenameTipo },
+	});
+}
+
+/** A stored filename item as text — readFilenameValue's reading of the first item. */
+function firstItemText(item: unknown): string {
+	return typeof item === 'object' && item !== null
+		? String((item as { value?: unknown }).value ?? '')
+		: String(item);
+}
+
+/** Whether a hit may be reported: always to the import loop, to a wire reader only in scope. */
+async function reportable(
+	sectionTipo: string,
+	sectionId: number,
+	principal: Principal | undefined,
+): Promise<boolean> {
+	return principal === undefined || principalCanAccessRecord(sectionTipo, sectionId, principal);
 }
 
 /**
@@ -370,7 +437,8 @@ async function getMediaSectionMatch(ctx: ToolActionContext): Promise<ToolRespons
 	if (fullName === '' || filenameTipo === '' || targetSectionTipo === '') {
 		throw invalidRequest('Missing required parameters');
 	}
-	const matches = await matchFreeName(fullName, filenameTipo, targetSectionTipo);
+	// RCX-233: a READ — only records inside the reader's scope are reported.
+	const matches = await matchFreeName(fullName, filenameTipo, targetSectionTipo, ctx.principal);
 	return ok(matches, { requestId: toolRequestId(ctx) });
 }
 
@@ -569,6 +637,16 @@ export interface SetComponentsDataOptions {
 	 * would still backstop to the installation default in any scope-less caller.
 	 */
 	dataLang: string;
+	/** The run's proven member pairs (import_files_members.ts MemberMemo); absent = walk each. */
+	memberMemo?: MemberMemo;
+	/**
+	 * The import's dd800 run (RCX-146): every role save joins its undo log, so
+	 * the batch reverts as one. A FUNCTION is the batch's lazy run (review fold
+	 * d8173b887b #4): asked right before a save that will happen — outside its
+	 * transaction, where no run may be minted — so a map whose roles write nothing
+	 * mints none.
+	 */
+	bulkProcessId?: number | null | (() => Promise<number | null>);
 }
 
 /**
@@ -590,7 +668,11 @@ export async function setComponentsData(options: SetComponentsDataOptions): Prom
 		userId,
 		principal,
 		dataLang,
+		memberMemo,
+		bulkProcessId: runOption = null,
 	} = options;
+	const runFor = async (): Promise<number | null> =>
+		typeof runOption === 'function' ? await runOption() : runOption;
 
 	// Index components_temp_data by [tipo][section_tipo] (PHP :1610).
 	const indexedTempData = new Map<string, TempDataEntry>();
@@ -621,6 +703,15 @@ export async function setComponentsData(options: SetComponentsDataOptions): Prom
 			);
 		}
 
+		// THE MEMBERSHIP LAW (RCD-50): the role write lands in a record of
+		// `ddoSectionTipo`, so its component must be one of that section's.
+		await assertImportedComponentMember(
+			ddoSectionTipo,
+			tipo,
+			principal,
+			`tool_import_files.import_files.${role}`,
+			memberMemo,
+		);
 		const translatable = await getTranslatableByTipo(tipo);
 		// PHP :1630: translatable → DEDALO_DATA_LANG (threaded by importFiles from
 		// request scope — see SetComponentsDataOptions.dataLang), else lg-nolan.
@@ -648,28 +739,40 @@ export async function setComponentsData(options: SetComponentsDataOptions): Prom
 				// Fill ONLY when the component is currently empty (PHP :1653-1654) —
 				// re-importing never overwrites a manually edited value. The check is
 				// across ALL langs (readComponentItems raw items): more conservative
-				// than PHP's instance-lang get_data, same protective intent.
-				const existing = await readStoredItems(ddoSectionTipo, destinationSectionId, tipo);
-				if (existing.length > 0) break;
+				// than PHP's instance-lang get_data, same protective intent. ONE
+				// transaction from the locked check to the save (RCD-40 twin): the
+				// save JOINS it, so a curator save committed meanwhile is SEEN. The
+				// unlocked read before it only spares the run's mint on a filled record
+				// (review fold ba5db4eb54..cc70e0e665 #4: a re-import into it left an
+				// EMPTY dd800); the locked re-check stays the authority.
+				if ((await readStoredItems(ddoSectionTipo, destinationSectionId, tipo)).length > 0) break;
 				const value = filenameValueFor(currentFileName, ddo.only_basename === true);
-				const save = await saveComponentData({
-					componentTipo: grant.componentTipo,
-					sectionTipo: grant.sectionTipo,
-					sectionId: grant.sectionId,
-					lang,
-					changedData: [{ action: 'set_data', id: null, value: [{ value, lang }] }],
-					userId,
+				const bulkProcessId = await runFor();
+				await withTransaction(async () => {
+					if ((await readLockedStoredItems(grant)).length > 0) return;
+					const save = await saveComponentData({
+						componentTipo: grant.componentTipo,
+						sectionTipo: grant.sectionTipo,
+						sectionId: grant.sectionId,
+						lang,
+						changedData: [{ action: 'set_data', id: null, value: [{ value, lang }] }],
+						userId,
+						bulkProcessId,
+					});
+					if (!save.ok) {
+						throw saveRefused(`target_filename save failed on '${tipo}': ${save.message}`, tipo);
+					}
 				});
-				if (!save.ok) {
-					throw saveRefused(`target_filename save failed on '${tipo}': ${save.message}`, tipo);
-				}
 				break;
 			}
 
 			case 'target_date': {
 				// PHP (:1674-1688 + get_media_file_date :421): extract the staged
 				// file's EXIF/container/PDF capture date and fill the component ONLY
-				// when it is currently empty; no readable date SILENTLY SKIPS.
+				// when it is currently empty; no readable date SILENTLY SKIPS. The
+				// unlocked read only spares the date extraction on a filled record;
+				// the DECISION is re-taken on the locked row, in the save's
+				// transaction (RCD-40 twin) — the extraction itself runs unlocked.
 				const existing = await readStoredItems(ddoSectionTipo, destinationSectionId, tipo);
 				if (existing.length > 0) break;
 				const mediaDate =
@@ -677,21 +780,26 @@ export async function setComponentsData(options: SetComponentsDataOptions): Prom
 						? null
 						: await getMediaFileDate(mediaFilePath, targetComponentModel);
 				if (mediaDate === null) break; // PHP skip-when-empty
+				const bulkProcessId = await runFor();
 				// Persisted shape (PHP :1683-1686 + component_date::save add_time):
 				// one data element {start: dd_date} with the server-computed 'time'.
-				const save = await saveComponentData({
-					componentTipo: grant.componentTipo,
-					sectionTipo: grant.sectionTipo,
-					sectionId: grant.sectionId,
-					lang,
-					changedData: [
-						{ action: 'set_data', id: null, value: [{ start: withDedaloTime(mediaDate) }] },
-					],
-					userId,
+				await withTransaction(async () => {
+					if ((await readLockedStoredItems(grant)).length > 0) return;
+					const save = await saveComponentData({
+						componentTipo: grant.componentTipo,
+						sectionTipo: grant.sectionTipo,
+						sectionId: grant.sectionId,
+						lang,
+						changedData: [
+							{ action: 'set_data', id: null, value: [{ start: withDedaloTime(mediaDate) }] },
+						],
+						userId,
+						bulkProcessId,
+					});
+					if (!save.ok) {
+						throw saveRefused(`target_date save failed on '${tipo}': ${save.message}`, tipo);
+					}
 				});
-				if (!save.ok) {
-					throw saveRefused(`target_date save failed on '${tipo}': ${save.message}`, tipo);
-				}
 				break;
 			}
 
@@ -703,6 +811,7 @@ export async function setComponentsData(options: SetComponentsDataOptions): Prom
 				// the ONE reading of a form entry, shared with the mapped doors.
 				const rawItems = formValueItems(indexedTempData.get(`${tipo}\0${ddoSectionTipo}`));
 				if (rawItems.length === 0) break;
+				const bulkProcessId = await runFor();
 				// PHP set_data auto-assigns the instance lang to lang-less items —
 				// stamp the component lang here so the stored dato matches.
 				const items = rawItems.map((entry) =>
@@ -740,6 +849,7 @@ export async function setComponentsData(options: SetComponentsDataOptions): Prom
 						lang: groupLang,
 						changedData: [{ action: 'set_data', id: null, value: groupItems }],
 						userId,
+						bulkProcessId,
 					});
 					if (!save.ok) {
 						throw saveRefused(`input_component save failed on '${tipo}': ${save.message}`, tipo);
@@ -749,29 +859,6 @@ export async function setComponentsData(options: SetComponentsDataOptions): Prom
 			}
 		}
 	}
-}
-
-/**
- * The portal's first target section tipo (PHP get_ar_target_section_tipo()[0],
- * :1214): resolved from the portal's request_config sqo targets.
- */
-async function portalTargetSectionTipo(
-	portalTipo: string,
-	portalSectionTipo: string,
-): Promise<string | null> {
-	const node = await getNode(portalTipo);
-	const config = await buildRequestConfigForElement(node?.properties ?? null, {
-		ownerTipo: portalTipo,
-		ownerSectionTipo: portalSectionTipo,
-		mode: 'list',
-		ownerIsSection: false,
-	});
-	for (const item of config) {
-		const tipos = extractSqoSectionTipos(item);
-		const first = tipos[0];
-		if (first !== undefined && first !== '') return first;
-	}
-	return null;
 }
 
 interface ImportFileData {
@@ -805,6 +892,17 @@ interface ImportFileData {
  * keeps its pre-ddo_map contract: options.tipo is the media component on the
  * caller's section.
  */
+/**
+ * The record id an enumerate-mode filename names: its leading digits read by the
+ * SHARED record-id grammar (`parseRecordIdCell`, the CSV key's — positive,
+ * digits only) and at most INT4_MAX; null when the digits name no record.
+ */
+export function enumeratedRecordId(digits: string | null): number | null {
+	if (digits === null || digits === '') return null;
+	const id = parseRecordIdCell(digits);
+	return id !== null && id <= INT4_MAX ? id : null;
+}
+
 async function importFiles(ctx: ToolActionContext): Promise<ToolResponse> {
 	const o = ctx.options;
 	const toolConfig = (o.tool_config ?? {}) as {
@@ -878,6 +976,24 @@ async function importFiles(ctx: ToolActionContext): Promise<ToolResponse> {
 		});
 	}
 
+	// THE MEMBERSHIP LAW, static half (RCD-50, import_files_members.ts): every
+	// pair the request names whose section is known now — refused whole, before
+	// the first file and before any record is created.
+	// The memo carries every proven pair through the run (one walk per pair).
+	const memberMemo: MemberMemo = new Set();
+	await assertImportFilesMembers(
+		{
+			sectionTipo,
+			componentTipo,
+			ddoMap,
+			importMode,
+			nameMode,
+			processorPortals: processorPortalTipos(filesData, toolConfig.file_processor ?? []),
+		},
+		ctx.principal,
+		memberMemo,
+	);
+
 	// (No pre-flight refusal of translatable input_components: the
 	// setComponentsData input_component branch now saves them per-lang from the
 	// client payload. The old check rejected the ENTIRE batch before touching a
@@ -945,6 +1061,15 @@ async function importFiles(ctx: ToolActionContext): Promise<ToolResponse> {
 		const key = `${recordKey(recordSectionTipo, recordSectionId)}/${componentTipo}`;
 		if (writableComponents.has(key)) return;
 		const door = 'tool_import_files.import_files';
+		// THE MEMBERSHIP LAW (RCD-50) at the write: a component bound at run time
+		// (a processor's portal, the media target of a resolved portal) too.
+		await assertImportedComponentMember(
+			recordSectionTipo,
+			componentTipo,
+			ctx.principal,
+			door,
+			memberMemo,
+		);
 		if (bornRecords.has(recordKey(recordSectionTipo, recordSectionId))) {
 			await authorizeSectionTarget(
 				ctx.principal,
@@ -976,6 +1101,24 @@ async function importFiles(ctx: ToolActionContext): Promise<ToolResponse> {
 	let imported = 0;
 	let filesProcessed = 0;
 	const errors: string[] = [];
+
+	/**
+	 * THE RUN (RCX-146): the batch is ONE dd800 bulk run — every record it
+	 * creates and every component it saves carries the run's id, so
+	 * `bulk_revert_process` undoes the import as a whole. Minted at the batch's
+	 * FIRST write (bulk_run_registry.ts withRunMintedOnFirstWrite): a batch whose
+	 * every file is skipped leaves no empty dd800 behind. `runId()` mints on the
+	 * first call and must be asked OUTSIDE any transaction — so each write site
+	 * asks it before its own transaction opens. The media write-back IS part of
+	 * the run (owner ruling 2026-12-06): an upload is an audited user edit —
+	 * persistUploadedMedia writes the save path's Time Machine row and the record
+	 * chokepoint's obligations (files_info_persist.ts) — and asks `runId` only
+	 * AFTER a successful ingest, so a successful media-only import into an
+	 * existing record mints a run, and a failed ingest mints none.
+	 */
+	let firstWriteRun: FirstWriteRun | null = null;
+	const runId = async (): Promise<number | null> =>
+		firstWriteRun === null ? null : await firstWriteRun.ensure();
 
 	/**
 	 * Move one staged file into a target record's media component, AND record it
@@ -1040,6 +1183,11 @@ async function importFiles(ctx: ToolActionContext): Promise<ToolResponse> {
 				// Provenance follows the tier the file landed in (PHP :778) — an import
 				// into a non-original tier records no original_*/modified_* names.
 				nameKeys: nameKeysForQuality(spec, customTargetQuality),
+				// The media write-back is AUDITED and joins the batch's run (owner ruling
+				// 2026-12-06): a run's revert undoes it, and a record the run bore is no
+				// longer held by an unattributed media value. LAZY: asked only once the
+				// ingest succeeded, so a failed ingest mints no empty run.
+				bulkProcessId: runId,
 			},
 		);
 		// A derivative failure is NOT an import failure: the original landed and
@@ -1120,14 +1268,65 @@ async function importFiles(ctx: ToolActionContext): Promise<ToolResponse> {
 			// the scope probe and asking its components only the create rule. So
 			// the create runs in its own transaction and the row's xmin decides
 			// (bornInCurrentTransaction), asked before anything else writes it.
-			const explicitId = Number(parsedForResolve.section_id);
+			//
+			// THE ID IS USER INPUT (RCX-230 / RCX-079): the shared record-id grammar
+			// (1..INT4_MAX, digits only — '0', '000' are no record number), then the
+			// counter headroom (explicit_id_guard.ts): a filename's digits may never
+			// raise the section's counter by more than EXPLICIT_ID_MAX_GAP — the raise
+			// is irreversible and an INT4_MAX one ends every later create.
+			const explicitId = enumeratedRecordId(parsedForResolve.section_id);
+			if (explicitId === null) {
+				errors.push(
+					`${resolvedFileName}: '${parsedForResolve.section_id}' is not a record number (1 to ${INT4_MAX}). Ignored file`,
+				);
+				return null;
+			}
+			const assertHeadroom = async (): Promise<void> => {
+				const hostTable = await getMatrixTableFromTipo(sectionTipo);
+				if (hostTable === null) return;
+				await assertExplicitIdHeadroom(hostTable, sectionTipo, explicitId, {
+					door: 'tool_import_files.import_files',
+					// A global admin may confirm a large raise (large_raise_confirm.ts).
+					confirmedLargeRaise: largeRaiseConfirmed(
+						ctx.principal,
+						ctx.options[CONFIRM_LARGE_RAISE_OPTION],
+					),
+				});
+			};
+			// Asked BEFORE the run is minted (outside any transaction, as the mint
+			// must be): a refused id leaves no empty dd800 behind. The check inside
+			// the create's transaction below stays the authoritative one.
+			await assertHeadroom();
+			// AN EXISTING RECORD IS NOT CREATED, so its CREATE mints no run (review fold
+			// d8173b887b #4: an existing record's create is no write). Its media write-back
+			// asks the lazy run itself, after a successful ingest (owner ruling 2026-12-06:
+			// the upload is an audited edit in the run). Asked unlocked, before the mint (which
+			// must be outside any transaction); the create's own answer below stays the
+			// authority: a record SEEN here that vanished before the create and is BORN by it
+			// (no run was minted for it) is refused, rolled back — never a birth outside the
+			// run. Gate: tool_import_files_bounds_native 'a record deleted between the
+			// existence read and the create is refused'.
+			const hostTable = await getMatrixTableFromTipo(sectionTipo);
+			const exists =
+				hostTable !== null && (await readMatrixRecord(hostTable, sectionTipo, explicitId)) !== null;
+			const bulkProcessId = exists ? null : await runId();
 			const born = await withTransaction(async () => {
+				await assertHeadroom();
 				await createSectionRecord(sectionTipo, ctx.userId, new Date(), explicitId, {
 					conflictTolerant: true,
+					bulkProcessId,
 				});
 				// Non-null here: the create above refuses a section with no matrix table.
 				const table = await getMatrixTableFromTipo(sectionTipo);
-				return table !== null && (await bornInCurrentTransaction(table, sectionTipo, explicitId));
+				const bornNow =
+					table !== null && (await bornInCurrentTransaction(table, sectionTipo, explicitId));
+				if (bornNow && exists) {
+					throw new DedaloError('resource.conflict', {
+						message: `record ${explicitId} was deleted while the import ran — import the file again`,
+						coordinates: { section_tipo: sectionTipo, section_id: explicitId },
+					});
+				}
+				return bornNow;
 			});
 			if (born) bornInThisRun(sectionTipo, explicitId);
 			return explicitId;
@@ -1136,7 +1335,9 @@ async function importFiles(ctx: ToolActionContext): Promise<ToolResponse> {
 			const key = parsedForResolve.base_name || parsedForResolve.section_id || resolvedFileName;
 			const existing = namedGroups.get(key);
 			if (existing !== undefined) return existing;
-			const created = await createSectionRecord(sectionTipo, ctx.userId);
+			const created = await createSectionRecord(sectionTipo, ctx.userId, new Date(), undefined, {
+				bulkProcessId: await runId(),
+			});
 			namedGroups.set(key, created);
 			bornInThisRun(sectionTipo, created);
 			return created;
@@ -1144,7 +1345,9 @@ async function importFiles(ctx: ToolActionContext): Promise<ToolResponse> {
 		// Plain default: a brand-new record per file — this is the branch the
 		// section-LIST "Add images" button rides (import_mode 'section', no
 		// name_mode, no caller record at all: each upload becomes its own record).
-		const fresh = await createSectionRecord(sectionTipo, ctx.userId);
+		const fresh = await createSectionRecord(sectionTipo, ctx.userId, new Date(), undefined, {
+			bulkProcessId: await runId(),
+		});
 		bornInThisRun(sectionTipo, fresh);
 		return fresh;
 	};
@@ -1247,7 +1450,12 @@ async function importFiles(ctx: ToolActionContext): Promise<ToolResponse> {
 			// gate could not see (importFilesTargets) — authorize it HERE, before
 			// the record is created in it. Runs on the declared form too: cheap
 			// (cached), and it keeps the handler honest if the extractor drifts.
-			await assertPortalTargetWritable(ctx.principal, portalTarget, targetComponentTipo);
+			await assertPortalTargetWritable(
+				ctx.principal,
+				portalTarget,
+				targetComponentTipo,
+				memberMemo,
+			);
 			// The portal on the HOST record is written (the new locator): asked of the
 			// write door for that triple (req 10).
 			await assertWritableComponent(portalSectionTipo, resolvedSectionId, portalTipo);
@@ -1265,6 +1473,8 @@ async function importFiles(ctx: ToolActionContext): Promise<ToolResponse> {
 				// T0-2 / D3 REVISED: the portal create is a TOOL's — the server-minted
 				// access asks the SECTION level + target_sections, not the New button.
 				toolCreateAccess: toolAddNewElementAccess(ctx.principal, 'tool_import_files'),
+				// the new media record is born into the run (bulk revert removes it)
+				bulkProcessId: await runId(),
 			});
 			const created = (save as { ok: boolean; created_section_id?: number }).created_section_id;
 			if (!save.ok || created == null) {
@@ -1298,6 +1508,8 @@ async function importFiles(ctx: ToolActionContext): Promise<ToolResponse> {
 				userId: ctx.userId,
 				principal: ctx.principal,
 				dataLang,
+				memberMemo,
+				bulkProcessId: runId,
 			});
 		}
 		await ingest(
@@ -1364,7 +1576,7 @@ async function importFiles(ctx: ToolActionContext): Promise<ToolResponse> {
 		// section is resolved from the ontology at run time — and here the portal
 		// is named by the PROCESSOR (crop_50's custom_arguments), which the
 		// declarative extractor sees even less of. Authorize before creating.
-		await assertPortalTargetWritable(ctx.principal, portalTarget, targetComponentTipo);
+		await assertPortalTargetWritable(ctx.principal, portalTarget, targetComponentTipo, memberMemo);
 		// The processor's portal on the HOST record — the write door's triple (req 10).
 		await assertWritableComponent(sectionTipo, hostSectionId, portalComponentTipo);
 		const save = await saveComponentData({
@@ -1378,6 +1590,8 @@ async function importFiles(ctx: ToolActionContext): Promise<ToolResponse> {
 			// T0-2 / D3 REVISED: the portal create is a TOOL's — the server-minted
 			// access asks the SECTION level + target_sections, not the New button.
 			toolCreateAccess: toolAddNewElementAccess(ctx.principal, 'tool_import_files'),
+			// the new media record is born into the run (bulk revert removes it)
+			bulkProcessId: await runId(),
 		});
 		const created = (save as { ok: boolean; created_section_id?: number }).created_section_id;
 		if (!save.ok || created == null) {
@@ -1403,6 +1617,8 @@ async function importFiles(ctx: ToolActionContext): Promise<ToolResponse> {
 				userId: ctx.userId,
 				principal: ctx.principal,
 				dataLang,
+				memberMemo,
+				bulkProcessId: runId,
 			});
 		}
 		await ingest(
@@ -1428,273 +1644,294 @@ async function importFiles(ctx: ToolActionContext): Promise<ToolResponse> {
 	const totalFiles = filesData.length;
 	const runStartedAt = Date.now();
 	let counter = 0;
+	let bulkProcessId: number | null = null;
 
-	for (const file of filesData) {
-		// Cancellation is checked at the loop boundary: a file is imported whole
-		// or not at all, so an abort never leaves a half-ingested record behind.
-		if (ctx.signal?.aborted) {
-			errors.push(`Import cancelled after ${counter} of ${totalFiles} files`);
-			break;
-		}
-		const fileStartedAt = Date.now();
-		counter++;
-		// The client's display name arrives URI-encoded (tool_import_files.js
-		// applies encodeURI; PHP applied rawurldecode here). Decode defensively:
-		// a name containing a bare '%' is not a valid escape sequence and must
-		// survive untouched. Declared OUTSIDE the try so the `finally` progress
-		// frame and the error message can both name the file.
-		const rawName = String(file.name ?? '');
-		let fileName: string;
-		try {
-			fileName = decodeURIComponent(rawName);
-		} catch {
-			fileName = rawName;
-		}
-		try {
-			const keyDir = String(file.key_dir ?? optionsKeyDir);
-			// The STAGED name is not the client name: it is SERVER-ASSIGNED
-			// (upload.ts claimStagedName). Anything outside [A-Za-z0-9_.-] became
-			// '_', so 'DSC 001.jpg' / 'María.jpg' / 'photo (1).jpg' are on disk
-			// under a different name — and two names that sanitize alike are kept
-			// apart with a '-1', '-2' … suffix, which no transform can reproduce.
-			// service_dropzone echoes the server's tmp_name back into files_data;
-			// resolveStagedName takes it when present and falls back to the legacy
-			// transform otherwise, REFUSING (throwing, reported as this file's
-			// error) rather than guessing when suffixed candidates exist.
-			const tmpName = resolveStagedName(
-				stagingDir(ctx.userId, keyDir),
-				fileName,
-				typeof file.tmp_name === 'string' ? file.tmp_name : null,
-			);
-			const parsed = parseFilename(fileName);
-			// Extension resolution. parseFilename implements the PHP IMPORT-NAME
-			// grammar, whose extension group is `[a-zA-Z]{3,4}` — ALPHA ONLY. That
-			// grammar exists to split section_id / base_name / letter for the
-			// matching modes; it is NOT a media-extension parser, and using it as
-			// the only source made every digit-bearing extension resolve to '' —
-			// so .mp4, .mp3, .jp2, .3gp and .m4v (the dominant AV formats) each
-			// died with 'Invalid media extension (empty)'.
-			// Order: the server-staged extension (authoritative — the receiver
-			// sniffed the magic bytes against it), then the grammar, then a plain
-			// last-dot split as the honest fallback.
-			const lastDot = fileName.lastIndexOf('.');
-			const plainExtension = lastDot > 0 ? fileName.slice(lastDot + 1).toLowerCase() : '';
-			const extension = String(file.extension ?? parsed.extension ?? plainExtension ?? '');
-
-			// Per-file named-processor selection (SEC-053: allowlist, only a
-			// REGISTERED name runs). A processor that splits one upload into
-			// several files (crop_50) reports them as `outputs`. An output that
-			// names its own `portalComponentTipo` (crop_50 does, from
-			// custom_arguments) is added through THAT portal on the calling
-			// record via `importIntoPortal` — no new top-level record. An output
-			// with no portal tipo falls back to `importResolvedFile`, the
-			// ordinary enumerate/named/default + component_option path, for a
-			// future processor that transforms a file without also choosing its
-			// destination.
-			if (file.file_processor) {
-				const processorName = String(file.file_processor);
-				const processor = getFileProcessor(processorName);
-				if (processor === null) {
-					errors.push(
-						`${fileName}: file_processor '${processorName}' is not a registered processor`,
-					);
-					continue;
-				}
-				// Resolve a REAL host record BEFORE running the processor — the same
-				// enumerate/named/create-fresh resolution an ordinary file goes
-				// through. crop_50's two outputs need somewhere real to attach their
-				// portals; using the raw, possibly-absent `callerSectionId` here is
-				// what produced an unaddressable `section_id: 0` record when this
-				// tool was launched with no caller record at all (the section-LIST
-				// "Add images" button).
-				const hostSectionId = await resolveHostSectionId(fileName, file.section_id);
-				if (hostSectionId === null) continue; // resolveHostSectionId already logged why
-				const outcome = await processor({
-					file_name: fileName,
-					file_path: join(stagingDir(ctx.userId, keyDir), sanitizeSegment(tmpName)),
-					user_id: ctx.userId,
-					key_dir: keyDir,
-					section_tipo: sectionTipo,
-					section_id: hostSectionId,
-					tool_config: toolConfig,
-					// PHP naming (options->file_processor_properties): the button's OWN
-					// tool_config.file_processor array, carrying this processor's
-					// custom_arguments — a SEPARATE field from tool_config on the wire,
-					// kept that way here too rather than folded into tool_config.
-					file_processor_properties: toolConfig.file_processor ?? [],
-					custom_target_quality: customTargetQuality ?? null,
-					components_temp_data: componentsTempData,
-				});
-				if (!outcome.ok || outcome.outputs === undefined || outcome.outputs.length === 0) {
-					errors.push(
-						`${fileName}: ${outcome.message || `file_processor '${processorName}' produced no output`}`,
-					);
-					continue;
-				}
-				let producedAny = false;
-				for (const output of outcome.outputs) {
-					const result =
-						output.portalComponentTipo !== undefined
-							? await importIntoPortal(
-									output.fileName,
-									output.tmpName,
-									extension,
-									keyDir,
-									output.portalComponentTipo,
-									hostSectionId,
-									// Role writes read the ORIGINAL upload (PHP crop_50
-									// parity): target_filename records the operator's name,
-									// target_date reads the source bytes' capture date.
-									fileName,
-									join(stagingDir(ctx.userId, keyDir), sanitizeSegment(tmpName)),
-								)
-							: await importResolvedFile(
-									output.fileName,
-									output.tmpName,
-									extension,
-									keyDir,
-									hostSectionId,
-									file.component_option,
-								);
-					if (result === 'imported') {
-						imported += 1;
-						producedAny = true;
-					}
-				}
-				if (producedAny) {
-					filesProcessed += 1;
-				} else {
-					errors.push(
-						`${fileName}: file_processor '${processorName}' produced no importable output`,
-					);
-				}
-				continue;
+	await withRunMintedOnFirstWrite(
+		() =>
+			createBulkProcessRecord(sectionTipo, ctx.userId, {
+				bulkLabel: `Import files: ${filesData.length} file(s) into ${sectionTipo}`,
+			}),
+		async (run) => {
+			firstWriteRun = run;
+			try {
+				await importEveryFile();
+			} finally {
+				firstWriteRun = null;
+				bulkProcessId = run.current();
 			}
+		},
+	);
 
-			// ── match / match_freename: matcher-driven multi-target copy loop
-			// (PHP :934-1051) ───────────────────────────────────────────────
-			if (
-				targetDdoComponent !== null &&
-				(importMode === 'section' || importMode === 'section_resource') &&
-				(nameMode === 'match' || nameMode === 'match_freename')
-			) {
-				// NO caller-record guard here. Matching resolves its target BY
-				// FILENAME, so the mode runs without an open record — and the
-				// record-scope probe on every hit below is what must speak first,
-				// before any write and before any other complaint (a caller the
-				// operator cannot reach is a refusal, not a configuration note).
-				// A caller-section role write with no caller record is refused where
-				// it is actually attempted: destinationSectionIdFor.
-				const targetSectionTipo = String(targetDdoComponent.section_tipo ?? '');
-				const targetFilenameDdo = ddoMap.find(
-					(ddo) => ddo.role === 'target_filename' && ddo.section_tipo === targetSectionTipo,
+	async function importEveryFile(): Promise<void> {
+		for (const file of filesData) {
+			// Cancellation is checked at the loop boundary: a file is imported whole
+			// or not at all, so an abort never leaves a half-ingested record behind.
+			if (ctx.signal?.aborted) {
+				errors.push(`Import cancelled after ${counter} of ${totalFiles} files`);
+				break;
+			}
+			const fileStartedAt = Date.now();
+			counter++;
+			// The client's display name arrives URI-encoded (tool_import_files.js
+			// applies encodeURI; PHP applied rawurldecode here). Decode defensively:
+			// a name containing a bare '%' is not a valid escape sequence and must
+			// survive untouched. Declared OUTSIDE the try so the `finally` progress
+			// frame and the error message can both name the file.
+			const rawName = String(file.name ?? '');
+			let fileName: string;
+			try {
+				fileName = decodeURIComponent(rawName);
+			} catch {
+				fileName = rawName;
+			}
+			try {
+				const keyDir = String(file.key_dir ?? optionsKeyDir);
+				// The STAGED name is not the client name: it is SERVER-ASSIGNED
+				// (upload.ts claimStagedName). Anything outside [A-Za-z0-9_.-] became
+				// '_', so 'DSC 001.jpg' / 'María.jpg' / 'photo (1).jpg' are on disk
+				// under a different name — and two names that sanitize alike are kept
+				// apart with a '-1', '-2' … suffix, which no transform can reproduce.
+				// service_dropzone echoes the server's tmp_name back into files_data;
+				// resolveStagedName takes it when present and falls back to the legacy
+				// transform otherwise, REFUSING (throwing, reported as this file's
+				// error) rather than guessing when suffixed candidates exist.
+				const tmpName = resolveStagedName(
+					stagingDir(ctx.userId, keyDir),
+					fileName,
+					typeof file.tmp_name === 'string' ? file.tmp_name : null,
 				);
-				const filenameTipo = String(targetFilenameDdo?.tipo ?? '');
-				let matches: number[];
-				if (file.section_id != null) {
-					// Pre-matched by the client via the matcher actions.
-					matches = [Number(file.section_id)];
-				} else if (nameMode === 'match') {
-					matches = (
-						await matchFromSource(
-							sectionTipo,
-							Number(parsed.section_id),
-							targetSectionTipo,
-							fileName,
-							filenameTipo,
-						)
-					).map(Number);
-				} else {
-					matches = await matchFreeName(fileName, filenameTipo, targetSectionTipo);
-				}
+				const parsed = parseFilename(fileName);
+				// Extension resolution. parseFilename implements the PHP IMPORT-NAME
+				// grammar, whose extension group is `[a-zA-Z]{3,4}` — ALPHA ONLY. That
+				// grammar exists to split section_id / base_name / letter for the
+				// matching modes; it is NOT a media-extension parser, and using it as
+				// the only source made every digit-bearing extension resolve to '' —
+				// so .mp4, .mp3, .jp2, .3gp and .m4v (the dominant AV formats) each
+				// died with 'Invalid media extension (empty)'.
+				// Order: the server-staged extension (authoritative — the receiver
+				// sniffed the magic bytes against it), then the grammar, then a plain
+				// last-dot split as the honest fallback.
+				const lastDot = fileName.lastIndexOf('.');
+				const plainExtension = lastDot > 0 ? fileName.slice(lastDot + 1).toLowerCase() : '';
+				const extension = String(file.extension ?? parsed.extension ?? plainExtension ?? '');
 
-				// Every matched record is proven writable BEFORE the first copy or
-				// ingest: a file is imported whole or not at all, so one out-of-scope
-				// match refuses the whole file rather than half its targets.
-				// (matchFreeName deliberately searches ACROSS projects, exactly as
-				// PHP; this is where the caller's scope is imposed on its hits.)
-				for (const matchedId of matches) {
-					await assertWritableRecord(targetSectionTipo, matchedId);
-				}
-
-				const plan = buildMultiMatchCopyPlan(matches, fileName, tmpName);
-				for (const step of plan) {
-					if (!step.isLast) {
-						// Copy the staged file so the original survives for the next
-						// target (PHP :991-1008); the LAST ingest consumes the original.
-						const dir = stagingDir(ctx.userId, keyDir);
-						copyFileSync(
-							join(dir, sanitizeSegment(tmpName)),
-							join(dir, sanitizeSegment(step.tmpName)),
+				// Per-file named-processor selection (SEC-053: allowlist, only a
+				// REGISTERED name runs). A processor that splits one upload into
+				// several files (crop_50) reports them as `outputs`. An output that
+				// names its own `portalComponentTipo` (crop_50 does, from
+				// custom_arguments) is added through THAT portal on the calling
+				// record via `importIntoPortal` — no new top-level record. An output
+				// with no portal tipo falls back to `importResolvedFile`, the
+				// ordinary enumerate/named/default + component_option path, for a
+				// future processor that transforms a file without also choosing its
+				// destination.
+				if (file.file_processor) {
+					const processorName = String(file.file_processor);
+					const processor = getFileProcessor(processorName);
+					if (processor === null) {
+						errors.push(
+							`${fileName}: file_processor '${processorName}' is not a registered processor`,
+						);
+						continue;
+					}
+					// Resolve a REAL host record BEFORE running the processor — the same
+					// enumerate/named/create-fresh resolution an ordinary file goes
+					// through. crop_50's two outputs need somewhere real to attach their
+					// portals; using the raw, possibly-absent `callerSectionId` here is
+					// what produced an unaddressable `section_id: 0` record when this
+					// tool was launched with no caller record at all (the section-LIST
+					// "Add images" button).
+					const hostSectionId = await resolveHostSectionId(fileName, file.section_id);
+					if (hostSectionId === null) continue; // resolveHostSectionId already logged why
+					const outcome = await processor({
+						file_name: fileName,
+						file_path: join(stagingDir(ctx.userId, keyDir), sanitizeSegment(tmpName)),
+						user_id: ctx.userId,
+						key_dir: keyDir,
+						section_tipo: sectionTipo,
+						section_id: hostSectionId,
+						tool_config: toolConfig,
+						// PHP naming (options->file_processor_properties): the button's OWN
+						// tool_config.file_processor array, carrying this processor's
+						// custom_arguments — a SEPARATE field from tool_config on the wire,
+						// kept that way here too rather than folded into tool_config.
+						file_processor_properties: toolConfig.file_processor ?? [],
+						custom_target_quality: customTargetQuality ?? null,
+						components_temp_data: componentsTempData,
+					});
+					if (!outcome.ok || outcome.outputs === undefined || outcome.outputs.length === 0) {
+						errors.push(
+							`${fileName}: ${outcome.message || `file_processor '${processorName}' produced no output`}`,
+						);
+						continue;
+					}
+					let producedAny = false;
+					for (const output of outcome.outputs) {
+						const result =
+							output.portalComponentTipo !== undefined
+								? await importIntoPortal(
+										output.fileName,
+										output.tmpName,
+										extension,
+										keyDir,
+										output.portalComponentTipo,
+										hostSectionId,
+										// Role writes read the ORIGINAL upload (PHP crop_50
+										// parity): target_filename records the operator's name,
+										// target_date reads the source bytes' capture date.
+										fileName,
+										join(stagingDir(ctx.userId, keyDir), sanitizeSegment(tmpName)),
+									)
+								: await importResolvedFile(
+										output.fileName,
+										output.tmpName,
+										extension,
+										keyDir,
+										hostSectionId,
+										file.component_option,
+									);
+						if (result === 'imported') {
+							imported += 1;
+							producedAny = true;
+						}
+					}
+					if (producedAny) {
+						filesProcessed += 1;
+					} else {
+						errors.push(
+							`${fileName}: file_processor '${processorName}' produced no importable output`,
 						);
 					}
-					await ingest(
-						targetSectionTipo,
-						step.targetSectionId,
-						keyDir,
-						step.tmpName,
-						extension,
-						fileName,
-					);
-					await setComponentsData({
-						ddoMap,
-						sectionTipo,
-						sectionId: callerSectionId,
-						targetSectionTipo,
-						targetSectionId: step.targetSectionId,
-						currentFileName: step.fileName,
-						// PHP file_data['file_path'] stays the ORIGINAL staged file for
-						// every target; on the LAST step the ingest above has already
-						// consumed it → the date read skips (PHP-identical ordering).
-						mediaFilePath: join(stagingDir(ctx.userId, keyDir), sanitizeSegment(tmpName)),
-						targetComponentModel: targetComponentModel ?? '',
-						componentsTempData,
-						userId: ctx.userId,
-						principal: ctx.principal,
-						dataLang,
-					});
+					continue;
 				}
-				// A zero-match file ingests nothing (plan is empty): report it as a
-				// per-file note instead of silently counting a no-op as imported.
-				if (plan.length === 0) {
-					errors.push(`${fileName}: no target record matched`);
-				} else {
+
+				// ── match / match_freename: matcher-driven multi-target copy loop
+				// (PHP :934-1051) ───────────────────────────────────────────────
+				if (
+					targetDdoComponent !== null &&
+					(importMode === 'section' || importMode === 'section_resource') &&
+					(nameMode === 'match' || nameMode === 'match_freename')
+				) {
+					// NO caller-record guard here. Matching resolves its target BY
+					// FILENAME, so the mode runs without an open record — and the
+					// record-scope probe on every hit below is what must speak first,
+					// before any write and before any other complaint (a caller the
+					// operator cannot reach is a refusal, not a configuration note).
+					// A caller-section role write with no caller record is refused where
+					// it is actually attempted: destinationSectionIdFor.
+					const targetSectionTipo = String(targetDdoComponent.section_tipo ?? '');
+					const targetFilenameDdo = ddoMap.find(
+						(ddo) => ddo.role === 'target_filename' && ddo.section_tipo === targetSectionTipo,
+					);
+					const filenameTipo = String(targetFilenameDdo?.tipo ?? '');
+					let matches: number[];
+					if (file.section_id != null) {
+						// Pre-matched by the client via the matcher actions.
+						matches = [Number(file.section_id)];
+					} else if (nameMode === 'match') {
+						matches = (
+							await matchFromSource(
+								sectionTipo,
+								Number(parsed.section_id),
+								targetSectionTipo,
+								fileName,
+								filenameTipo,
+							)
+						).map(Number);
+					} else {
+						matches = await matchFreeName(fileName, filenameTipo, targetSectionTipo);
+					}
+
+					// Every matched record is proven writable BEFORE the first copy or
+					// ingest: a file is imported whole or not at all, so one out-of-scope
+					// match refuses the whole file rather than half its targets.
+					// (matchFreeName deliberately searches ACROSS projects, exactly as
+					// PHP; this is where the caller's scope is imposed on its hits.)
+					for (const matchedId of matches) {
+						await assertWritableRecord(targetSectionTipo, matchedId);
+					}
+
+					const plan = buildMultiMatchCopyPlan(matches, fileName, tmpName);
+					for (const step of plan) {
+						if (!step.isLast) {
+							// Copy the staged file so the original survives for the next
+							// target (PHP :991-1008); the LAST ingest consumes the original.
+							const dir = stagingDir(ctx.userId, keyDir);
+							copyFileSync(
+								join(dir, sanitizeSegment(tmpName)),
+								join(dir, sanitizeSegment(step.tmpName)),
+							);
+						}
+						await ingest(
+							targetSectionTipo,
+							step.targetSectionId,
+							keyDir,
+							step.tmpName,
+							extension,
+							fileName,
+						);
+						await setComponentsData({
+							ddoMap,
+							sectionTipo,
+							sectionId: callerSectionId,
+							targetSectionTipo,
+							targetSectionId: step.targetSectionId,
+							currentFileName: step.fileName,
+							// PHP file_data['file_path'] stays the ORIGINAL staged file for
+							// every target; on the LAST step the ingest above has already
+							// consumed it → the date read skips (PHP-identical ordering).
+							mediaFilePath: join(stagingDir(ctx.userId, keyDir), sanitizeSegment(tmpName)),
+							targetComponentModel: targetComponentModel ?? '',
+							componentsTempData,
+							userId: ctx.userId,
+							principal: ctx.principal,
+							dataLang,
+							memberMemo,
+							bulkProcessId: runId,
+						});
+					}
+					// A zero-match file ingests nothing (plan is empty): report it as a
+					// per-file note instead of silently counting a no-op as imported.
+					if (plan.length === 0) {
+						errors.push(`${fileName}: no target record matched`);
+					} else {
+						imported += 1;
+						filesProcessed += 1;
+					}
+					continue;
+				}
+
+				// ── enumerate / named / default: resolve the destination record,
+				// portal chain, role writes and ingest ──────────────────────────
+				const result = await importResolvedFile(
+					fileName,
+					tmpName,
+					extension,
+					keyDir,
+					file.section_id,
+					file.component_option,
+				);
+				if (result === 'imported') {
 					imported += 1;
 					filesProcessed += 1;
 				}
-				continue;
+			} catch (error) {
+				errors.push(`${file.name}: ${(error as Error).message}`);
+			} finally {
+				// Publish AFTER the file settles (in `finally`, so a failed file still
+				// advances the counter — otherwise the bar stalls on the first error).
+				// `errors` is sent every frame so the panel can list them as they
+				// happen instead of only at the terminal frame.
+				publish?.({
+					msg: `Importing ${fileName}`,
+					counter,
+					total: totalFiles,
+					total_ms: Date.now() - runStartedAt,
+					current_time: Date.now() - fileStartedAt,
+					file: fileName,
+					errors,
+				});
 			}
-
-			// ── enumerate / named / default: resolve the destination record,
-			// portal chain, role writes and ingest ──────────────────────────
-			const result = await importResolvedFile(
-				fileName,
-				tmpName,
-				extension,
-				keyDir,
-				file.section_id,
-				file.component_option,
-			);
-			if (result === 'imported') {
-				imported += 1;
-				filesProcessed += 1;
-			}
-		} catch (error) {
-			errors.push(`${file.name}: ${(error as Error).message}`);
-		} finally {
-			// Publish AFTER the file settles (in `finally`, so a failed file still
-			// advances the counter — otherwise the bar stalls on the first error).
-			// `errors` is sent every frame so the panel can list them as they
-			// happen instead of only at the terminal frame.
-			publish?.({
-				msg: `Importing ${fileName}`,
-				counter,
-				total: totalFiles,
-				total_ms: Date.now() - runStartedAt,
-				current_time: Date.now() - fileStartedAt,
-				file: fileName,
-				errors,
-			});
 		}
 	}
 	// CONSUME the staging form (WC-079). The "Values" the operator typed have
@@ -1733,6 +1970,8 @@ async function importFiles(ctx: ToolActionContext): Promise<ToolResponse> {
 			summary: `OK. Imported ${filesProcessed} of ${filesData.length} (${nameMode} mode)${recordCountNote}${errors.length > 0 ? ' with errors' : ''}.`,
 			errors,
 			imported,
+			// the run to revert the whole import by (null: nothing was written)
+			bulk_process_id: bulkProcessId,
 		},
 		{ requestId: toolRequestId(ctx) },
 	);
@@ -1827,12 +2066,14 @@ export function importFilesTargets(options: Record<string, unknown>): WriteTarge
  * so the declarative extractor above cannot name it. Before the handler
  * creates a record there (the portal's add_new_element) and ingests the file
  * into `targetComponentTipo` on it, the caller must hold write on that section
- * AND on the pair — the same two checks the 'targets' gate would have run.
+ * AND on the pair — the same two checks the 'targets' gate would have run —
+ * and the component must be a MEMBER of that section (RCD-50).
  */
 export async function assertPortalTargetWritable(
 	principal: Principal,
 	targetSectionTipo: string,
 	targetComponentTipo: string,
+	memberMemo?: MemberMemo,
 ): Promise<void> {
 	const sectionLevel = await getPermissions(principal, targetSectionTipo, targetSectionTipo);
 	const pairLevel = await getPermissions(principal, targetSectionTipo, targetComponentTipo);
@@ -1842,6 +2083,15 @@ export async function assertPortalTargetWritable(
 			message: `import_files: no write grant on the portal target ${targetSectionTipo}/${targetComponentTipo}`,
 		});
 	}
+	// And the media component must be one of the target section's (RCD-50) —
+	// asked here, before the portal's child record is born.
+	await assertImportedComponentMember(
+		targetSectionTipo,
+		targetComponentTipo,
+		principal,
+		undefined,
+		memberMemo,
+	);
 }
 
 export const tool: ToolServerModule = {

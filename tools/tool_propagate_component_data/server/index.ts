@@ -18,6 +18,11 @@
  *     the dd128-aware pair, the write scope) on the row's OWN coordinates — the
  *     SQO may reach another section than the declared one (TOOLS-01) — and the
  *     row's GRANT addresses the write. A refused row is reported, never written.
+ * LEVEL IS NOT MEMBERSHIP (a global admin holds 3 on every tipo): the declared
+ * component must be one the declared section STORES (stored_members.ts,
+ * refused up front), and the save door asks the same of every row's own
+ * section, so a row of a section that does not store it is reported, never
+ * written (RCD-50 sibling, WC-2026-11-28-save-section-membership).
  * The hand-rolled per-row pair + scope check it replaces is gone.
  *
  * BACKGROUND: the handler publishes a throttled progress frame per record (the
@@ -31,8 +36,9 @@
  *   1. `readMatrixKeyForUpdate` locks the row; the stored key is read behind
  *      the lock through `readComponentItems` (the reader's `[raw]` coercion);
  *   2. `applyPropagation` (the tested pure core, `propagate.ts`) decides over
- *      the SAVE PATH's language region — `regionOf` with `isLangSlicedModel`,
- *      never the ontology `translatable` flag. A translatable RELATION is
+ *      the SAVE PATH's language region — `regionOf` with `isLangSlicedKey`
+ *      (a lang-sliced class, or a translatable MEDIA key, sliced by its items),
+ *      never the ontology `translatable` flag alone. A translatable RELATION is
  *      unsliced on the save path, so its region is the whole key: deciding over
  *      one language's items and set_data-ing them would replace the whole key
  *      with that language alone (M2);
@@ -51,7 +57,11 @@
  * until it ends (decision D5).
  */
 
-import { isDerivedModel, isMonovalueModel } from '../../../src/core/components/registry.ts';
+import {
+	isDerivedModel,
+	isLangSlicedKey,
+	isMonovalueModel,
+} from '../../../src/core/components/registry.ts';
 import { regionOf } from '../../../src/core/concepts/lang_region.ts';
 import { BULK_PROCESS_TIPOS } from '../../../src/core/concepts/section.ts';
 import { sanitizeClientSqo } from '../../../src/core/concepts/sqo.ts';
@@ -66,21 +76,21 @@ import {
 	getColumnNameByModel,
 	getMatrixTableFromTipo,
 	getModelByTipo,
+	getTranslatableByTipo,
 } from '../../../src/core/ontology/resolver.ts';
 import { readComponentItems } from '../../../src/core/resolve/component_data.ts';
 import { currentApplicationLang } from '../../../src/core/resolve/request_lang.ts';
 import { runSearch } from '../../../src/core/search/search_statement.ts';
 import { buildSearchSql } from '../../../src/core/search/sql_assembler.ts';
 import { createSectionRecord } from '../../../src/core/section/record/create_record.ts';
-import {
-	isLangSlicedModel,
-	saveComponentData,
-} from '../../../src/core/section/record/save_component.ts';
+import { saveComponentData } from '../../../src/core/section/record/save_component.ts';
+import { assertSectionStoresTipo } from '../../../src/core/section/record/stored_members.ts';
 import { canonicalStoredItems } from '../../../src/core/section/record/value_shape.ts';
 import { isFixedDataframeSlot, type Principal } from '../../../src/core/security/permissions.ts';
 import {
 	authorizeRecordAccess,
 	authorizeSectionTarget,
+	isMembershipRefusal,
 	type RecordGrant,
 } from '../../../src/core/security/write_door.ts';
 import { withLiveBulkRun } from '../../../src/core/tools/bulk_run_registry.ts';
@@ -146,7 +156,7 @@ interface PropagateTarget {
 	lang: string;
 	/** The lang the save path slices by (save_component.ts effectiveLang rule). */
 	regionLang: string;
-	/** isLangSlicedModel(model) — the SAVE PATH's answer, not the ontology flag. */
+	/** isLangSlicedKey(model, translatable) — the SAVE PATH's region law (save_component.ts laneSliced). */
 	sliced: boolean;
 	action: PropagateAction;
 	value: unknown;
@@ -227,8 +237,10 @@ const PROPAGATE_DOOR = 'tool_propagate_component_data.propagate';
  * The write door for ONE matched row (T2-S06): its grant, or the sentence the
  * run reports when the door REFUSES it (perm.* / a target that is not a record
  * address). Any other failure is no verdict on the row and propagates.
+ * Exported for its gate (test/unit/propagate_foreign_row_native.test.ts: a
+ * grammar refusal no search row can produce).
  */
-async function authorizeRow(
+export async function authorizeRow(
 	principal: Principal,
 	row: { section_tipo: string; section_id: number },
 	componentTipo: string,
@@ -242,6 +254,12 @@ async function authorizeRow(
 	} catch (error) {
 		if (!isDedaloError(error)) throw error;
 		if (error.code === 'perm.out_of_scope') return 'out of the user scope';
+		// the door's membership law (step 4b): the sentence is built HERE from the
+		// tipos this tool holds — an operator-disclosure publicMessage is never
+		// echoed onto the wire
+		if (isMembershipRefusal(error)) {
+			return `'${componentTipo}' is not a component of section '${row.section_tipo}' (${error.code})`;
+		}
 		// the row's address failed the door's id grammar — not a scope verdict
 		if (error.code.startsWith('request.invalid')) return `invalid record address (${error.code})`;
 		if (error.code.startsWith('perm.')) {
@@ -287,6 +305,13 @@ async function propagateComponentData(ctx: ToolActionContext): Promise<ToolRespo
 		{ level: 2, door: PROPAGATE_DOOR },
 	);
 
+	// THE DECLARED TARGET'S MEMBERSHIP (stored_members.ts; RCD-50 sibling): a
+	// component the declared section does not store would land as a foreign key
+	// in every matched record — refused before the search and the dd800 mint.
+	// Each row's own section is asked again by the save door (a row of another
+	// section is reported, never written).
+	await assertSectionStoresTipo(sectionTipo, [componentTipo, await resolveDataTipo(componentTipo)]);
+
 	const model = await getModelByTipo(componentTipo);
 	if (model === null) {
 		throw new DedaloError('request.invalid_tipo', {
@@ -324,7 +349,9 @@ async function propagateComponentData(ctx: ToolActionContext): Promise<ToolRespo
 	const sqo = sanitizeClientSqo(structuredClone(sqoRaw) as Record<string, unknown>);
 	(sqo as { limit?: unknown; offset?: unknown }).limit = null;
 	(sqo as { limit?: unknown; offset?: unknown }).offset = 0;
-	const built = await buildSearchSql(sqo, { principal });
+	// ids only (RCX-144): the loop reads each record again under its lock; the 10 jsonb columns of
+	// every matched record, held at once, were GBs on a whole-section sweep
+	const built = await buildSearchSql(sqo, { principal, idsOnly: true });
 	const rows = (await runSearch(built)) as {
 		section_tipo: string;
 		section_id: number;
@@ -353,7 +380,8 @@ async function propagateComponentData(ctx: ToolActionContext): Promise<ToolRespo
 		model,
 		lang,
 		regionLang,
-		sliced: isLangSlicedModel(model),
+		// the save's own region law (a translatable media key is sliced by its items)
+		sliced: isLangSlicedKey(model, await getTranslatableByTipo(componentTipo)),
 		action,
 		value: propagateValue,
 		withRelations: COMPONENTS_WITH_RELATIONS.has(model),

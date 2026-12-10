@@ -364,3 +364,204 @@ TLD JSON is unconverted: its loader fills the pair through the same legacy deriv
   addendum counted it among the red legs.
 - **Gate reconciliation:** no fixture in `test/parity/fixtures/oracle_harvest/` is touched.
   Re-harvest: impossible, not needed.
+
+## Addendum 2026-12-07 — staged config: a user save STAGES, the projection HOLDS (owner decisions D1–D7)
+
+- **Trigger.** Every door writes ONE component per call, and the P2 rules refused any write
+  that INTRODUCED a violation, so a wrong configuration could not be reverted from any user
+  door (Yes→No on a label node was refused in both orders; a name-class node could not leave
+  its class). And the save refusal was the only write-time guard: every dd_ontology writer
+  projected whatever parsed (NULL `machine_name` rows included).
+- **Shape before (TS):** the P2 addendum above — any introduced violation refused at every door.
+- **Shape after (TS) — the save (record-write chokepoint, `machine_name_save.ts`, pure verdict
+  `machine_name_rules.ts canonicalTransitionVerdict`):**
+  - **STAGED kinds** (D4: `without_flag`, `required`, `flag_mismatch`): a USER component save
+    (mode `stage` — `persistRecordKeys`, the append; i.e. the edit form, MCP
+    `fields_write`/`records_write`, the import doors) COMMITS; the record may be transiently
+    incomplete. **HARD kinds** stay refused in every mode: `invalid` (format, several values)
+    and D5 — emptying a stated ontology43 while the node stays flag Yes (code
+    `ontology.machine_name_required`; set the flag No first, then empty the name). Every
+    override kind (D6: `invalid`, `without_flag`, `override_flag`) stays HARD.
+  - **STRICT doors** (D7, mode `strict`): the converter (`machine_name_reconcile` applyClass,
+    the package import rewrite — `withStrictMachineNameRules`), the relation-removal door
+    (`persistRelationRemovalKeys`: portal delete_locator, a record delete's inverse strip),
+    the observer mirror / resave doors — refuse EVERY introduced violation (today's P2
+    behaviour), the transaction rolls back. A defect the record already had never blocks a
+    strict door. The five P2 codes are thrown only by hard / strict paths; their labels are
+    unchanged. The converter's apply report gains `rebuilt[<tld>].held` (the touched tld's
+    `OntologyState.held`, `[]` when none — always present) beside `ok` / `msg`.
+  - **The notice** — ONE new registry code `ontology.machine_name_staged` (notice-only, never
+    thrown; `caller`/400, `warn`, operator, `details_keys ['node']`, label
+    `error_ontology_machine_name_staged` = `Saved. ${node}: machine-name configuration
+    incomplete — not applied to the ontology until complete.`). Registered per staged write
+    inside the write's transaction as a commit-only action, DEDUPED PER RECORD ADDRESS AT
+    COMMIT by the actions that actually run (so a ROLLBACK TO SAVEPOINT, which truncates the
+    queued action, never swallows a later committed staged write of the same record), counted
+    (`ontology_machine_name_staged`) and logged at COMMIT — always, collector or not (a
+    rollback counts nothing). The dispatch chokepoint drains the request's collector into
+    EVERY `ok:true` envelope's `notices[]` (any action), RECOMPUTING each address post-commit:
+    a record completed later in the same request carries no notice. `details.node` =
+    `<tld><section_id>`.
+  - **Where the notice does NOT reach (stated limit, not a silent narrowing).** Only a
+    surface with a dispatched envelope carries it: `dispatchRqo` (the edit form, the HTTP MCP
+    bridge `dd_mcp_api` mcp_proxy / agent_apply, a FOREGROUND `tools_request`). The **MCP
+    stdio server** (`src/ai/mcp/server.ts` runToolCall) opens no collector and its structured
+    answer has no notices channel: a staged `fields_write` / `records_write` there answers a
+    plain ok — the commit is still counted (`ontology_machine_name_staged`) and logged, so the
+    operator sees it; the model does not. A **BACKGROUND job** (the stock CSV import client
+    sends `background_running: true`) commits after the request's collector was drained: same
+    — counted + logged, no notice. Wiring a notices channel into the stdio answer is open work
+    (it needs a `src/ai/mcp/` change, outside this addendum). Gate: G1 of
+    `ontology_node_staged_config_native` asserts the stdio shape (no collector ⇒ counter +1,
+    the row held) and the dispatched shape separately. A **FAILURE envelope** never carries
+    the notice: ERRORS_SPEC §3 gives `notices` to the `ok:true` shape only (`notices` is a
+    reserved key; the failure shape is `error`), so a staged write that COMMITTED before the
+    action then failed — thrown, or an `ok:false` body a handler returns — is counted + logged,
+    not noticed; the dispatch drain does not run on it. Gate: G5d (thrown, and returned) of the
+    same file. A fresh-literal request context that does not forward `stagedConfig`
+    (`diffusion/export/grid.ts`'s read-only export scope) has no collector either; the
+    read-floor scope (`security/read_floor.ts` asCaller) DOES forward it — gate G5f.
+  - **New wire key `data.config_state`** on the `dd_core_api` save answer:
+    `{defects: [{kind, components: [tipo…]}]}` — the saved record's LIVE configuration by the
+    one predicate (`nodeConfigDefects` / `overrideNameViolations`), read after the write,
+    whatever key was written. PRESENCE RULE: present for every `<tld>0` / `localontology0`
+    record while the rules are armed (`defects: []` = complete — never omitted when empty);
+    OMITTED (never null) for any other section, or on an ontology without ontology43/44 —
+    and when the post-commit read itself fails (logged; the committed save still answers
+    `ok:true`: an advisory key never turns a durable write into an error envelope).
+    `kind` ∈ the five save kinds, plus `model_unresolved` on a canonical record whose own
+    ontology6 names a model that resolves to nothing in an INSTALLED tld — exactly the
+    model the projection HOLDS the node for (same `isModelTldInstalled` rule, below), so
+    `defects: []` on a canonical record means "will project" (a dangling ontology6 locator
+    still saves); `components` = the tipos an operator edits to clear it (canonical:
+    ontology43/44, ontology44/6/30, `model_unresolved` → ontology6; override: its own 43/44).
+    The staged notice's drain recomputes with the same reader, so a staged record left
+    held only by its model is still noticed. The sections-entry,
+    tree (`TsNodeData.config_defects`), `record_info` and restore-response stamps are S2 — not
+    on the wire yet.
+  - **The projection HOLDS** a node whose record is incomplete (`OntologyNodeConfigHeld` on
+    `ontology.invalid_node`, coordinates `{node, defects}`) — see the addenda of the same day in
+    WC-2026-10-21-ontology-projection-guard / -record-lifecycle / -update-rebuild. The
+    projection verdict (`nodeConfigDefectsFromInput`, override-merged, plus
+    `model_unresolved`) is authoritative for `held`; the live builder may disagree only on an
+    overridden node (the projection judges the override-merged model; `config_state` the
+    record's own).
+  - **`model_unresolved` holds only an INSTALLED model tld** (owner ruling 2026-12-07: every
+    model is defined in the mandatory `dd` tld). Judged after the cross-package fixpoint, it
+    holds the node only when the model tipo's tld is the node's own tld or has rows in
+    `dd_ontology` (`machine_name_save.ts isModelTldInstalled` → `tldHoldsNodes`, read live;
+    ONE verdict `nodeHoldDefects` shared by the single-record door and the whole-tld held
+    set; the same rule decides `config_state`'s `model_unresolved`). A model in an UNINSTALLED tld is an anomaly (a fixture, broken data), not staged
+    state: the node projects as before (`model` NULL, `model_tipo` kept) and the installer's
+    dangling-reference census (`ontology_install.ts danglingDependencies`) warns. Gates:
+    `ontology_node_staged_config_native` G7 (both legs, mutation-proven — each also pins the
+    save answer's `config_state`: `[]` for the uninstalled-tld model, `model_unresolved` →
+    ontology6 for the held one),
+    `install_ontology_door_native` (b) unchanged.
+- **Reason:** owner decisions D1–D7 (2026-12-07): a multi-field invariant is enforced where it
+  is CONSUMED — `matrix_ontology` is the editing surface, `dd_ontology` receives only
+  consistent nodes.
+- **Gate reconciliation:** new tripwire `test/unit/ontology_node_staged_config_native.test.ts`
+  (G1 through the save handler, MCP `setField`, a CSV row; G2 name-class; G3 hard kinds; G4
+  projection + the release doors — export refused before any step AND re-checked before the
+  manifest, the seed compiler's release check `ontology_state.ts releaseSyncLines`, the
+  test-TLD materializer, the identifier repair keeping a held row; G5/G5b commit lane + the
+  strict doors through their REAL entries — the converter's applyClass and package import
+  rewrite, the observer mirror / resave doors, a relation removal; G5c the savepoint
+  rollback + re-stage (counted once, noticed); G5d the failure envelopes; G5e the generic drain
+  through a NON-save action — a foreground `dd_tools_api` tool_request CSV import via the real
+  dispatch; G5f a staged write below a read floor; G6 `config_state`, fail-soft on a failing
+  read). `machine_name_save_rules`
+  keeps its kind assertions, adds the verdict / strict legs. `machine_name_native` G2 rewritten:
+  the defective `zzmp` nodes (collision / missing → `required`, flag_mismatch, a new override
+  flag flip `zzmp17`) are asserted HELD with no row instead of a NULL projection; the NULL
+  derivation stays pinned on the defects channel (collision values, missing).
+  `machine_name_classification_native`: no shipped node is held. No fixture in
+  `test/parity/fixtures/oracle_harvest/` holds an ontology43/44 write; the frozen store and
+  `engineering/parity_baseline.json` are unaffected. Re-harvest: impossible, not needed.
+
+## Addendum 2026-12-07 (S2) — the config stamp on every read door (staged config plan P4)
+
+- **Shape before:** the save answer's `data.config_state` was `{defects}` only; no read door
+  carried the record's machine-name configuration (the S1 addendum above: "S2 — not on the
+  wire yet").
+- **Shape after:** ONE stamp builder, `section_record/machine_name_save.ts recordConfigStamp`
+  (configStateOf's defects + `held`), feeds every key below, so the doors cannot disagree with
+  each other nor with the save answer. `held` = `defects` non-empty AND the node's
+  `dd_ontology` row exists (canonical: `<tld><section_id>`; override: the node its ontology42
+  names) — the last good row the projection keeps (D1); a defective node with no row is not
+  written (D3) and reads `held: false`. Common PRESENCE RULE ("in scope"): the record is a
+  `<tld>0` node record or a `localontology0` override, the rules are ARMED (ontology43 AND
+  ontology44 defined — `machineNameComponentsDefined`), the record exists, AND the caller holds
+  a read grant (>= 1, `ddoIsAuthorized`) on EVERY component the stamp states facts about —
+  canonical: ontology43, ontology44, ontology6, ontology30; override: ontology43, ontology44,
+  ontology42 (`principalReadsStamp`; the read-door component ACL of
+  WC-2026-09-03-read-door-component-acl — the section grant + record scope the door checks are
+  not enough for a value-derived fact; all-or-nothing, since a kind is a fact about all its
+  components at once and `held` / `applied` about the set). Otherwise the key is OMITTED (never
+  null) — on every door below, the save answer included.
+  - **`data.config_state`** (dd_core_api save answer) gains **`held: boolean`** →
+    `{defects: [{kind, components}], held}`. Presence unchanged (in scope; omitted when the
+    post-commit read fails). Client: ABSENT = unchanged, `defects: []` = clear.
+  - **`entries[].config_state`** on the `typo:'sections'` envelope item of a section read
+    (`section/read.ts stampEntryConfigStates`): `{defects, held}`. Present ONLY in `mode:
+    'edit'` (never list / list_thesaurus, never a Time Machine read — `sqo.mode 'tm'`: its
+    entries are dd15 snapshots, outside the scope by address; the `sqo.mode` test in read.ts is
+    defence in depth), for an in-scope entry; `defects: []` = complete (never omitted when
+    empty).
+  - **`TsNodeData.config_defects?: string[]`** (the defect KINDS, in defect order) and
+    **`TsNodeData.config_held?: true`** on every tree node built by `ts_object.ts
+    buildNodeData` — get_node_data, get_children_data (both modes), tree search results
+    (`ts_object/search.ts`) — every node producer calls it. `config_defects` present ONLY when the
+    in-scope record's defects are non-empty; `config_held` present ONLY when
+    `config_defects` is AND `held` is true. A complete or out-of-scope node carries neither.
+  - **`record_info.config_state`** (`dd_utils_api get_record_info`,
+    `section/record/record_info.ts`): `{defects, held, applied: boolean | null}`. Present for an
+    in-scope record. `applied` (`ontology/ontology_state.ts nodeConfigApplied`, an allowed
+    parse site — PARSE_ALLOWLIST unchanged): computed only for a CANONICAL record with
+    `defects: []` — `true` when the record's parse equals its `dd_ontology` row on `model`,
+    `model_tipo`, `is_model`, `machine_name`, `use_machine_name` (the `nodeDiffColumns`
+    equality law, restricted), `false` when they differ or there is no row ("complete but not
+    yet applied" — a plain save never re-projects); `null` otherwise (defects present, an
+    override record, a record that parses to no node or whose parse throws — logged). The
+    model resolves against the live `dd_ontology` (no cross-package fixpoint). FAIL CLOSED:
+    with no caller principal threaded in `RecordInfoDeps.principal` (REQUIRED, explicit — the
+    handler passes the principal it authorized; the ambient request scope is never read) the key
+    is omitted — never the "undefined principal = internal, no filter" path.
+  - Not added: a stamp on TM restore responses — the client re-reads after a restore (its
+    sections entry carries the stamp).
+- **Reason:** plan P4 — the editor, the tree and the inspector show "the current configuration
+  is not correct / not applied" from state, not from the one-shot notice.
+- **Gate reconciliation:** `test/unit/ontology_node_staged_config_native.test.ts` G6 (S2): every
+  door's stamp asserted equal per state — complete (`[]`, tree silent, applied true), staged
+  with a row (held everywhere, the save answer agrees), defective birth (held false, no
+  `config_held`), applied=false → true after projection, a list read unstamped, out of scope
+  (`dd153/1`) and NOT ARMED carry nothing; a section-granted caller denied ontology43 gets no
+  stamp at any door nor in its save answer; an override record (`localontology0`) is held
+  against its ontology42 node with `applied` null; a Time Machine edit read stamps no entry.
+  The S1 G6 / G7 save-answer legs now pin `held`. Mutants red: `held` always false, `applied`
+  always true, the edit-entry stamp dropped, the component-grant check dropped, the override's
+  node tipo null. No
+  parity fixture records a `<tld>0` edit read, an ontology tree node or a record_info of one;
+  the frozen store is unaffected. Re-harvest: impossible, not needed.
+
+## Addendum 2026-12-07 (S2 review) — set_records `held` is structured
+
+- **Change:** `tool_ontology` `set_records_in_dd_ontology` success payload gains **`held`**:
+  `[{section_tipo, section_id, node, detail}]` (`[]` when none — always present), the records
+  whose node was HELD (staged config). `setRecordsInDdOntology`'s `OntologyWriteResponse.held`
+  is the same structured list (was operator lines); `OntologyNodeConfigHeld` carries `address`
+  + `detail` beside `line`. The `msg` / payload `summary` held tail now names ONLY the count
+  (`— N node(s) held (machine-name configuration incomplete; not applied until complete)`), no
+  longer the joined per-record lines. The client links each held record from its own fields
+  (`record_links.js append_held_records`) — it never parses `summary` (the retired
+  `split_record_lines`). A REFUSED batch (`ok: false` → `tool.action_failed`) carries no
+  payload: its LOG-only message (`ontologyWriteFailureMessage`) appends every held record
+  as `— held: <section_tipo>/<section_id>: <detail>; …`, so the per-record detail the old
+  `msg` tail gave is kept where an operator reads a failure.
+- **Reason:** S2 review — the client derived structure from prose no contract pinned.
+- **Gate reconciliation:** `ontology_node_staged_config_native` G4 (the tool answer: `held`
+  shape, summary carries the count and no address; a complete record answers `held: []`);
+  `tool_ontology.test.ts` (the refused-batch log message names each held record); `ontology_projection_guard_native` (the
+  write response); client `test_ontology_config_tools` (link from fields, detail never
+  scanned, malformed address not linked). No parity fixture records a set_records answer.

@@ -137,6 +137,40 @@ missing or non-positive value falls back to the default \`16000\`.
 DEDALO_AGENT_MAX_TOKENS=16000
 \`\`\``,
 	},
+	DEDALO_AGENT_MAX_TOOL_CALLS_PER_TURN: {
+		type: 'number',
+		scope: 'operator',
+		default: 16,
+		clamp: { min: 1, max: 32 },
+		heading: 'Limiting the assistant tool calls per step',
+		typeLabel: 'int',
+		doc: `The most tool calls the assistant runs in one step of a conversation. A model may ask for
+many searches or record reads at once; each one is a query against the database (a semantic
+search is hundreds), so an unbounded request lets one conversation hold the whole server.
+Calls past this number are not run: the model is told to ask for fewer.
+
+16 covers a model that compares a handful of records or searches a few terms side by side.
+The value is kept between 1 and 32 whatever is written here.
+
+\`\`\`bash
+DEDALO_AGENT_MAX_TOOL_CALLS_PER_TURN=16
+\`\`\``,
+	},
+	DEDALO_AGENT_TOOL_CONCURRENCY: {
+		type: 'number',
+		scope: 'operator',
+		default: 4,
+		clamp: { min: 1, max: 8 },
+		heading: 'Limiting the assistant tool calls run at once',
+		typeLabel: 'int',
+		doc: `How many of the tool calls of one assistant step run at the same time; the others wait for
+a free slot. It keeps one conversation from taking every database connection while other
+people work. 4 is a fraction of the default connection pool. The value is kept between 1 and 8.
+
+\`\`\`bash
+DEDALO_AGENT_TOOL_CONCURRENCY=4
+\`\`\``,
+	},
 	DEDALO_AGENT_MODELS: {
 		type: 'json_array',
 		scope: 'operator',
@@ -193,7 +227,17 @@ DEDALO_AGENT_SYSTEM_PROMPT_APPEND="This is the archive of the Museum of X. Prefe
 		doc: `A comma-separated list of section \`tipo\`s the assistant's change plans may touch. It
 narrows write mode to the part of the repository you are willing to let a model propose edits
 in — a cataloguing section, say, and nothing else. A plan naming any other section is refused
-before it reaches the database.
+before it reaches the database. The list also bounds three kinds of record a write reaches
+WITHOUT naming it: the child records a children field saves through, the frame records a
+duplicate re-creates or a \`delete_target\` dataframe slot empties, and the records whose links
+to a deleted record are stripped. Deleting a hierarchy or ontology registry record uninstalls
+its TLD, so it needs the ontology registry and the TLD's node section (\`<tld>0\`) listed too. If
+one of those lives in a section outside the list, the whole write is refused and nothing is
+changed. Two things stay outside that bound: derived
+values an observer field mirrors into records of other sections, and a \`delete_target\` frame
+record's OWN \`delete_target\` frames, emptied after the write commits — one of those in an
+unlisted section is left in place and logged as an orphan, and the write itself still
+succeeds.
 
 Read the default carefully. **UNSET means no narrowing at all** — with
 \`DEDALO_AGENT_ALLOW_WRITE=true\` and this key absent, a confirmed plan may write to any
@@ -239,9 +283,13 @@ path**. Unset by default, and unset means the whole path-based branch is disable
 call that names a file path is refused, and media can only be uploaded as inline data.
 
 Point it at a dedicated staging directory (an ingest drop-box), never at a home directory or
-the media store itself. Every requested path is resolved to its real location and must land
-inside this directory — a \`..\` traversal or a symbolic link that points outside is refused,
-not followed.
+the media store itself. A requested path must be written UNDER THIS SETTING'S OWN SPELLING: it
+is compared as text first, so a path through another name for the same directory (a symbolic
+link to it, \`/private/tmp\` for \`/tmp\` on macOS) is refused. Only then is it resolved to its
+real location, which must also land inside this directory — a \`..\` traversal or a symbolic
+link that points outside is refused, not followed. The path must be absolute (a relative one
+is refused as such, before any lookup); every refusal of an absolute path is the same "not a
+readable file" answer, whether or not the file exists.
 
 \`\`\`bash
 DEDALO_MCP_MEDIA_IMPORT_DIR="/var/dedalo/ingest"
@@ -296,6 +344,14 @@ DEDALO_MCP_USER_ID=42
 		typeLabel: 'string[]',
 		doc: `A comma-separated list of section \`tipo\`s the stand-alone tool server's write tools may
 target. A write call addressing any other section is refused before the engine is reached.
+The same bound holds for the records the write reaches without naming it — children
+saved through, dataframe frame records re-created or emptied, links stripped from other records
+when a record is deleted, and the ontology registry and node section (\`<tld>0\`) a deleted
+hierarchy or ontology registry record uninstalls: one of those outside the list refuses the
+whole write, nothing changed. Observer mirrors (derived values written into records of other sections) are not
+bounded, and neither is a frame record's own \`delete_target\` cascade, which runs after the
+write commits: an unlisted record there is left in place and logged as an orphan, and the
+write still succeeds.
 
 As with the assistant's twin setting, **UNSET means no narrowing**: with
 \`DEDALO_MCP_ALLOW_WRITE=true\` and this key absent, the tool server may write to every section
@@ -822,6 +878,23 @@ it.
 
 \`\`\`bash
 DEDALO_RAG_CHARACTERIZE_TOP_K=20
+\`\`\``,
+	},
+	DEDALO_RAG_SIMILAR_MAX_SEEDS: {
+		type: 'number',
+		scope: 'operator',
+		default: 8,
+		clamp: { min: 1, max: 32 },
+		heading: 'Limiting the fragments a similarity search starts from',
+		typeLabel: 'int',
+		doc: `"Find similar records" compares the stored fragments of one record against the index. A long
+transcription indexed in several languages has hundreds of fragments, and each one is a
+search of the whole index. This sets how many of the record's fragments are used: the first
+ones of each text, in the language of the request when the record has it. 8 keeps the
+answer close to what the record is about. The value is kept between 1 and 32.
+
+\`\`\`bash
+DEDALO_RAG_SIMILAR_MAX_SEEDS=8
 \`\`\``,
 	},
 	DEDALO_RAG_PROVIDER_TIMEOUT: {

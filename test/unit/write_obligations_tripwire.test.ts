@@ -163,6 +163,7 @@ const U = {
 	removePortalLocatorUnderGrant: `${RELATIONS_SAVE}#removePortalLocatorUnderGrant`,
 	removeAllInverseReferences: `${DELETE_RECORD}#removeAllInverseReferences`,
 	deleteSectionData: `${DELETE_RECORD}#deleteSectionData`,
+	stripSlotOrphans: 'src/core/relations/dataframe.ts#stripSlotOrphans',
 	writeItems: `${FILES_INFO_PERSIST}#writeItems`,
 	transformStoredMediaItems: `${FILES_INFO_PERSIST}#transformStoredMediaItems`,
 } as const;
@@ -197,8 +198,6 @@ const RAW_CALLER_EXEMPT: Record<string, string> = {
 		'the record INSERT door that bypasses the chokepoint by design (a fresh row carries its birth columns at once); it declares the obligations for itself through afterRecordWrite and appends the NEW activity row (chokepoint).',
 	'src/core/retention/prune.ts#registerRetentionCatalog':
 		"the RETENTION prune of matrix_activity (audit 2026-08-26 P2-9): it DELETES aged audit rows through the matrix_write door and writes no record value — there is nothing to stamp, no component history to append and no index to refresh, and the rows it removes are audit events, not records (the record tables are refused by that door's own allowlist).",
-	'src/core/relations/dataframe.ts#fixDataframeOrphanEntries':
-		'maintenance FIX mode: per-key strip of orphaned frame entries with no TM and no stamp (S2-06).',
 	'src/core/install/hierarchy_activate.ts#createRegistryRow':
 		'installer hierarchy ACTIVATION — the registry row CREATED from the hierarchy.json manifest entry (system provisioning at install time, no principal, no curated content; one transaction).',
 	'src/core/tools/register.ts#writeRegistryRecord':
@@ -207,6 +206,10 @@ const RAW_CALLER_EXEMPT: Record<string, string> = {
 		'the UPDATE-PROCESS portalize transform (WC-025): a matrix-COLUMN-level relocation with TM relocated and save_tm suppressed by design; execute-gated behind the standalone update engine, never a request-path write.',
 	'scripts/repair_geolocation_studio_default.ts#repairUnit':
 		'a one-shot operator repair of the geolocation studio default: a per-key write inside withTransaction with its own recordTimeMachine row per repaired component; never a request-path save.',
+	'src/core/security/root_password_reset.ts#writeRootHash':
+		'the ROOT PASSWORD OPERATOR RESET (S07-Q6, `bun run root:password`; WC-2026-11-27-root-account-operator): under root’s row lock it replaces dd133 of dd128/-1 with the Argon2id hash of a NEW password — the one writer of root’s credential, by owner ruling (the chokepoint refuses it for every application door). Its obligation is the REVOCATION, discharged by the door itself after COMMIT (revokeAccountAccess(-1): every root session and media marker ended, recovery codes dropped) plus its own activity row. No modified stamp / TM row (the engine writes no TM for a non-positive id), no relation, no RAG text, no observer source.',
+	'src/core/section_record/pending_task_store.ts#writeTaskRow':
+		'the dd1604 PENDING TASKS store (RCD-24, WC-2026-11-28-durable-observer-obligations): the state / attempts / last-error update and the DELETE of an engine-owned task row of `matrix_pending_task` (a sequence-id table, consultation-only section), AND the ADDRESS CARRY of the update transforms (carryPendingTaskAddresses, from move_tld / changes_in_locators / move_to_table inside the transform transaction): the dd1609 / dd1610 address and the dd1611 payload re-pointed at the moved record. Bookkeeping of the obligation ledger, not a curated record: no stamp, no TM, no RAG text, no observer source — the obligation it carries IS the propagation, discharged by its own drain (a carried task’s drain recomputes the NEW address; a drain in flight during the carry leaves it, settlePendingTask).',
 	'src/core/security/legacy_password_migration.ts#writeHash':
 		'the v6 → v7 PASSWORD CONVERSION (operator door: the legacy_passwords maintenance widget and `bun run dedalo:migrate-passwords`): under the row lock it replaces the dd133 value with the Argon2id hash of the SAME password, only over the value that was read. A storage-format conversion, not an edit of the account: no modified stamp (nobody changed the record), no TM row (the account history gains no event), no relation, no RAG text, no observer source, and no session to revoke (an account on a v6 value cannot have logged in).',
 };
@@ -219,12 +222,13 @@ const RAW_CALLER_EXEMPT: Record<string, string> = {
  */
 const NON_DERIVED_RAW_WRITERS: Readonly<Record<string, string>> = {
 	'src/core/retention/prune.ts#registerRetentionCatalog': 'retention',
-	'src/core/relations/dataframe.ts#fixDataframeOrphanEntries': 'maintenance fix',
 	'src/core/install/hierarchy_activate.ts#createRegistryRow': 'installer',
 	'src/core/tools/register.ts#writeRegistryRecord': 'registry import',
 	'src/core/update/transform/portalize.ts#applyPortalizeRow': 'update transform',
 	'scripts/repair_geolocation_studio_default.ts#repairUnit': 'operator repair script',
 	'src/core/security/legacy_password_migration.ts#writeHash': 'operator password conversion',
+	'src/core/security/root_password_reset.ts#writeRootHash': 'operator root password reset',
+	'src/core/section_record/pending_task_store.ts#writeTaskRow': 'engine pending-task bookkeeping',
 };
 
 /**
@@ -240,9 +244,11 @@ const RAW_CALLER_EXEMPT_PREFIXES = ['src/core/test_data/', MATRIX_WRITE];
  * reach the one writer through the locked transform, the relation_search
  * index is derived INSIDE the chokepoints, and persistRecordKeys no longer
  * writes raw itself (its DML lives in the shared key write, record_write.ts
- * writeKeys — a chokepoint unit, sanctioned by rule).
+ * writeKeys — a chokepoint unit, sanctioned by rule). 26 → 27 (RCD-24,
+ * 2026-11-28): the dd1604 pending-task store's ONE raw unit (writeTaskRow) —
+ * deliberate, a new engine-owned sequence-id table, not a curated record.
  */
-const RAW_CALLER_EXEMPT_COUNT = 26;
+const RAW_CALLER_EXEMPT_COUNT = 27;
 
 interface CensusVerdict {
 	unreached: string[];
@@ -583,8 +589,13 @@ const EXCLUSIVE: readonly { target: string; allowed: readonly string[]; why: str
 	},
 	{
 		target: U.persistRelationRemovalKeys,
-		allowed: [U.removePortalLocatorUnderGrant, U.removeAllInverseReferences, U.deleteSectionData],
-		why: 'the REMOVAL law (every relation model re-indexed) is the three removal doors’ — any other writer gets the save law.',
+		allowed: [
+			U.removePortalLocatorUnderGrant,
+			U.removeAllInverseReferences,
+			U.deleteSectionData,
+			U.stripSlotOrphans,
+		],
+		why: 'the REMOVAL law (every relation model re-indexed) is the four removal doors’ (the dataframe orphan fix strips frames under it — RCX-276) — any other writer gets the save law.',
 	},
 	{
 		target: U.persistObserverMirrorKeys,
@@ -619,7 +630,7 @@ const EXCLUSIVE: readonly { target: string; allowed: readonly string[]; why: str
 	{
 		target: U.writeItems,
 		allowed: [U.transformStoredMediaItems],
-		why: 'files_info has ONE writer, reached only through the locked transform (TOOLS-5): a second caller writes over an unlocked snapshot.',
+		why: 'the unaudited files_info refresh has ONE writer, reached only through the locked transform (TOOLS-5): a second caller writes over an unlocked snapshot. An audited upload takes the transform’s other branch (persistRecordKeys — the chokepoint obligations).',
 	},
 	{
 		target: U.recomputeMirrorAndHop,
@@ -686,6 +697,9 @@ const OUTSIDE_HOOK_CALLERS: Readonly<Record<string, string>> = {
 	[U.createSectionRecord]: '7a:',
 	[U.duplicateSectionRecord]: '7b:',
 	[U.archiveWriteRecordRow]: 'PENDING',
+	'src/core/update/transform/lang.ts#dischargeObligations': '7e:',
+	'src/core/update/transform/locators.ts#dischargeAddressMove': '7f:',
+	'src/core/update/transform/locators.ts#dischargeRebase': '7g:',
 };
 
 /**
@@ -720,7 +734,19 @@ const PENDING: Record<string, { closes: string; body: string }> = {
 	// RE-PINNED 2026-10-21 (W4 cross-authz_read:r2): the insert branch now opens the
 	// record-generation epoch (openEpochIfReborn) before the audit row — still a
 	// write past the chokepoint, so still PENDING (gate archive_restore_reborn_epoch_native).
-	'src/core/archive/restore.ts#writeRecordRow': { closes: ARCHIVE, body: '108aaa053809638a' },
+	// RE-PINNED 2026-11-28 (RC-delta residual, username rule): a dd128 row now asks the
+	// chokepoint's §3l/§3j verdicts (judgeUsersRow) before the passthrough — a JUDGE,
+	// not a route through the chokepoint, so still PENDING (gate
+	// archive_restore_username_rule_native).
+	// RE-PINNED 2026-11-30 (RCX-052): the row now DECLARES its observer half
+	// (restoredObservation: birth / replace with the live before-image) — the
+	// cascade is reached, but the bytes still bypass persist*, so still PENDING
+	// (gate archive_restore_observers_native).
+	// RE-PINNED 2026-11-30 (W5 review G+H): every overwrite's before-image is read
+	// under the row's writer lock (liveColumnsLocked, all sections), and the
+	// row's COVERED slots are selfRecompute, never edges (wholeRowCoveredSlots) —
+	// still past persist*, so still PENDING (gate archive_restore_observers_native L/C).
+	'src/core/archive/restore.ts#writeRecordRow': { closes: ARCHIVE, body: '65d4300d0ebb7346' },
 };
 
 const bodyHash = (body: string): string =>
@@ -1089,7 +1115,7 @@ const SAVE_RULES_OUTSIDE: Readonly<Record<string, string>> = {
 		'the update-process portalize transform relocates a column verbatim (WC-025); a re-sort is the declared-order reconcile’s to apply.',
 	'src/core/ontology/hierarchy_state.ts#write':
 		'the hierarchy single writer stores engine-composed locators on the hierarchy registry rows; a declared order on one of those components is the reconcile’s to apply.',
-	'src/core/ontology/hierarchy_state.ts#nameRootTerm':
+	'src/core/ontology/hierarchy_state.ts#writeProvisionedRootName':
 		'the hierarchy single writer naming a root term record (system state); any relation key it writes is the reconcile’s to re-sort.',
 	'src/core/ontology/hierarchy_provision.ts#provisionVirtualSections':
 		'hierarchy provisioning writes the descriptor / model twin rows’ relation keys raw at fixed ids; the reconcile is their declared-order backstop.',
@@ -1119,10 +1145,12 @@ const SAVE_RULES_NO_DECLARED_ORDER: Readonly<Record<string, string>> = {
 		'writes the `geo` column of component_geolocation keys only — never a relation key.',
 	'src/core/security/legacy_password_migration.ts#writeHash':
 		'writes the `string` column key of component_password (dd133) only — never a relation key.',
+	'src/core/security/root_password_reset.ts#writeRootHash':
+		'writes the `string` column key of component_password (dd133) of root only — never a relation key.',
+	'src/core/section_record/pending_task_store.ts#writeTaskRow':
+		'writes the dd1604 task slots (string state / last error / address tipo, number attempts / address id, date last attempt, misc payload) or deletes the row — never a relation key.',
 	'src/core/relations/save.ts#removeDataframeDataById':
 		'only REMOVES the frames of a removed main item from the stored dataframe array: what remains keeps its stored order.',
-	'src/core/relations/dataframe.ts#fixDataframeOrphanEntries':
-		'only STRIPS orphaned frame entries from a stored array: what remains keeps its stored order.',
 };
 
 /**
@@ -1198,14 +1226,66 @@ function bodyOf(file: string, name: string): string {
 }
 
 /** The activity rows that stay at the API door, by design (oracle shape). */
-const DOOR_ACTIVITY: { handler: string; what: string; reason: string }[] = [
+/**
+ * The Activity rows a DOOR (not an engine) writes, where each one lives, and the
+ * request doors that must reach it. SAVE stays inline in dd_core_api (its payload
+ * is the door's own). DELETE moved with RCD-05 (WC-2026-11-28-record-delete-one-door)
+ * into the record-delete door, so the human API AND the MCP / agent delete share it:
+ * the row is enumerated at its one home, and each caller must funnel through that
+ * door and call no bare delete engine (a bare call is a delete with no DELETE row).
+ */
+const DELETE_DOOR = 'src/core/section/record/delete_door.ts';
+const DOOR_ACTIVITY: { home: string; what: string; callers: string[]; reason: string }[] = [
 	{
-		handler: 'save',
+		home: DD_CORE_API,
 		what: 'SAVE',
+		callers: [],
 		reason: 'per-component payload (tipo, changed data) only the door holds.',
 	},
-	{ handler: 'delete', what: 'DELETE', reason: 'delete_mode + section WHERE, the oracle shape.' },
+	{
+		home: DELETE_DOOR,
+		what: 'DELETE',
+		callers: [
+			DD_CORE_API,
+			'src/ai/mcp/tools/records_write.ts',
+			'tools/tool_numisdata_acquisition/server/index.ts',
+		],
+		reason:
+			'delete_mode + section WHERE, the oracle shape; one door for API + MCP + the numisdata image cleanup (RCD-05).',
+	},
 ];
+
+/**
+ * THE BARE DELETE-ENGINE CALLERS, NAMED (RCD-05 sibling, 2026-11-28): every
+ * write-path file that names `deleteSectionRecord` / `deleteSectionData` outside
+ * the engine itself, and the ONE top-level function per file allowed to. A bare
+ * call skips the door's children refusal and its Activity DELETE row, so each
+ * row says why this delete is not a user-named one the door must see. DERIVED
+ * from the corpus and compared EXACTLY: a new bare caller (a new file, or a new
+ * function in a listed file) is red until it routes through
+ * deleteRecordsThroughDoor or earns a row here.
+ */
+const BARE_DELETE_CALLERS: Record<string, { fns: string[]; reason: string }> = {
+	[DELETE_DOOR]: {
+		fns: ['cascadeRegistryRecords', 'deleteOneAndAudit'],
+		reason: 'the door itself: its registry cascade and its one audited engine step.',
+	},
+	'src/core/relations/dataframe.ts': {
+		fns: ['deleteDataframeTargets'],
+		reason:
+			'the slot `delete_target` policy: a SOFT wipe (deleteSectionData, row kept) of the frame-private targets a host write unlinked — a cascade of THAT write under its bulk id, never a record a caller named; no tree, so no children to refuse.',
+	},
+	'src/core/test_data/synthetic_hierarchy_fixture.ts': {
+		fns: ['dropSyntheticHierarchies'],
+		reason:
+			'test-fixture teardown of the suite’s own synthetic hierarchies, behind assertTestDatabase; it also sweeps their audit tail, so an Activity row would be residue.',
+	},
+	'tools/tool_hierarchy/server/tool_hierarchy.ts': {
+		fns: ['toolHierarchyGenerateVirtualSection'],
+		reason:
+			'force_to_create: rebuildHierarchy’s deliberate TLD teardown (owned case-1 hierarchies only, classifyHierarchyRebuild) — it removes the WHOLE provisioned tree, so a children refusal would refuse it by construction; the same teardown the door’s own registry cascade runs without a per-record Activity row.',
+	},
+};
 
 describe('S. spelling checks (source text — labelled, not proof)', () => {
 	test("the 'NEW' activity row is written by the two record-birth engines and by NO door", () => {
@@ -1217,13 +1297,71 @@ describe('S. spelling checks (source text — labelled, not proof)', () => {
 		);
 	});
 
-	test('SAVE and DELETE rows stay at the API door (enumerated, oracle shape) — and NEW does not', () => {
-		const door = code(DD_CORE_API);
+	test('SAVE and DELETE rows stay at their enumerated door (oracle shape) — and NEW is at no door', () => {
+		expect(CORPUS).toContain(DELETE_DOOR);
 		for (const row of DOOR_ACTIVITY) {
-			expect(door, `dd_core_api no longer logs ${row.what}`).toContain(`what: '${row.what}'`);
 			expect(row.reason.length).toBeGreaterThan(20);
+			expect(code(row.home), `${row.home} no longer logs ${row.what}`).toContain(
+				`what: '${row.what}'`,
+			);
+			if (row.callers.length === 0) continue;
+			// A SHARED door row has ONE home: written there and nowhere else in the
+			// write-path corpus (SAVE is not shared — the password doors log their own).
+			const emitters = CORPUS.filter((file) => code(file).includes(`what: '${row.what}'`));
+			expect(emitters, `the ${row.what} activity row must live only in ${row.home}`).toEqual([
+				row.home,
+			]);
+			for (const caller of row.callers) {
+				const source = code(caller);
+				expect(source, `${caller} no longer reaches the ${row.what} door`).toContain(
+					'deleteRecordsThroughDoor(',
+				);
+				expect(
+					source,
+					`${caller} calls a bare delete engine — a delete with no ${row.what} row`,
+				).not.toMatch(/\bdeleteSection(?:Record|Data)\b/);
+			}
 		}
-		expect(door).not.toContain("what: 'NEW'");
+		expect(code(DD_CORE_API)).not.toContain("what: 'NEW'");
+		expect(code(DELETE_DOOR)).not.toContain("what: 'NEW'");
+	});
+
+	test('every BARE delete-engine caller is named, in its one named function (exact)', () => {
+		const engine = /\bdeleteSection(?:Record|Data)\b/;
+		// The census matches by NAME, so a renamed binding would carry a call past it:
+		// `import { deleteSectionRecord as drop }`, `export { … as … }`, or a renamed
+		// destructure (`const { deleteSectionRecord: drop } = await import(…)`).
+		const aliased = /\bdeleteSection(?:Record|Data)\s*(?:\bas\b|:)/;
+		// Module-level code is a caller too: the `<module>` block minus its import
+		// statements (an import names the engine without calling it).
+		const importStatement = /^import\b[\s\S]*?\bfrom\s*['"][^'"]+['"];?/gm;
+		const derived: Record<string, string[]> = {};
+		for (const file of CORPUS) {
+			if (file === DELETE_RECORD || !engine.test(code(file))) continue;
+			expect(
+				code(file),
+				`${file} renames a delete-engine binding — the census cannot see it`,
+			).not.toMatch(aliased);
+			derived[file] = topLevelBlocks(code(file))
+				.filter((block) =>
+					engine.test(
+						block.name === '<module>' ? block.body.replace(importStatement, '') : block.body,
+					),
+				)
+				.map((block) => block.name)
+				.sort();
+		}
+		const declared = Object.fromEntries(
+			Object.entries(BARE_DELETE_CALLERS).map(([file, row]) => [file, [...row.fns].sort()]),
+		);
+		// floor 4 since RCX-143 (79cbf83c4d): the bulk revert's D2 delete goes through the door
+		expect(Object.keys(derived).length).toBeGreaterThanOrEqual(4);
+		expect(derived).toEqual(declared);
+		for (const [file, row] of Object.entries(BARE_DELETE_CALLERS)) {
+			expect(row.reason.length, `${file}: the reason is too short to be a reason`).toBeGreaterThan(
+				60,
+			);
+		}
 	});
 
 	test('every record-birth door funnels into createSectionRecord or duplicateSectionRecord (so it inherits the row)', () => {

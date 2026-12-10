@@ -94,8 +94,13 @@
 
 import { readFileSync } from 'node:fs';
 import { dirname, join, normalize } from 'node:path';
+import { moduleRuntimeExports } from './module_exports.ts';
 import { stripComments } from './strip_comments.ts';
 import { REPO_ROOT, writePathSourceFiles } from './write_path_corpus.ts';
+
+// the export reader lives in module_exports.ts (no corpus walk): re-exported for this
+// module's callers, imported directly by a gate that only reads one module's exports
+export { moduleRuntimeExports };
 
 const readRepoFile = (rel: string): string => readFileSync(join(REPO_ROOT, rel), 'utf8');
 
@@ -119,10 +124,12 @@ export const MATRIX_WRITE_NON_DML: Record<string, string> = {
 		'an UPDATE of the per-component item COUNTER in `meta` (a real write, but never a component value; the value write that consumes the id is a primitive). Not a curated-record primitive for the writer closure, yet a write door for the read-only scope: it calls assertNotReadOnlyRequest and is pinned by tool_read_only_action_tripwire (CLASSIFIED_WRITERS).',
 	absorbComponentItemIds:
 		'an UPDATE that raises the same item counter after a value write (a real write, no component value). Same treatment as allocateComponentItemId: a read-only-scope door, pinned by tool_read_only_action_tripwire (CLASSIFIED_WRITERS).',
+	registerTableWriteCapability:
+		'records the ONE capability Symbol of a capability-guarded table (RCD-24: matrix_pending_task, registered once by pending_task_store.ts at load); module state, no SQL — the doors that check it are the primitives.',
 	counterTableFor: 'a pure name derivation (matrix table → its counter table).',
 	counterFloorExpression: 'a pure SQL fragment builder for the counter floor.',
 	insertMatrixRowSequenceId:
-		'DML on a SEQUENCE-ID table (matrix_activity — the door refuses any other, SEQUENCE_ID_MATRIX_TABLES): an audit row, not a curated record — no component value, no stamp, no TM, no RAG obligation. Moved into the writer home by P1-15 (T2), classified here so the census stays TOTAL over the module.',
+		'DML on a SEQUENCE-ID table (matrix_activity, matrix_pending_task — the door refuses any other, SEQUENCE_ID_MATRIX_TABLES): an audit row or an engine pending task, not a curated record — no component value, no stamp, no TM, no RAG obligation. Moved into the writer home by P1-15 (T2), classified here so the census stays TOTAL over the module.',
 	appendMatrixUpdateRow:
 		'DML on matrix_updates (the update-process version / marker rows): system bookkeeping, not a curated record — no component value, no stamp, no TM, no RAG obligation. Moved into the writer home by P1-15 (T2).',
 	MATRIX_COPY_COLUMNS:
@@ -134,49 +141,6 @@ export const MATRIX_WRITE_NON_DML: Record<string, string> = {
 	asRawJsonText:
 		'a re-export of json_codec.ts#asRawJsonText, a pure marker wrapper for pre-encoded jsonb text; it issues no SQL.',
 };
-
-/**
- * Every RUNTIME export of a module, in source order: `export [async] function[*]`,
- * `export const|let|var|[abstract] class|[const] enum`, the names of `export { … }`
- * lists (with or without `from`; `type` entries dropped), and `default` for ANY
- * `export default …` (a named `export default function f` exports `default`, not
- * `f`). Type-only exports (`export type`, `export interface`, `export declare`) are
- * not runtime and are not listed. An `export * from` cannot be enumerated from this
- * module's text, so it THROWS — a primitive hidden behind one would otherwise be
- * unclassifiable; so does a DESTRUCTURED export (`export const { a } = …`).
- */
-export function moduleRuntimeExports(source: string): string[] {
-	const found: { name: string; at: number }[] = [];
-	for (const match of source.matchAll(
-		/^export\s+(?:async\s+)?(?:function\*?|(?:const\s+)?enum|const|let|var|(?:abstract\s+)?class)\s+([A-Za-z0-9_$]+)/gm,
-	)) {
-		found.push({ name: match[1] as string, at: match.index });
-	}
-	for (const match of source.matchAll(/^export\s+default\b/gm)) {
-		found.push({ name: 'default', at: match.index });
-	}
-	for (const match of source.matchAll(/^export\s*\{([^}]*)\}/gm)) {
-		for (const raw of (match[1] as string).split(',')) {
-			const entry = raw.trim();
-			if (entry === '' || entry.startsWith('type ')) continue;
-			const exported = /(?:^|\s)as\s+([A-Za-z_$][\w$]*)$/.exec(entry)?.[1] ?? entry;
-			if (/^[A-Za-z_$][\w$]*$/.test(exported)) found.push({ name: exported, at: match.index });
-		}
-	}
-	if (/^export\s+\*/m.test(source)) {
-		throw new Error(
-			'matrix_writer_closure: `export * …` cannot be enumerated — list the re-exported names explicitly',
-		);
-	}
-	// `export const { a, b } = …` / `export let [c] = …` export names the patterns above
-	// cannot read: refused, like `export *`, rather than silently unlisted
-	if (/^export\s+(?:const|let|var)\s*[{[]/m.test(source)) {
-		throw new Error(
-			'matrix_writer_closure: a DESTRUCTURED export (`export const { a } = …`) cannot be enumerated — export each name explicitly',
-		);
-	}
-	return found.sort((a, b) => a.at - b.at).map((entry) => entry.name);
-}
 
 /**
  * The raw DML primitives, DERIVED from the module's RUNTIME exports (every form,
@@ -1161,13 +1125,13 @@ export const SANCTIONED_DERIVED_WRITERS: Readonly<Record<string, string>> = {
 	'src/core/section/record/record_metadata.ts#setRecordMetadata':
 		'the `data`-column METADATA twin (created_date / created_by_user_id, label, diffusion_info): system bookkeeping, no component value.',
 	'src/core/media/tools/files_info_persist.ts#writeItems':
-		'the media-key writer: files_info — technical metadata derived from the files on disk — plus the DELETE-TIME drawing reset (lib_data/svg_file_data cleared when the delete removed the record’s last media file, audited by a recordTimeMachine row in the same transaction). Its ONE caller is the locked transform (transformStoredMediaItems).',
+		'the UNAUDITED media-key writer: files_info REFRESHES — technical metadata derived from the files on disk (persistScannedFilesInfo, the reconcile, the AV write-back) — plus the DELETE-TIME drawing reset (lib_data/svg_file_data cleared when the delete removed the record’s last media file, audited by a recordTimeMachine row in the same transaction). Its ONE caller is the locked transform (transformStoredMediaItems). An UPLOAD is a user edit (owner ruling 2026-12-06) and never reaches it: the transform’s audited branch writes through persistRecordKeys (stamps, save event, observers).',
 	'src/core/relations/save.ts#removeDataframeDataById':
 		'the dataframe SLOT strip of a removed main item (REL-01): no TM row by contract — the main’s own chokepoint write records the full state.',
 	'src/core/ontology/hierarchy_state.ts#write':
 		'the HIERARCHY INVARIANT single writer on the hierarchy registry rows — system state, not curated content.',
-	'src/core/ontology/hierarchy_state.ts#nameRootTerm':
-		'the hierarchy single writer naming a root term record — see #write.',
+	'src/core/ontology/hierarchy_state.ts#writeProvisionedRootName':
+		'the hierarchy single writer naming the root of the hierarchy’s OWN provisioned section (isOwnProvisionedSection) — system state; a declared foreign root is named through the save door under the actor’s grant (RCX-111).',
 	'src/core/ontology/hierarchy_provision.ts#provisionVirtualSections':
 		'hierarchy PROVISIONING of the `<tld>0` descriptor / model twin records at fixed ids.',
 	'src/core/ontology/ontology_write.ts#writeOntologyMainKey':

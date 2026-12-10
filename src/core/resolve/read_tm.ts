@@ -37,7 +37,7 @@
  */
 
 import { config } from '../../config/config.ts';
-import { isLangSlicedModel } from '../components/registry.ts';
+import { isLangSlicedKey, isLangSlicedModel, keyLaneLaw } from '../components/registry.ts';
 import type { Ddo } from '../concepts/ddo.ts';
 import type { EmitRow } from '../concepts/emit_row.ts';
 import { compareLocators, type StoredSectionId } from '../concepts/locator.ts';
@@ -67,7 +67,8 @@ import {
 } from '../ontology/resolver.ts';
 import { resolveDataframeSlotTipos, splitComposed } from '../relations/dataframe_slots.ts';
 import type { ElementNode, ElementNodeRegistry } from '../relations/element_registry.ts';
-import { laneLaw, NOLAN } from '../relations/main_lanes.ts';
+import { NOLAN } from '../relations/main_lanes.ts';
+import { fitsInt4Id } from '../search/int4_id.ts';
 import { currentTimeMachineScopeSection } from '../section/list_definitions/tm_scope_context.ts';
 import type {
 	EmitDdo,
@@ -77,7 +78,9 @@ import type {
 } from '../section/read_source.ts';
 import { loadRecordCached } from '../section/record_loader.ts';
 import { injectComponentData } from '../section_record/index.ts';
+import { currentSectionDataGeneration, memoizeDataReadAt } from '../section_record/save_event.ts';
 import { ddoIsAuthorized, type Principal, SUPERUSER_ID } from '../security/permissions.ts';
+import { noteScopeConsulted } from '../security/scope_ledger.ts';
 import { readLaneValueAt } from '../tm_record/lane_state.ts';
 import { MALFORMED_RELATION_VALUE_ERROR } from '../tm_record/relation_snapshot_shape.ts';
 import {
@@ -253,10 +256,11 @@ async function isUnslicedMainLocator(locator: Record<string, unknown>): Promise<
 	return isUnslicedMain(tipo);
 }
 
-/** A main whose data is not lang-sliced: its history is ONE lane, whatever tag or request lang. */
+/** A main whose key is not lang-sliced (registry.ts isLangSlicedKey): its history is ONE lane, whatever tag or request lang. */
 async function isUnslicedMain(tipo: string): Promise<boolean> {
 	const model = await getModelByTipo(tipo);
-	return model !== null && isMainValueModel(model) && !isLangSlicedModel(model);
+	if (model === null || !isMainValueModel(model)) return false;
+	return !isLangSlicedKey(model, await getTranslatableByTipo(tipo));
 }
 
 /** A copy of a locator without its lang (the caller's SQO is never mutated). */
@@ -336,7 +340,8 @@ async function buildTmWhere(sqo: Record<string, unknown>): Promise<{
 	rangeFilter: boolean;
 }> {
 	// Before ANY surface: the locator/tipo surfaces never conform sqo.filter, so a
-	// referenced_by leaf would be dropped there too (WC-2026-10-30).
+	// referenced_by (or references) leaf would be dropped there too
+	// (WC-2026-10-30, WC-2026-12-05-search-references-leaf).
 	assertNoTmReferencedBy(sqo.filter);
 	const params: unknown[] = [];
 	const locators = Array.isArray(sqo.filter_by_locators)
@@ -347,8 +352,15 @@ async function buildTmWhere(sqo: Record<string, unknown>): Promise<{
 			const clauses: string[] = [];
 			params.push(String(locator.section_tipo ?? ''));
 			clauses.push(`section_tipo = $${params.length}`);
-			params.push(Number(locator.section_id ?? 0));
-			clauses.push(`section_id = $${params.length}`);
+			// The int4 law (RCX-180): a pin the int4 column cannot hold matches NO
+			// row - never a cast (22P02/22003 aborted the read as a 500).
+			const pinned = Number(locator.section_id ?? 0);
+			if (!fitsInt4Id(pinned)) {
+				clauses.push('false');
+			} else {
+				params.push(pinned);
+				clauses.push(`section_id = $${params.length}`);
+			}
 			if (typeof locator.tipo === 'string' && locator.tipo !== '') {
 				params.push(locator.tipo);
 				clauses.push(`tipo = $${params.length}`);
@@ -498,6 +510,7 @@ interface TmRawRow {
  * the opposite end.
  */
 async function tmCount(whereSql: string, params: unknown[]): Promise<number> {
+	const generation = currentSectionDataGeneration(); // before the first await (RCX-271 class)
 	await ensureTmHistoryReady();
 	const ttl = config.ops.tmCountCacheTtlMs;
 	const bare = whereSql === 'true';
@@ -508,7 +521,7 @@ async function tmCount(whereSql: string, params: unknown[]): Promise<number> {
 	const rows = (await sql.unsafe(tmHistoryCountSql(whereSql), params)) as { c: number }[];
 	const value = Number(rows[0]?.c ?? 0);
 	if (bare && ttl > 0) {
-		tmBareCountCache.set('bare', { value, at: Date.now() });
+		memoizeDataReadAt(tmBareCountCache, 'bare', { value, at: Date.now() }, generation);
 	}
 	return value;
 }
@@ -551,6 +564,10 @@ export function tmHistoryCountSql(whereSql: string): string {
  * WC-2026-10-22-tm-scope-whole-request (review r1 addendum).
  */
 async function assertTmWhereInOpenedScope(sqo: Record<string, unknown>): Promise<void> {
+	// The §7.4 grant IS a TM read's record scope (owner decision 2026-10-22):
+	// every TM row/count read passes here, so this is where the read door's
+	// "scope consulted" ledger mark belongs (record_scope_doors, RCX W2).
+	noteScopeConsulted();
 	const opened = currentTimeMachineScopeSection();
 	if (opened === undefined) return;
 	const { resolveTimeMachineScopeSection } = await import(
@@ -949,7 +966,7 @@ async function graftFrameRowValue(
 ): Promise<void> {
 	const model = await frameRowModel(row, viewLang);
 	if (model === null) return;
-	const law = laneLaw(isLangSlicedModel(model), await getTranslatableByTipo(row.tipo));
+	const law = keyLaneLaw(model, await getTranslatableByTipo(row.tipo));
 	const coords = {
 		sectionTipo: row.section_tipo,
 		sectionId: row.section_id,
@@ -967,7 +984,7 @@ async function graftFrameRowValue(
 async function frameRowModel(row: TmRow, viewLang: string): Promise<string | null> {
 	if (!isFrameRowView(row, viewLang) || holdsNolanItem(row.data)) return null;
 	const model = await getModelByTipo(row.tipo);
-	if (model === null || !isLaneValueModel(model)) return null;
+	if (model === null || !(await isLaneValueKey(row.tipo, model))) return null;
 	return (await savesInRequestLang(row.tipo, model)) ? model : null;
 }
 
@@ -1019,9 +1036,9 @@ function isFrameRowView(row: TmRow, viewLang: string): boolean {
 	return row.lang === NOLAN && viewLang !== NOLAN && viewLang !== '' && Array.isArray(row.data);
 }
 
-/** A LANG-SLICED main model: its value can live in language lanes (isMainValueModel ∧ isLangSlicedModel). */
-function isLaneValueModel(model: string): boolean {
-	return isMainValueModel(model) && isLangSlicedModel(model);
+/** A LANG-SLICED main key: its value can live in language lanes (isMainValueModel ∧ isLangSlicedKey). */
+async function isLaneValueKey(tipo: string, model: string): Promise<boolean> {
+	return isMainValueModel(model) && isLangSlicedKey(model, await getTranslatableByTipo(tipo));
 }
 
 /** A main model whose value lands in a jsonb column (never a dataframe slot, never section_id). */

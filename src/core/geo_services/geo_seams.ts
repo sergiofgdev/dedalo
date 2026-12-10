@@ -21,12 +21,15 @@
  * any route — a named or renamed import, a namespace, `export … from`, a barrel, a
  * literal `import()` or `require()`, a re-exported `const` — and a module that names this
  * file and loads something through a non-literal `import()` is refused too, since it
- * could be loading this (`ssrf_one_guard_tripwire`, the geo services section). Only
- * `call.ts` reads the scope, through `geoServiceSeams`, which sets nothing.
+ * could be loading this (`ssrf_one_guard_tripwire`, the geo services section). Two
+ * modules READ the scope, neither sets it: `call.ts` through `geoServiceSeams`, and the map
+ * tile relay (`src/core/api/map_tile.ts`, whose `relayDeps()` is exactly
+ * `return interactiveSeamDeps()` — pinned from its AST by harvest_transport_arming_native A7).
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { LimiterDeps } from '../harvest/origin_limiter.ts';
+import { withHarvestTransportArmedForTests } from '../harvest/transport_arming.ts';
 import type { PinnedHopDeps } from '../security/ssrf_guard.ts';
 
 /** The seams of a call: the text door's, and the limiter's clock. */
@@ -41,7 +44,19 @@ const seamStore = new AsyncLocalStorage<GeoServiceDeps>();
 
 /** Run `work` with `deps` as the seams of every geo service call inside it. TESTS ONLY (see the header). */
 export function runWithGeoServiceSeams<T>(deps: GeoServiceDeps, work: () => T): T {
-	return seamStore.run(deps, work);
+	// the door honours a transport override only inside a test seam's scope (OUTBOUND_SPEC §3)
+	return seamStore.run(deps, () => withHarvestTransportArmedForTests(work));
+}
+
+/**
+ * The harvesting door's deps for a call under these seams (the map tile relay's): EMPTY outside
+ * a scope — so in production the relay hands the door no transport override, which the door
+ * would refuse (OUTBOUND_SPEC §3) — and the scope's resolver/socket plus its limiter clock inside
+ * one. Driven unarmed by harvest_transport_arming_native.
+ */
+export function interactiveSeamDeps(): { readonly pinned?: PinnedHopDeps } & LimiterDeps {
+	const seams = geoServiceSeams();
+	return Object.keys(seams).length === 0 ? {} : { pinned: seams, ...(seams.limiter ?? {}) };
 }
 
 /** The seams in scope; none (the real resolver, socket and clock) outside `runWithGeoServiceSeams`. */

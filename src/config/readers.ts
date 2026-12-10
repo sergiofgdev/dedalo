@@ -20,6 +20,7 @@
  * entry (`emptyIsUnset`) rather than left to whichever reader happened to be called.
  */
 
+import { trimEndChars } from '../core/concepts/linear_text.ts';
 import { catalogEntry } from './catalog/index.ts';
 import type { CatalogEntry, ComputedDefault } from './catalog_types.ts';
 import { readEnv, requireEnv } from './env.ts';
@@ -83,9 +84,52 @@ function requiredValue(key: string): unknown {
 // Scalars
 // ---------------------------------------------------------------------------
 
+/**
+ * A key's value as text. A key the catalog types `number` answers its
+ * readNumber value (RCX-053): the raw configured text of a number key is never
+ * handed out, so `Number(readString(k))` — spelled at many call sites — cannot
+ * see `7200 # 2h` / `12h` and turn it into a NaN that silently switches off
+ * every comparison it feeds (idle expiry, the login throttle). An unset key
+ * with no default stays ''.
+ */
 export function readString(key: string): string {
+	if (catalogEntry(key).type === 'number') {
+		const value = readNumber(key);
+		return Number.isFinite(value) ? String(value) : '';
+	}
 	const value = resolve(key);
-	return value === undefined ? '' : String(value);
+	const text = value === undefined ? '' : String(value);
+	const { choices } = catalogEntry(key);
+	return choices === undefined ? text : oneOfChoices(key, text, choices);
+}
+
+/**
+ * A configured value outside its key's closed `choices` set — a BOOT refusal (config
+ * is built at import), never a wire error. `src/config/` may not import `src/core/`,
+ * so it is its own typed class (the DevListenerTlsRefusal precedent), not a
+ * DedaloError. `message` is the operator's sentence (key + set named, the value never
+ * echoed); `key`/`choices` are for a caller that wants to say more.
+ */
+export class ConfigValueRefusal extends Error {
+	constructor(
+		readonly key: string,
+		readonly choices: readonly string[],
+	) {
+		super(
+			`Config key '${key}' must be one of: ${choices.join(', ')} (case-insensitive). See install/sample.env.`,
+		);
+		this.name = 'ConfigValueRefusal';
+	}
+}
+
+/**
+ * A `choices` key's value as its lower-cased member, or a ConfigValueRefusal naming
+ * the key and the set — at config build, i.e. a boot refusal.
+ */
+function oneOfChoices(key: string, text: string, choices: readonly string[]): string {
+	const normalized = text.trim().toLowerCase();
+	if (choices.includes(normalized)) return normalized;
+	throw new ConfigValueRefusal(key, choices);
 }
 
 /** For a key whose ABSENCE is meaningful (the consumer derives its own behavior). */
@@ -104,7 +148,11 @@ export function readNumber(key: string): number {
 		value = Number(defaultOf(key));
 	} else {
 		const parsed = Number(configured);
-		value = Number.isFinite(parsed) ? parsed : Number(defaultOf(key));
+		if (Number.isFinite(parsed)) value = parsed;
+		else {
+			value = Number(defaultOf(key));
+			warnNonNumeric(key);
+		}
 	}
 	const { clamp } = entry;
 	if (clamp !== undefined) {
@@ -112,6 +160,18 @@ export function readNumber(key: string): number {
 		if (clamp.max !== undefined) value = Math.min(clamp.max, value);
 	}
 	return value;
+}
+
+/** Keys already reported as non-numeric — one loud line per key per process. */
+const reportedNonNumeric = new Set<string>();
+
+/** Say, once, that a number key's configured value was not a number. Never echoes the value. */
+function warnNonNumeric(key: string): void {
+	if (reportedNonNumeric.has(key)) return;
+	reportedNonNumeric.add(key);
+	console.error(
+		`[config] ${key} is not a number in the configuration — using its default. A value must be a plain number: no unit, no inline comment.`,
+	);
 }
 
 export function readBool(key: string): boolean {
@@ -242,19 +302,26 @@ export function readMap(key: string): Readonly<Record<string, string>> {
  * serves an open media tree (a fully public collection behind its own web server rules)
  * said so, and this must not silently overrule them. What is refused is SILENCE.
  */
-export function readMediaAccessMode(): 'private' | 'publication' | false {
-	const mode = readString('DEDALO_MEDIA_ACCESS_MODE');
+export function readMediaAccessMode(
+	read: (key: string) => string | undefined = readEnv,
+): 'private' | 'publication' | false {
+	// RAW reads, never readString (RCX-051): readString folds an ABSENT mode key into the
+	// catalog default 'publication', so the legacy branch below ran only for a mode key
+	// that was PRESENT and EMPTY — and absent is exactly the state a v6-migrated .env is
+	// in (it carries DEDALO_PROTECT_MEDIA_FILES alone). `read` is the env reader; a gate
+	// injects a map to drive true absence, which process.env + the private file cannot.
+	const mode = read('DEDALO_MEDIA_ACCESS_MODE')?.trim();
 	if (mode === 'private' || mode === 'publication') return mode;
 	// The EXPLICIT opt-out, on either key. `readBool` is not used for the mode key
 	// because it must distinguish "the operator wrote false" from "unset".
 	if (mode === 'false' || mode === 'off' || mode === '0') return false;
-	// The legacy key, whose EMPTY value is absence and not an opt-out — an append-only
-	// .env accumulates empty keys, and reading one as "the operator chose an open tree"
-	// would hand the old world-readable behaviour back to exactly the installs this
-	// default exists for.
-	const legacy = readString('DEDALO_PROTECT_MEDIA_FILES');
-	if (legacy !== undefined && legacy !== '') {
-		return readBool('DEDALO_PROTECT_MEDIA_FILES') ? 'private' : false;
+	// The legacy key, consulted whenever the mode key is absent OR empty. Its EMPTY value
+	// is absence and not an opt-out — an append-only .env accumulates empty keys, and
+	// reading one as "the operator chose an open tree" would hand the old world-readable
+	// behaviour back to exactly the installs this default exists for.
+	const legacy = read('DEDALO_PROTECT_MEDIA_FILES')?.trim();
+	if (legacy !== undefined && legacy !== '' && (mode === undefined || mode === '')) {
+		return legacy === 'true' ? 'private' : false;
 	}
 	// A non-empty value that is neither a known mode nor an opt-out is almost
 	// certainly a typo ('privat', 'public'). It used to coerce to OFF — a typo that
@@ -501,19 +568,26 @@ function isBrowserAddress(value: string): boolean {
 }
 
 /**
- * Publication server API v2 base URL (BASE_PATH included, no trailing slash). The browser
- * opens `<url>/docs`, so only an http(s) or root-relative address survives — anything else
- * is ignored, loudly, and the panel shows no v2 button.
+ * Publication server API v2 base URL (BASE_PATH included, no trailing slash): the explicit
+ * override for a v2 API that was not paired through the panel. The browser opens
+ * `<url>/docs`, so only an ABSOLUTE http(s) address survives. A root-relative value is
+ * refused, loudly: the browser resolves it against the WORK host, which never serves the v2
+ * API (the measured 404 of 2026-11-28) — a paired host's button comes from the pairing
+ * (area_maintenance/widgets/publication_api.ts). Anything else is ignored the same way.
  */
 export function readPublicationApiV2Url(key: string): string | null {
 	const value = raw(key)?.trim();
 	if (value === undefined || value === '') return null;
-	const url = value.replace(/\/+$/, '');
-	// '/' alone strips to '' — the origin root is Dédalo's own, never the v2 API.
-	if (!isBrowserAddress(value) || url === '') {
+	if (value.startsWith('/') && !value.startsWith('//')) {
 		console.error(
-			`[config] ${key} is not an http(s) or root-relative address — ignoring the value.`,
+			`[config] ${key} is root-relative ('${value}') — ignoring the value. It would open the v2 docs on THIS (work) host, which never serves the v2 API; set the absolute https:// address of the publication host, or leave it unset when the host is paired (the panel derives its button from the pairing).`,
 		);
+		return null;
+	}
+	const url = trimEndChars(value, '/');
+	// The host must survive the strip: `https://` alone is no address.
+	if (!/^https?:\/\/[^/]/i.test(url)) {
+		console.error(`[config] ${key} is not an absolute http(s) address — ignoring the value.`);
 		return null;
 	}
 	return url;

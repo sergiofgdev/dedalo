@@ -8,7 +8,8 @@
  * rebased. Re-expressed against the split schema (WC-025 functional port): the
  * primary move is a structural UPDATE; the embedded rebase is an app-layer
  * jsonb walk (locator_rewrite.ts) because the id offset is per-reference.
- * `set_move_identification_value` stamps a "Moved from X" reference locator.
+ * `set_move_identification_value` stamps a "Moved from X" reference locator on
+ * every moved record (move_identification.ts — written since RCX-148).
  *
  * Three integrity fixes landed 2026-08-09 (defect ledger D1/D2/D3, one wire
  * entry: WC-2026-08-09-changes-in-locators-integrity): the destination counter
@@ -18,11 +19,25 @@
  */
 
 import { encodeForJsonb } from '../../db/json_codec.ts';
-import { MATRIX_JSONB_COLUMNS, MATRIX_TABLE_ALLOWLIST } from '../../db/matrix.ts';
+import { BULK_WRITABLE_MATRIX_TABLES, MATRIX_JSONB_COLUMNS } from '../../db/matrix.ts';
 import { sql } from '../../db/postgres.ts';
 import { ensureRecordGenerationTable } from '../../db/record_generation.ts';
+import type { KeyChange } from '../../section_record/obligation_ledger.ts';
+import {
+	carryPendingTaskAddresses,
+	PENDING_TASK_TABLE,
+	type PendingTaskAddressMove,
+} from '../../section_record/pending_task_store.ts';
+import { afterRecordWrite, wholeRowCoveredSlots } from '../../section_record/record_write.ts';
+import { fireRagRecordEvent } from '../../section_record/save_event.ts';
+import { transformActorUserId } from './actor.ts';
 import type { TipoMoveItem } from './definitions.ts';
 import { rebaseLocatorsInValue } from './locator_rewrite.ts';
+import {
+	type MovedRecords,
+	type MoveIdentificationCache,
+	setMoveIdentificationValue,
+} from './move_identification.ts';
 import type { TransformRecorder } from './report.ts';
 import { scalarCount } from './sql_util.ts';
 
@@ -57,8 +72,12 @@ function collectSectionMoves(items: TipoMoveItem[], recorder: TransformRecorder)
 	const moves: TipoMoveItem[] = [];
 	for (const item of items) {
 		if (item.type !== 'section') continue;
-		if (isTipoPair(item)) moves.push(item);
-		else recorder.error(`changes_in_locators: invalid item ${item.old}→${item.new}`);
+		if (!isTipoPair(item))
+			recorder.error(`changes_in_locators: invalid item ${item.old}→${item.new}`);
+		// a section moved onto ITSELF is no move: refused, never walked (W9 review4 #1/#5)
+		else if (item.old === item.new)
+			recorder.error(`changes_in_locators: self-move ${item.old}→${item.new} refused`);
+		else moves.push(item);
 	}
 	return moves;
 }
@@ -186,6 +205,8 @@ export async function executeChangesInLocators(
 ): Promise<void> {
 	const items = Array.isArray(rawItems) ? (rawItems as TipoMoveItem[]) : [];
 	const sections = collectSectionMoves(items, recorder);
+	/** One reference record per (section, component, q) for the whole run (PHP static cache). */
+	const identificationCache: MoveIdentificationCache = new Map();
 
 	for (const entry of sections) {
 		const oldTipo = entry.old;
@@ -193,38 +214,39 @@ export async function executeChangesInLocators(
 		const base = await counterValue(newTipo);
 		/** Tables that actually held rows of the moved section (D1 input). */
 		const touched: string[] = [];
+		/** The moved records' NEW ids (execute) / how many would move (dry run). */
+		const movedIds: number[] = [];
+		let movedCount = 0;
+
+		// 0. the Pending tasks: their store carries them (the walks below cannot).
+		//    FIRST, before this move enqueues obligations of its own (W9 review3
+		//    S2-1): those are already about the right addresses — a death at the
+		//    OLD one, a rebased referencer's `removed` old locator — and a carry
+		//    after them would re-address them onto the new record.
+		await carryPendingTasks(
+			{ kind: 'section', oldTipo, newTipo, idOffset: base },
+			oldTipo,
+			recorder,
+		);
 
 		// 1. move the primary records: section_tipo→new, section_id += base.
-		for (const table of MATRIX_TABLE_ALLOWLIST) {
+		for (const table of BULK_WRITABLE_MATRIX_TABLES) {
 			if (table === 'matrix_counter' || table === 'matrix_counter_dd') continue;
-			if (recorder.dryRun) {
-				const count = await scalarCount(
-					`SELECT count(*)::int AS count FROM "${table}" WHERE section_tipo = $1`,
-					[oldTipo],
-				);
-				if (count > 0) {
-					touched.push(table);
-					recorder.record({
-						op: 'update',
-						table,
-						target: oldTipo,
-						detail: `→${newTipo}, id+=${base} (${count} rows)`,
-					});
-				}
-			} else {
-				const rows = (await sql.unsafe(
-					`UPDATE "${table}" SET section_tipo = $1, section_id = section_id + $2 WHERE section_tipo = $3 RETURNING id`,
-					[newTipo, base, oldTipo],
-				)) as unknown[];
-				if (rows.length > 0) {
-					touched.push(table);
-					recorder.record({
-						op: 'update',
-						table,
-						target: oldTipo,
-						detail: `→${newTipo}, id+=${base} (${rows.length} rows)`,
-					});
-				}
+			const count = recorder.dryRun
+				? await scalarCount(
+						`SELECT count(*)::int AS count FROM "${table}" WHERE section_tipo = $1`,
+						[oldTipo],
+					)
+				: await movePrimaryRows(table, { oldTipo, newTipo, base }, movedIds);
+			movedCount += count;
+			if (count > 0) {
+				touched.push(table);
+				recorder.record({
+					op: 'update',
+					table,
+					target: oldTipo,
+					detail: `→${newTipo}, id+=${base} (${count} rows)`,
+				});
 			}
 		}
 
@@ -236,24 +258,200 @@ export async function executeChangesInLocators(
 
 		// 2. rebase referencing locators in every jsonb column of every table
 		//    (app-layer walk — the id offset is per-reference).
-		for (const table of MATRIX_TABLE_ALLOWLIST) {
+		for (const table of BULK_WRITABLE_MATRIX_TABLES) {
 			if (table === 'matrix_counter' || table === 'matrix_counter_dd') continue;
 			await rebaseReferencingLocators(table, oldTipo, newTipo, base, recorder);
 		}
 		// TM payloads carry locators too (D2, second face). MATRIX_JSONB_COLUMNS
 		// does not describe TM, so its one payload column is passed explicitly.
-		await rebaseReferencingLocators('matrix_time_machine', oldTipo, newTipo, base, recorder, [
-			'data',
-		]);
+		await rebaseReferencingLocators('matrix_time_machine', oldTipo, newTipo, base, recorder, {
+			columns: ['data'],
+		});
+		// 3. set_move_identification_value hooks (append a "Moved from X" locator
+		//    to every moved record — move_identification.ts, RCX-148).
+		await applyIdentificationHooks(
+			entry,
+			{ sectionTipo: newTipo, ids: movedIds, count: movedCount },
+			identificationCache,
+			recorder,
+		);
+	}
+}
 
-		// 3. set_move_identification_value hooks (append a "Moved from X" locator).
-		for (const hook of entry.add_data_to_new_section ?? []) {
-			if (hook.fn === 'transform_data::set_move_identification_value') {
-				await setMoveIdentificationValue(hook.options, recorder);
-			}
+/** One section move: the old tipo, the new one, the id offset (the destination counter). */
+interface SectionMove {
+	oldTipo: string;
+	newTipo: string;
+	base: number;
+}
+
+/** A moved primary row: its NEW id and its record columns (decoded jsonb). */
+type MovedPrimaryRow = Record<string, unknown> & { section_id: unknown };
+
+/**
+ * Move one table's rows of the section, page by page (the walk's bound —
+ * RCX-303: never a whole section's records in one array), and discharge each
+ * moved row's post-write obligations (W9 review3 S2-1). Answers how many moved;
+ * pushes their NEW ids onto `movedIds`.
+ *
+ * A move CHANGES A RECORD'S ADDRESS: to everything downstream the record at the
+ * old address is gone and one at the new address is born. So each row is a
+ * DEATH at the old address (every target its edges pointed at drops it; the
+ * section's data caches fan out; the RAG index forgets the old address) and a
+ * BIRTH at the new one (the targets list it; the RAG index indexes it) — the
+ * same two declarations the record delete and create make.
+ *
+ * No page lock is needed: the UPDATE takes the row locks itself, and its
+ * re-checked `section_tipo = $3` (READ COMMITTED re-evaluates the WHERE on a
+ * row a concurrent writer changed) keeps a row moved once. The RETURNING image
+ * is the row as the UPDATE wrote it — the latest committed content.
+ */
+async function movePrimaryRows(
+	table: string,
+	move: SectionMove,
+	movedIds: number[],
+): Promise<number> {
+	const actor = transformActorUserId('move_locator');
+	const columns = MATRIX_JSONB_COLUMNS.map((column) => `t."${column}"`).join(', ');
+	let moved = 0;
+	// keyset on id (W9 review4 #1/#5): every pass starts past the last row it
+	// took, so the walk progresses whatever the write does to the page predicate
+	let after = 0;
+	for (;;) {
+		const rows = (await sql.unsafe(
+			`WITH page AS (SELECT id FROM "${table}" WHERE section_tipo = $3 AND id > $4
+			                ORDER BY id LIMIT ${REBASE_PAGE_SIZE})
+			 UPDATE "${table}" t SET section_tipo = $1, section_id = t.section_id + $2
+			   FROM page WHERE t.id = page.id AND t.section_tipo = $3
+			 RETURNING t.id, t.section_id, ${columns}`,
+			[move.newTipo, move.base, move.oldTipo, after],
+		)) as (MovedPrimaryRow & { id: number | string })[];
+		for (const row of rows) {
+			after = Math.max(after, Number(row.id));
+			movedIds.push(Number(row.section_id));
+			await dischargeAddressMove(table, move, row, actor);
+		}
+		moved += rows.length;
+		if (rows.length < REBASE_PAGE_SIZE) return moved;
+	}
+}
+
+/** The moved row's record columns (the jsonb set), and every component key they carry. */
+function recordColumnsOf(row: MovedPrimaryRow): {
+	columns: Record<string, unknown>;
+	keys: string[];
+} {
+	const columns: Record<string, unknown> = {};
+	const keys = new Set<string>();
+	for (const column of MATRIX_JSONB_COLUMNS) {
+		const value = row[column];
+		if (value === null || value === undefined) continue;
+		columns[column] = value;
+		for (const key of keyedColumnKeys(value)) keys.add(key);
+	}
+	return { columns, keys: [...keys] };
+}
+
+/** The component keys of a keyed (object) column; any other value holds none. */
+function keyedColumnKeys(value: unknown): string[] {
+	return typeof value === 'object' && value !== null && !Array.isArray(value)
+		? Object.keys(value)
+		: [];
+}
+
+/** One moved row's obligations: a death at the old address, a birth at the new one. */
+async function dischargeAddressMove(
+	table: string,
+	move: SectionMove,
+	row: MovedPrimaryRow,
+	actor: number,
+): Promise<void> {
+	const newId = Number(row.section_id);
+	const { columns, keys } = recordColumnsOf(row);
+	const oldAddress = { table, sectionTipo: move.oldTipo, sectionId: newId - move.base };
+	await afterRecordWrite(oldAddress, {
+		door: 'move_locator',
+		touchedKeys: keys,
+		// the old address holds no record any more: its index entry is DELETED below
+		rag: null,
+		observed: { kind: 'death', columns, actor },
+	});
+	await fireRagRecordEvent({
+		kind: 'delete',
+		sectionTipo: oldAddress.sectionTipo,
+		sectionId: oldAddress.sectionId,
+	});
+	// The birth's covered slots (W9 review4 #3): every one the row carries ∪
+	// every one the NEW section declares — recomputed from truth after COMMIT,
+	// never dispatched as edges (a mirror moved in with the record is whoever
+	// referenced it under the OLD address). Verbatim: the move carries the
+	// record's stamps unchanged, so its recomputes stamp nothing either.
+	const selfRecompute = await wholeRowCoveredSlots(move.newTipo, row.relation);
+	await afterRecordWrite(
+		{ table, sectionTipo: move.newTipo, sectionId: newId },
+		{
+			door: 'move_locator',
+			touchedKeys: keys,
+			rag: 'index',
+			observed: { kind: 'birth', columns, selfRecompute, verbatim: true, actor },
+		},
+	);
+}
+
+/** Run the entry's `set_move_identification_value` hooks (any other fn is ignored). */
+async function applyIdentificationHooks(
+	entry: TipoMoveItem,
+	moved: MovedRecords,
+	cache: MoveIdentificationCache,
+	recorder: TransformRecorder,
+): Promise<void> {
+	for (const hook of entry.add_data_to_new_section ?? []) {
+		if (hook.fn === 'transform_data::set_move_identification_value') {
+			await setMoveIdentificationValue(hook.options, moved, cache, recorder);
 		}
 	}
 }
+
+/**
+ * CARRY the Pending tasks (dd1604) through a move of record addresses: the bulk
+ * walk above holds no capability and never sees `matrix_pending_task`, so its
+ * store moves them itself, in THIS transaction (pending_task_store.ts
+ * carryPendingTaskAddresses) — a replayable obligation keeps its record's NEW
+ * address, never the old one. Dry run: counted, nothing written.
+ */
+async function carryPendingTasks(
+	move: PendingTaskAddressMove,
+	label: string,
+	recorder: TransformRecorder,
+): Promise<void> {
+	const carried = await carryPendingTaskAddresses(move, !recorder.dryRun);
+	if (carried > 0)
+		recorder.record({
+			op: 'update',
+			table: PENDING_TASK_TABLE,
+			target: label,
+			detail: `pending tasks carried (${carried})`,
+		});
+}
+
+/**
+ * The rebase walk's page: rows fetched per keyset page (RCX-303). The walk
+ * holds at most this many rows (× the columns' text) at a time, whatever the
+ * size of the section the move touches.
+ */
+export const REBASE_PAGE_SIZE = 500;
+
+/** The rebase walk's columns, bound and observer — production passes none (test seam). */
+export interface RebaseWalkOptions {
+	columns?: readonly string[];
+	pageSize?: number;
+	/** Told the size of every fetched page (the gate's measure of the bound). */
+	/** Observes each fetched page (awaited: a gate may act between the read and the write-back). */
+	onPage?: (rows: number) => void | Promise<void>;
+}
+
+/** One fetched row: `id` as text (a bigint key; only ever compared and bound back). */
+type RebaseRow = Record<string, string | null> & { id: string };
 
 /**
  * Rebase every locator referencing `oldTipo` inside one table's jsonb columns.
@@ -261,84 +459,140 @@ export async function executeChangesInLocators(
  * decodes, rebases in the app layer, writes the changed columns back.
  * `columns` defaults to the standard record's typed jsonb set; matrix_time_machine
  * (D2) passes its single payload column explicitly.
+ *
+ * RCX-303 (2026-11-30): KEYSET-PAGED by id (`id > last ORDER BY id LIMIT n`),
+ * inside the same transaction — the walk used to materialise every matching row
+ * (11 columns as text) of a whole table in one array in the shared server
+ * process, enough on a large install to kill it mid-move.
+ *
+ * W9 review S2-1 (2026-11-30): an executing walk reads each page FOR NO KEY
+ * UPDATE (the lock-mode law, T1-19: the write-back changes no key).
+ * The move runs on the serving engine (the move_locator maintenance widget)
+ * while users save; an unlocked page read then a whole-column write-back
+ * silently overwrote a save that committed in between (READ COMMITTED: a
+ * transaction alone does not prevent the lost update). A dry run writes
+ * nothing and locks nothing.
  */
-async function rebaseReferencingLocators(
+export async function rebaseReferencingLocators(
 	table: string,
 	oldTipo: string,
 	newTipo: string,
 	base: number,
 	recorder: TransformRecorder,
-	columns: readonly string[] = MATRIX_JSONB_COLUMNS,
+	options: RebaseWalkOptions = {},
 ): Promise<void> {
-	const needle = `%"${oldTipo}"%`;
+	const columns = options.columns ?? MATRIX_JSONB_COLUMNS;
+	const pageSize = Math.max(1, Math.trunc(options.pageSize ?? REBASE_PAGE_SIZE));
 	const columnList = columns.map((column) => `"${column}"::text AS ${column}`).join(',');
 	const whereAny = columns.map((column) => `"${column}"::text LIKE $1`).join(' OR ');
-	const rows = (await sql.unsafe(`SELECT id, ${columnList} FROM "${table}" WHERE ${whereAny}`, [
-		needle,
-	])) as (Record<string, string | null> & { id: number })[];
-
-	for (const row of rows) {
-		const changedColumns: Record<string, unknown> = {};
-		for (const column of columns) {
-			const text = row[column];
-			if (text === null || text === undefined || !text.includes(`"${oldTipo}"`)) continue;
-			const decoded = JSON.parse(text);
-			if (rebaseLocatorsInValue(decoded, { oldTipo, newTipo, baseCounter: base })) {
-				changedColumns[column] = decoded;
-			}
-		}
-		if (Object.keys(changedColumns).length === 0) continue;
-		if (recorder.dryRun) {
-			recorder.record({
-				op: 'rewrite_locator',
-				table,
-				target: `id ${row.id}`,
-				detail: `rebase ${Object.keys(changedColumns).join(',')}`,
-			});
-			continue;
-		}
-		const setClauses: string[] = [];
-		const params: (string | number)[] = [row.id];
-		let index = 2;
-		for (const [column, value] of Object.entries(changedColumns)) {
-			setClauses.push(`"${column}" = $${index}::text::jsonb`);
-			params.push(encodeForJsonb(value));
-			index += 1;
-		}
-		await sql.unsafe(`UPDATE "${table}" SET ${setClauses.join(',')} WHERE id = $1`, params);
-		recorder.record({
-			op: 'rewrite_locator',
-			table,
-			target: `id ${row.id}`,
-			detail: `rebase ${Object.keys(changedColumns).join(',')}`,
-		});
+	const pageSql = `SELECT id::text AS id, section_tipo, section_id::text AS section_id, ${columnList} FROM "${table}" WHERE id > $2 AND (${whereAny})
+		 ORDER BY id LIMIT ${pageSize}${recorder.dryRun ? '' : ' FOR NO KEY UPDATE'}`;
+	const rebase = { oldTipo, newTipo, baseCounter: base };
+	const actor = recorder.dryRun ? null : transformActorUserId('move_locator');
+	let after = '0';
+	for (;;) {
+		const rows = (await sql.unsafe(pageSql, [`%"${oldTipo}"%`, after])) as RebaseRow[];
+		await options.onPage?.(rows.length);
+		for (const row of rows) await rebaseRow(table, row, { columns, rebase, actor }, recorder);
+		const last = rows[rows.length - 1];
+		if (last === undefined || rows.length < pageSize) return;
+		after = last.id;
 	}
 }
 
+/** What one row's rebase needs: the walked columns, the move, the actor (null: a dry run). */
+interface RowRebase {
+	columns: readonly string[];
+	rebase: { oldTipo: string; newTipo: string; baseCounter: number };
+	actor: number | null;
+}
+
 /**
- * set_move_identification_value (PHP :2233) — ensure a single shared reference
- * record exists ('Moved from X') and note it. The idempotent search/create +
- * per-record locator append is a heavy per-record operation; here we surface
- * it as a recorded delta and create the reference record once when executing.
+ * Rebase one fetched row's matching columns and write back the changed ones.
+ * An executed write-back IS A RECORD WRITE (W9 review3 S2-1): the chokepoint's
+ * post-write hook runs for the row — the section's cache fan-out, the RAG
+ * index, and the observer obligation with every rebased key's before/after (an
+ * observer of a rebased relation recomputes). Time Machine rows are history,
+ * not records: rebased, no hook.
  */
-async function setMoveIdentificationValue(
-	options: Record<string, unknown>,
+async function rebaseRow(
+	table: string,
+	row: RebaseRow,
+	walk: RowRebase,
 	recorder: TransformRecorder,
 ): Promise<void> {
-	const sectionTipo = typeof options.section_tipo === 'string' ? options.section_tipo : '';
-	if (!TIPO_RE.test(sectionTipo)) {
-		recorder.error(`set_move_identification_value: invalid section_tipo ${sectionTipo}`);
-		return;
+	const { changedColumns, changes } = rebasedColumns(row, walk);
+	const changed = Object.keys(changedColumns);
+	if (changed.length === 0) return;
+	if (walk.actor !== null) {
+		const setClauses = changed.map((column, index) => `"${column}" = $${index + 2}::text::jsonb`);
+		const params = [row.id, ...changed.map((column) => encodeForJsonb(changedColumns[column]))];
+		await sql.unsafe(`UPDATE "${table}" SET ${setClauses.join(',')} WHERE id = $1`, params);
+		if (table !== TIME_MACHINE_TABLE) await dischargeRebase(table, row, changes, walk.actor);
 	}
-	// The reference record + per-source-record locator stamp is a full
-	// section-write operation; recorded here (and, on execute, the reference
-	// record is minted once via the section create path in a follow-up call by
-	// the operator). Kept as a recorded intent so a dry run surfaces it and an
-	// execute does not silently skip it.
 	recorder.record({
-		op: 'link_portal',
-		table: sectionTipo,
-		target: String(options.name ?? options.q ?? 'identification'),
-		detail: 'Moved-from reference locator (idempotent new_only_once)',
+		op: 'rewrite_locator',
+		table,
+		target: `id ${row.id}`,
+		detail: `rebase ${changed.join(',')}`,
 	});
+}
+
+/** The row's columns the rebase changed (decoded, rebased), and every changed key's before/after. */
+function rebasedColumns(
+	row: RebaseRow,
+	walk: RowRebase,
+): { changedColumns: Record<string, unknown>; changes: KeyChange[] } {
+	const changes: KeyChange[] = [];
+	const changedColumns: Record<string, unknown> = {};
+	for (const column of walk.columns) {
+		const text = row[column];
+		if (typeof text !== 'string' || !text.includes(`"${walk.rebase.oldTipo}"`)) continue;
+		const decoded = JSON.parse(text);
+		if (!rebaseLocatorsInValue(decoded, walk.rebase)) continue;
+		changedColumns[column] = decoded;
+		changes.push(...keyChangesOf(column, JSON.parse(text), decoded));
+	}
+	return { changedColumns, changes };
+}
+
+/** The Time Machine table: its payload rows are rebased, but they are history, not records. */
+const TIME_MACHINE_TABLE = 'matrix_time_machine';
+
+/** A jsonb value as an item array (a non-array holds none). */
+function itemArray(value: unknown): unknown[] {
+	return Array.isArray(value) ? value : [];
+}
+
+/** The keys of one keyed column whose value the rebase changed, with before/after. */
+function keyChangesOf(column: string, before: unknown, after: unknown): KeyChange[] {
+	if (after === null || typeof after !== 'object' || Array.isArray(after)) return [];
+	const previous = (before ?? {}) as Record<string, unknown>;
+	const next = after as Record<string, unknown>;
+	return Object.keys(next)
+		.filter((tipo) => JSON.stringify(previous[tipo]) !== JSON.stringify(next[tipo]))
+		.map((tipo) => ({
+			column,
+			tipo,
+			before: itemArray(previous[tipo]),
+			after: itemArray(next[tipo]),
+		}));
+}
+
+/** The rebased row's post-write obligations — a keys write of the rebased keys. */
+async function dischargeRebase(
+	table: string,
+	row: RebaseRow,
+	changes: readonly KeyChange[],
+	actor: number,
+): Promise<void> {
+	await afterRecordWrite(
+		{ table, sectionTipo: String(row.section_tipo), sectionId: Number(row.section_id) },
+		{
+			door: 'move_locator',
+			touchedKeys: [...new Set(changes.map((change) => change.tipo))],
+			rag: 'index',
+			observed: { kind: 'keys', changes, actor },
+		},
+	);
 }

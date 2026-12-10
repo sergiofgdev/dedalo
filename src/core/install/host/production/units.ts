@@ -24,14 +24,20 @@
  * upgrade is DEFERRED and the earlier template kept — `siblingUnitsBlockers`,
  * `templateUpgradeDecision`. A shared-template upgrade can never make a sibling
  * read-only at its next restart. Each blocker's REMEDY is judged on that
- * sibling's TREE (`siblingTreeVerdict`): its own re-render command when the
- * tree is this release; "update that instance first" when it is an earlier one
- * — a sibling on an earlier release has no re-render command in its tree, and
- * its own refresh would render its release's drop-ins, never this one's.
+ * sibling's TREE (`siblingTreeVerdict`): its own re-render command (the
+ * installer's verb, RCD-04) when the tree is this release; "update that
+ * instance first" when it is an earlier one — the verb refuses an archive that
+ * is not the release the instance runs, and an earlier release renders its own
+ * drop-ins, never this one's.
+ * A sibling whose record cannot be read blocks (fail closed) — EXCEPT a
+ * hand-installed one (RCD-34: no record + server drop-in stamped 'manual',
+ * `isManualSibling`): it is judged by its BYTES against this release's page
+ * render (`manualSiblingBlocker`, manual_sibling.ts) — equal = ready.
  */
 
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { unitsRefreshClause } from '../../../../config/units_refresh_command.ts';
 import { BUILD_INFO_PATH, parseBuildInfo } from '../../../update/release_identity.ts';
 import type {
 	HostCommand,
@@ -41,16 +47,16 @@ import type {
 	WriteCommand,
 } from '../contract.ts';
 import { executeCommands } from '../execute.ts';
+import { planBodyCaps } from '../facts.ts';
 import { type HostFs, sha256Text } from '../fs.ts';
 import { hostRefuse } from '../refuse.ts';
-import { otherEntries, updateEntry } from '../registry.ts';
+import { type InstanceEntry, otherEntries, updateEntry } from '../registry.ts';
 import {
 	instanceDropins,
 	instanceManifests,
 	renderTemplate,
 	SYSTEMD_DIR,
 	UNIT_TEMPLATES,
-	UNITS_REFRESH_SCRIPT,
 	type UnitTemplate,
 	unitsRefreshCommand,
 } from '../systemd/render.ts';
@@ -61,6 +67,7 @@ import {
 } from '../systemd/shipped_digests.ts';
 import { exec, probe, probeOk, ran, remember, stampOf, systemctl, verdictOf } from './common.ts';
 import { type RecordReader, readRecordVia, recordedPlanContext } from './instance_record.ts';
+import { isManualSibling, manualSiblingBlocker } from './manual_sibling.ts';
 
 /** The template writes (0644 root). */
 export function templateWrites(ctx: HostPlanCtx): WriteCommand[] {
@@ -79,7 +86,7 @@ export function templateWrites(ctx: HostPlanCtx): WriteCommand[] {
 export function dropinWrites(ctx: HostPlanCtx): WriteCommand[] {
 	const stamp = stampOf(ctx);
 	return [
-		...instanceDropins(ctx.paths, ctx.row, ctx.answers, stamp).map(
+		...instanceDropins(ctx.paths, ctx.row, ctx.answers, stamp, planBodyCaps(ctx.facts)).map(
 			(dropin): WriteCommand => ({
 				kind: 'write',
 				path: dropin.path,
@@ -189,21 +196,20 @@ export interface SiblingBlocker {
 	/**
 	 * What brings it to this release's render, as a sentence: the command alone
 	 * when its tree IS this release; `update … first, then …` when its tree is an
-	 * earlier release (the command is a missing file there, and an earlier
-	 * release renders ITS OWN drop-ins, which never byte-equal this render).
+	 * earlier release (the verb refuses an archive of another release than the
+	 * instance runs, and an earlier release renders ITS OWN drop-ins, which never
+	 * byte-equal this render).
 	 */
 	readonly remedy?: string;
 }
 
 /** What a sibling's TREE is, judged for the remedy (siblingTreeVerdict). */
 export type SiblingTreeVerdict =
-	/** No re-render command in it: a release before 2026-11-13 (or no tree at all). */
-	| 'no_command'
 	/** Both build stamps read and equal: the same source, the same render. */
 	| 'same_release'
 	/** Both build stamps read and differ: another release. */
 	| 'other_release'
-	/** A stamp missing or unexpanded (a checkout): the trees cannot be compared. */
+	/** A stamp missing or unexpanded (a checkout, no tree at all): the trees cannot be compared. */
 	| 'unknown';
 
 /** This tree's build sha (build_info.txt), or null on a checkout / a tree without the stamp. */
@@ -215,16 +221,28 @@ function sourceBuildSha(source: string): string | null {
 	}
 }
 
+/** Bytes a build_info.txt can honestly hold — a larger file is no stamp. */
+const BUILD_INFO_MAX_BYTES = 4096;
+
+/**
+ * An instance tree's build stamp, as root reads it (RCX-244): the service user
+ * owns that file, so it is read through the bounded no-follow door — a FIFO, a
+ * /dev/zero link or a huge file is "no stamp", never a hang.
+ */
+export function instanceBuildInfo(fs: HostFs, tree: string): ReturnType<typeof parseBuildInfo> {
+	return parseBuildInfo(
+		fs.readUntrustedText(`${tree}/${BUILD_INFO_PATH}`, BUILD_INFO_MAX_BYTES) ?? '',
+	);
+}
+
 /**
  * Judge another instance's tree (through the host fs — a scratch root in a
- * gate) against this source tree: does the re-render command exist there, and
- * is it the SAME SOURCE (the archive's commit sha in build_info.txt — the one
+ * gate) against this source tree: is it the SAME SOURCE (the archive's commit sha in build_info.txt — the one
  * per-source identity both a release and a dev-channel build carry; a checkout
  * holds the placeholder and compares with nothing).
  */
 export function siblingTreeVerdict(fs: HostFs, tree: string, source: string): SiblingTreeVerdict {
-	if (!fs.exists(`${tree}/${UNITS_REFRESH_SCRIPT}`)) return 'no_command';
-	const sibling = parseBuildInfo(fs.readText(`${tree}/${BUILD_INFO_PATH}`) ?? '').sha;
+	const sibling = instanceBuildInfo(fs, tree).sha;
 	const ours = sourceBuildSha(source);
 	if (sibling === null || ours === null) return 'unknown';
 	return sibling === ours ? 'same_release' : 'other_release';
@@ -237,8 +255,6 @@ function siblingRemedy(verdict: SiblingTreeVerdict, tree: string, refresh: strin
 			return `re-render it as root: ${refresh}`;
 		case 'unknown':
 			return `make sure ${tree} runs this release (its build cannot be compared with this tree's: no build stamp), then re-render it as root: ${refresh}`;
-		case 'no_command':
-			return `its tree ${tree} is an earlier release (no ${UNITS_REFRESH_SCRIPT} in it) — update that instance to this release first (its Maintenance panel), then re-render it as root: ${refresh}`;
 		case 'other_release':
 			return `its tree ${tree} is another release's build (an earlier release renders its own drop-ins, never this release's) — update that instance to this release first (its Maintenance panel), then re-render it as root: ${refresh}`;
 	}
@@ -256,8 +272,8 @@ function siblingRemedy(verdict: SiblingTreeVerdict, tree: string, refresh: strin
  * and the sibling is named, never the exception's text). Each blocker carries
  * that instance's own re-render command AND the remedy that makes it apply:
  * the command alone when its tree is this release; an update of that instance
- * first when its tree is an earlier one (the command is a missing file there,
- * and its own refresh renders ITS release's drop-ins). Running the remedies
+ * first when its tree is an earlier one (the verb refuses an archive of another
+ * release, and its own refresh renders ITS release's drop-ins). Running the remedies
  * judges the others in turn, so the LAST instance brought to this release
  * upgrades the template.
  */
@@ -269,32 +285,32 @@ export function siblingUnitsBlockers(
 	const blockers: SiblingBlocker[] = [];
 	for (const entry of otherEntries(fs, ctx.paths)) {
 		if (!entry.templates) continue;
-		const blocker = siblingBlocker(entry.instance, ctx, fs, readRecord);
+		const blocker = siblingBlocker(entry, ctx, fs, readRecord);
 		if (blocker !== null) blockers.push(blocker);
 	}
 	return blockers;
 }
 
-/** ONE sibling's judgment: null = ready (its instance files are this release's render). */
+/**
+ * ONE sibling's judgment: null = ready (its instance files are this release's
+ * render). No install record + the hand-install stamp: an instance
+ * manual_install.md built, judged by its bytes (manual_sibling.ts, RCD-34).
+ */
 function siblingBlocker(
-	instance: string,
+	entry: InstanceEntry,
 	ctx: HostPlanCtx,
 	fs: HostFs,
 	readRecord: RecordReader,
 ): SiblingBlocker | null {
+	const instance = entry.instance;
 	// Classified BEFORE the render, so the blocker's reason is this module's own
 	// sentence (never an exception's text): no record, or no measured facts.
 	const record = readRecordOrNull(readRecord, instance);
-	const facts = record?.state?.preflight.host?.facts;
-	if (record === null || facts === undefined || facts.os === null) {
-		return {
-			instance,
-			reason:
-				record === null
-					? `its install record cannot be read (/var/lib/dedalo-install/${instance}/) — finish, abort or re-render that instance first`
-					: `its install record holds no measured host facts (the System check never ran to completion) — finish or abort that install first`,
-		};
+	if (record === null && isManualSibling(fs, instance)) {
+		return manualSiblingBlocker(entry, ctx, fs);
 	}
+	const unjudgeable = recordBlocker(instance, record);
+	if (unjudgeable !== null) return unjudgeable;
 	const sibling = recordedPlanContext(instance, { fs, readRecord, source: ctx.source });
 	const stale = dropinWrites(sibling)
 		.filter((write) => fs.readText(write.path) !== write.content)
@@ -308,8 +324,24 @@ function siblingBlocker(
 		remedy: siblingRemedy(
 			siblingTreeVerdict(fs, sibling.paths.tree, ctx.source),
 			sibling.paths.tree,
-			refresh,
+			unitsRefreshClause(instance),
 		),
+	};
+}
+
+/** A record the render cannot use (none, or no measured facts): the blocker; null = usable. */
+function recordBlocker(instance: string, record: ReturnType<RecordReader>): SiblingBlocker | null {
+	if (record === null) {
+		return {
+			instance,
+			reason: `its install record cannot be read (/var/lib/dedalo-install/${instance}/) — finish or abort that install first (its own units refresh reads that record)`,
+		};
+	}
+	const facts = record.state?.preflight.host?.facts;
+	if (facts !== undefined && facts.os !== null) return null;
+	return {
+		instance,
+		reason: `its install record holds no measured host facts (the System check never ran to completion) — finish or abort that install first`,
 	};
 }
 
@@ -372,7 +404,7 @@ export function deferredTemplateSentence(
 	const who = decision.blockers
 		.map((b) => `${b.instance}: ${b.reason}${b.remedy === undefined ? '' : ` — ${b.remedy}`}`)
 		.join('; ');
-	return `${decision.deferred.length} template(s) of an earlier release KEPT (${names}): a shared template is upgraded only once every instance on this host runs this release's drop-ins, and these do not — ${who}. The last instance brought to this release upgrades the template; then re-render this one: ${unitsRefreshCommand(ctx.paths)}`;
+	return `${decision.deferred.length} template(s) of an earlier release KEPT (${names}): a shared template is upgraded only once every instance on this host runs this release's drop-ins, and these do not — ${who}. The last instance brought to this release upgrades the template; then re-render this one: ${unitsRefreshClause(ctx.paths.instance)}`;
 }
 
 /** The step's decision; a template present with bytes no release shipped is someone else's: refused, never overwritten. */

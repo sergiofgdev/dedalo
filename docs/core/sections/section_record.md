@@ -119,7 +119,7 @@ Every writer that persists component keys **must** route through
 | whole-column write | `persistRecordColumns(target, columns, audit?)` | `updateMatrixRecord` — replaces the given columns wholesale; fires the save event **and** the RAG `'index'` seam. |
 | one or more `{column, key}` writes, value + modified-audit stamp in ONE update | `persistRecordKeys(target, savePath, audit)` | `updateMatrixKeysData` — `value: null` removes the key (removing the last key leaves `'{}'`; a `NULL` column stays `NULL`); fires the save event. |
 | modified-audit stamp only, no data write | `persistModifiedStamp(target, audit)` | Same underlying write, savePath built purely from the audit stamp. |
-| the per-component entry point a save request calls | `saveComponentData(request)` — `src/core/section/record/save_component.ts` | Reads the component's current items, applies the changed-data ops, writes the full updated array back via `persistRecordKeys`, and appends a Time Machine audit row. |
+| the per-component entry point a save request calls | `saveComponentData(request)` — `src/core/section/record/save_component.ts` | Refuses a component the record's section does not store (`assertSectionStoresTipo`, `section/record/stored_members.ts`: the real section's definitions walk — hidden-box components included — its composed `request_config`, the section-info fields, a member's dataframe slot; `request.invalid_data`, nothing written, whatever the caller's level). Then reads the component's current items, applies the changed-data ops, writes the full updated array back via `persistRecordKeys`, and appends a Time Machine audit row. |
 
 ```ts
 import { persistRecordKeys } from '../section_record/index.ts';
@@ -164,7 +164,9 @@ created/modified metadata, rebuilds the per-component `meta` counter
 (`[{count: maxItemId}]`), copies media files for every copied media component
 (`duplicateMediaFiles` / `refreshStoredFilesInfo`), and writes two Time Machine
 rows per copied component (a backfill-repair row, then the save row). Returns
-the new `section_id`.
+the new `section_id`. A Users (`dd128`) duplicate never carries the source's
+login identity — username `dd132`, password `dd133`, email `dd134` are left out
+of the copy and of its Time Machine rows.
 
 ---
 

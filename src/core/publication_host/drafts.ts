@@ -44,17 +44,24 @@
  * sealed package are the two-machine path.
  */
 
-import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { dirname, join } from 'node:path';
 import {
 	DEFAULTS,
 	type DraftDeclaration,
+	type DraftWork,
+	draftDatabasesProblem,
+	draftEntityProblem,
 	draftServesV1,
+	draftWorkProblem,
+	proposedDatabase,
 } from '../../../publication/host_agent/src/provision/init/draft.ts';
 import {
 	type AgentLayout,
 	cleanAbsolute,
 	comparableHost,
 	DOMAIN_PATTERN,
+	dedicatedEngineGroup,
 	derive,
 	FORBIDDEN_HOMES,
 	type HostDeclaration,
@@ -69,12 +76,14 @@ import {
 	type Sibling,
 	siblingRefusals,
 } from '../../../publication/host_agent/src/provision/siblings.ts';
+import { trimChars, trimEndChars } from '../concepts/linear_text.ts';
 import {
 	JsonFileError,
 	readPrivateJsonTextSync,
 	withJsonFileLock,
 	writeJsonFileAtomic,
 } from '../files/atomic_json.ts';
+import { V2_DEPS_INSTALL_ARGS } from './api_bundles.ts';
 import {
 	HOST_NAME,
 	type PublicationHostRecord,
@@ -110,6 +119,8 @@ export const DRAFT_FIELDS = Object.freeze([
 	'v2.user',
 	'v2.unit',
 	'v2.port',
+	'databases.v2',
+	'databases.v1',
 ] as const);
 export type DraftField = (typeof DRAFT_FIELDS)[number];
 
@@ -156,6 +167,14 @@ export interface PanelDraft {
 	v1?: { user: string };
 	media: { mode: 'shared' | 'copy' | 'none'; root?: string };
 	v2: { unit: string; user: string; port: number };
+	/**
+	 * The NAMES of the MariaDB databases the public APIs read (the agent's draft-only
+	 * `databases` block): `v2` the list API v2 serves, `v1` the one database API v1 reads by
+	 * default. Names only — never an account, never a password (owner decision 2026-11-28):
+	 * the APIs connect as a read-only account of their own, typed on the publication host.
+	 * Absent: the guided install asks for the names.
+	 */
+	databases?: { v2?: string[]; v1?: string };
 }
 
 export interface StoredDraft {
@@ -186,6 +205,7 @@ const DRAFT_KEYS = [
 	'v1',
 	'media',
 	'v2',
+	'databases',
 ];
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -346,8 +366,58 @@ export function readPanelDraft(value: unknown): PanelDraft {
 	if (engineGroup !== undefined) draft.engine_group = engineGroup;
 	const v1 = readV1(r, raw.v1, apis);
 	if (v1 !== undefined) draft.v1 = v1;
+	const databases = readDatabases(r, raw.databases, apis);
+	if (databases !== undefined) draft.databases = databases;
 	if (r.issues.length > 0) throw new DraftInvalid(r.issues);
 	return draft;
+}
+
+/**
+ * `databases`: optional — NAMES only. `v2` a list of database names, `v1` one name and only on
+ * a draft that serves the Publication API v1. Any other key (an account, a password) is refused:
+ * a draft never carries a credential. The names are judged by the agent's own rule
+ * (draftDatabasesProblem), so what the panel saves is what `provision init` accepts.
+ */
+function readDatabases(
+	r: Reader,
+	value: unknown,
+	apis: PanelDraft['apis'],
+): PanelDraft['databases'] {
+	if (value === undefined) return undefined;
+	const before = r.issues.length;
+	const raw = r.object('databases.v2', value, ['v2', 'v1']);
+	const names: { v2?: string[]; v1?: string } = {};
+	if (raw.v2 !== undefined) names.v2 = databaseList(r, raw.v2);
+	const v1 = v1Database(r, raw.v1, apis);
+	if (v1 !== undefined) names.v1 = v1;
+	if (r.issues.length === before) refuseDatabaseNames(r, names);
+	return names;
+}
+
+/** `databases.v1`: one name, and only on a draft that serves the Publication API v1. */
+function v1Database(r: Reader, value: unknown, apis: PanelDraft['apis']): string | undefined {
+	if (value === undefined) return undefined;
+	if (apis !== 'v1_and_v2') {
+		r.refuse('databases.v1', 'is a Publication API v1 field, and the draft serves v2 only');
+		return undefined;
+	}
+	if (typeof value === 'string') return value;
+	r.refuse('databases.v1', 'must be one database name');
+	return undefined;
+}
+
+/** The agent's own judgement of the names, on the field it is about. */
+function refuseDatabaseNames(r: Reader, names: { v2?: string[]; v1?: string }): void {
+	const problem = draftDatabasesProblem(names);
+	if (problem === null) return;
+	r.refuse(problem.startsWith('databases.v1') ? 'databases.v1' : 'databases.v2', problem);
+}
+
+/** `databases.v2` as the form sends it: a list of names (judged by the agent's rule afterwards). */
+function databaseList(r: Reader, value: unknown): string[] {
+	if (Array.isArray(value) && value.every((name) => typeof name === 'string')) return [...value];
+	r.refuse('databases.v2', 'must be a list of database names');
+	return [];
 }
 
 /** `engine_group`: required on one machine (unix listen), refused over mTLS. */
@@ -361,7 +431,7 @@ function readEngineGroup(
 			'engine_group',
 			value,
 			UNIX_NAME,
-			'the group of the account that runs Dédalo (one machine)',
+			'the group that may reach the agent: the account that runs Dédalo, alone (one machine)',
 		);
 	}
 	if (value !== undefined) {
@@ -653,10 +723,55 @@ function sharesTlsPort(
 
 // ------------------------------------------------------------------------------ proposals
 
-/** The convention: the domain with '.' and '-' as '_' (museum.org → museum_org), or '' when that is no instance name. */
+/**
+ * The longest proposed instance: every name init derives from it must stay a system account
+ * name (UNIX_NAME_PATTERN, 32 characters) — `<instance>_agent` is the longest of them.
+ */
+const PROPOSED_INSTANCE_MAX = 32 - DEFAULTS.agentUser('').length;
+/** The letter-led prefix a domain that does not start with a letter (or starts with a reserved prefix) gets. */
+const PROPOSED_INSTANCE_PREFIX = 'site_';
+
+/**
+ * The convention: the domain with every run of other characters as '_' (museum.org →
+ * museum_org). Deterministic for ANY valid domain (C5 F2: a digit-led domain used to propose
+ * '' and leave every derived name empty): a domain that does not start with a letter, or
+ * that would spell the registry's reserved pairing prefix, is prefixed `site_`
+ * (192-168-65-7.sslip.io → site_192_168_65_7_sslip_io); one too long for the derived account
+ * names keeps its head plus a 6-hex digest of the whole domain (two long domains sharing a
+ * head never propose the same instance). '' only for a value that is no domain at all —
+ * proposeDraft refuses that, it never proposes empty names.
+ */
 export function instanceFromDomain(domain: string): string {
-	const instance = domain.toLowerCase().replace(/[.-]/g, '_');
-	return INSTANCE_PATTERN.test(instance) ? instance : '';
+	const underscored = domain.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+	// Edge `_` runs trimmed linearly (W3 ReDoS lint: `_+$` was quadratic on a long interior run).
+	const spelled = trimChars(underscored, '_');
+	if (spelled === '') return '';
+	const instance = shortenedInstance(letterLed(spelled), domain);
+	return INSTANCE_PATTERN.test(instance) && HOST_NAME.test(instance) ? instance : '';
+}
+
+/** A letter-led name outside the reserved prefix: as spelled, else behind PROPOSED_INSTANCE_PREFIX. */
+function letterLed(spelled: string): string {
+	return /^[a-z]/.test(spelled) && !spelled.startsWith(RESERVED_HOST_PREFIX)
+		? spelled
+		: `${PROPOSED_INSTANCE_PREFIX}${spelled}`;
+}
+
+/** Within PROPOSED_INSTANCE_MAX: its start plus a 6-character hash of the whole domain. */
+function shortenedInstance(instance: string, domain: string): string {
+	if (instance.length <= PROPOSED_INSTANCE_MAX) return instance;
+	const digest = createHash('sha256').update(domain.toLowerCase()).digest('hex').slice(0, 6);
+	const head = trimEndChars(instance.slice(0, PROPOSED_INSTANCE_MAX - digest.length - 1), '_');
+	return `${head}_${digest}`;
+}
+
+/** Why Propose has nothing to derive from `domain`, or null when it has. */
+export function proposalDomainProblem(domain: string): string | null {
+	if (domain === '') return 'type the site domain first (for example museum.org)';
+	if (!DOMAIN_PATTERN.test(domain)) {
+		return `'${domain}' is not a domain name (lowercase labels separated by dots, ending in a letter-only top-level label, for example museum.org)`;
+	}
+	return instanceFromDomain(domain) === '' ? `'${domain}' gives no instance name` : null;
 }
 
 function nextFree(from: number, taken: ReadonlySet<number>): number {
@@ -671,22 +786,158 @@ export interface ProposalInput {
 	/** two machines: the private address (IPv4 or unique local IPv6) the agent will bind (may be ''). */
 	listenHost: string;
 	apis: 'v2_only' | 'v1_and_v2';
-	/** one machine: the work system's own group (null when it cannot be named). */
-	engineGroup: string | null;
+	/** one machine: the account this work system runs as (null when it cannot be named). */
+	engineAccount: string | null;
 	/** one machine, shared mode: the work system's own media root. */
 	mediaRoot: string | null;
+	/**
+	 * The MariaDB databases THIS work system publishes into (its diffusion domain's `database`
+	 * nodes: diffusion/api/info.ts publicationTargetDatabases) — names only. Empty: none known.
+	 */
+	databases?: readonly string[];
+	/**
+	 * one machine: the web server THIS work system runs behind (work_web_server.ts — the site
+	 * file its installer wrote), the publication site being another site of it. null or absent:
+	 * the host does not tell (a developer checkout, two machines), and the proposal is Apache.
+	 */
+	webServer?: 'apache' | 'nginx' | null;
+	/**
+	 * one machine: this work system was set up by Dédalo's installer, in the system directories
+	 * (work_web_server.ts workInstallInstance names its instance). false or absent: the host does
+	 * not tell (a checkout run from a home, two machines).
+	 */
+	systemInstall?: boolean;
+	/**
+	 * Present only when this work system publishes into NO database at all (no target, not even
+	 * one whose name init would refuse): the draft then proposes a NEW name exactly as the guided
+	 * install does when its draft names none (api_ask.ts proposedDatabase: `web_<entity>`, the
+	 * entity being the draft file's own — this work system's DEDALO_ENTITY when admissible, else
+	 * the instance). C11 S4: the panel left the field empty while init proposed web_museo.
+	 */
+	newDatabase?: { readonly entity: string | null };
 }
 
 /**
  * The draft the form starts from: init's own proposals (draft.ts DEFAULTS) for this instance,
  * the next free v2 port among the drafts on that machine, the next free TLS port on that
- * address, and the default layout (/home/<domain>). Never stored: the operator edits, then saves.
+ * address, and the layout this server's own Dédalo suggests (proposedLayout). Never stored: the operator edits, then saves.
+ * A domain it cannot derive from is refused (DraftInvalid on `site.domain`, proposalDomainProblem),
+ * never answered with empty names.
  */
 export function proposeDraft(
 	input: ProposalInput,
 	context: DraftContext,
 ): { name: string; draft: PanelDraft } {
+	const problem = proposalDomainProblem(input.domain);
+	if (problem !== null) throw new DraftInvalid([{ field: 'site.domain', message: problem }]);
 	const instance = instanceFromDomain(input.domain);
+	const { listen, v2Port } = proposedListen(input, context);
+	const draft: PanelDraft = {
+		instance,
+		layout: proposedLayout(input),
+		apis: input.apis,
+		listen,
+		agent_user: DEFAULTS.agentUser(instance),
+		web: { server: proposedWebServer(input) },
+		site: { domain: input.domain },
+		media: proposedMedia(input),
+		v2: {
+			unit: DEFAULTS.v2Unit(instance),
+			user: DEFAULTS.v2User(instance),
+			port: v2Port,
+		},
+	};
+	if (listen.kind === 'unix') draft.engine_group = proposedEngineGroup(input.engineAccount);
+	if (input.apis === 'v1_and_v2') draft.v1 = { user: DEFAULTS.v1User(instance) };
+	const databases = proposedDatabases(input, instance);
+	if (databases !== null) draft.databases = databases;
+	return { name: instance, draft };
+}
+
+/**
+ * WHERE THE PUBLICATION HOST'S OWN FILES GO (C8 S3 F2: the form offered "home" on a server whose
+ * Dédalo lives in /opt and /srv, and said nothing of what the choice means).
+ *
+ * `system` on ONE machine whose work system Dédalo's installer set up: that server already
+ * keeps Dédalo in the system directories (/opt/dedalo, /srv/dedalo/<instance>, root's, with a
+ * service account), so the agent, its Bun and its state go beside them (/opt and /srv
+ * …/dedalo_publication_host) — and the guided install never has to make the WEBSITE's home
+ * directory root's, which the home layout needs (root runs the Bun and the agent from beneath
+ * it) and asks for with a typed confirmation.
+ * `home` otherwise — a work system run from a home directory (a checkout, a hand-made service:
+ * the server is laid out by homes, and the guided install finds the site's from its virtual
+ * host), and two machines (the other server is not this one's to know; `home` is init's own
+ * default there).
+ */
+function proposedLayout(
+	input: Pick<ProposalInput, 'machines' | 'systemInstall'>,
+): PanelDraft['layout'] {
+	return input.machines === 'one' && input.systemInstall === true ? 'system' : 'home';
+}
+
+/**
+ * One machine: the work system's own web server when the host tells which (the publication site
+ * is one more site of it). Otherwise Apache: on two machines the other server is not this one's
+ * to know, and the guided install reads it there and says so when the draft differs.
+ */
+function proposedWebServer(
+	input: Pick<ProposalInput, 'machines' | 'webServer'>,
+): 'apache' | 'nginx' {
+	return input.machines === 'one' && input.webServer === 'nginx' ? 'nginx' : 'apache';
+}
+
+/**
+ * The databases a new draft names: EVERY database this work system publishes into for API v2
+ * (the operator removes the ones this website does not serve — the panel says which exist), and
+ * the first of them as API v1's default. Names the agent's own rule refuses are left out (they
+ * would make init refuse the whole draft); none known, or none admissible: no block at all, and
+ * the guided install asks for the names. Never an account, never a password.
+ */
+export function proposedDatabases(
+	input: Pick<ProposalInput, 'apis' | 'databases' | 'newDatabase'>,
+	instance?: string,
+): { v2: string[]; v1?: string } | null {
+	const targets = [...new Set(input.databases ?? [])].filter(
+		(name) => draftDatabasesProblem({ v2: [name] }) === null,
+	);
+	const names = targets.length === 0 ? newDatabaseNames(input, instance) : targets;
+	const first = names[0];
+	if (first === undefined) return null;
+	return input.apis === 'v1_and_v2' ? { v2: names, v1: first } : { v2: names };
+}
+
+/**
+ * The new name a work system that publishes nowhere yet is proposed — the guided install's own
+ * (proposedDatabase), on the entity its draft file carries (draftEntity: the work system's, when
+ * admissible) or else the instance, as init reads it (`completion.entity ?? instance`). None when
+ * the work system publishes somewhere, or the name falls outside the grammar.
+ */
+function newDatabaseNames(
+	input: Pick<ProposalInput, 'newDatabase'>,
+	instance: string | undefined,
+): string[] {
+	if (input.newDatabase === undefined || instance === undefined) return [];
+	const entity = draftEntity(input.newDatabase.entity).entity ?? instance;
+	const name = proposedDatabase(entity);
+	return name !== null && draftDatabasesProblem({ v2: [name] }) === null ? [name] : [];
+}
+
+/**
+ * One machine: the group that may open the agent's socket — a group of its own for the account
+ * that runs Dédalo (`<account>_pubagent`, the agent's dedicatedEngineGroup: `provision init`
+ * creates it with that account alone in it). Never the account's own group: the work system's
+ * installer puts the web server's account there, and every member could reach the agent.
+ * '' when the account cannot be named: the operator types the group.
+ */
+function proposedEngineGroup(account: string | null): string {
+	return (account === null ? null : dedicatedEngineGroup(account)) ?? '';
+}
+
+/** The listener (unix on one machine, TLS on the next free port otherwise) and the next free v2 port. */
+function proposedListen(
+	input: ProposalInput,
+	context: DraftContext,
+): { listen: PanelDraft['listen']; v2Port: number } {
 	const listen: PanelDraft['listen'] =
 		input.machines === 'one'
 			? { kind: 'unix' }
@@ -697,24 +948,7 @@ export function proposeDraft(
 		new Set(onMachine.map((stored) => stored.draft.v2.port)),
 	);
 	if (listen.kind === 'tls') listen.port = proposedTlsPort(listen.host, onMachine, context, v2Port);
-	const draft: PanelDraft = {
-		instance,
-		layout: 'home',
-		apis: input.apis,
-		listen,
-		agent_user: named(instance, DEFAULTS.agentUser),
-		web: { server: 'apache' },
-		site: { domain: input.domain },
-		media: proposedMedia(input),
-		v2: {
-			unit: named(instance, DEFAULTS.v2Unit),
-			user: named(instance, DEFAULTS.v2User),
-			port: v2Port,
-		},
-	};
-	if (listen.kind === 'unix') draft.engine_group = input.engineGroup ?? '';
-	if (input.apis === 'v1_and_v2') draft.v1 = { user: named(instance, DEFAULTS.v1User) };
-	return { name: instance, draft };
+	return { listen, v2Port };
 }
 
 /**
@@ -723,11 +957,6 @@ export function proposeDraft(
  */
 function proposedListenHost(host: unknown): string {
 	return typeof host === 'string' ? comparableHost(host.trim()) : '';
-}
-
-/** init's default name for an instance, or '' when the domain gave no instance name. */
-function named(instance: string, of: (instance: string) => string): string {
-	return instance === '' ? '' : of(instance);
 }
 
 /** The next free TLS port on `host`: past the drafts on that machine, its paired hosts, and v2. */
@@ -759,9 +988,61 @@ function proposedMedia(input: ProposalInput): PanelDraft['media'] {
 	return { mode: input.machines === 'one' ? 'shared' : 'copy', root: '' };
 }
 
-/** The draft file the kit carries (`draft.json`): the panel draft, nothing added. */
+/**
+ * The `work` block the one-machine draft carries, or why it carries none: no named account (a
+ * bare uid), or a value outside init's grammar (draft.ts draftWorkProblem — a non-ASCII checkout
+ * path, a dotted account name), which would make init refuse the WHOLE draft. Without it init
+ * prints the pairing command for the operator to complete; the install itself is unchanged.
+ */
+export function oneMachineWork(source: InstallSource): { work: DraftWork } | { missing: string } {
+	if (source.user === null) return { missing: 'this server runs Dédalo under a uid with no name' };
+	const work: DraftWork = {
+		checkout: source.root,
+		user: source.user,
+		bun: source.bun,
+		private_dir: source.privateDir,
+	};
+	const problem = draftWorkProblem(work);
+	return problem === null ? { work } : { missing: problem };
+}
+
+/**
+ * The draft the one-machine block writes: the panel draft plus the draft-only `work` block —
+ * THIS work system as it knows itself (checkout, account, pinned Bun, private directory), so
+ * provision init pairs with it even where no `dedalo-ts` unit runs (by hand, a dev checkout,
+ * another supervisor). Without a valid block (oneMachineWork) it is the panel draft alone.
+ * Never in a kit: a kit is for two machines.
+ */
+export function oneMachineDraftJson(draft: PanelDraft, source: InstallSource): string {
+	const named = oneMachineWork(source);
+	const entity = draftEntity(source.entity ?? null);
+	if (!('work' in named)) return draftFileJson(draft, source.entity ?? null);
+	return `${JSON.stringify({ ...draft, ...entity, work: named.work }, null, 2)}\n`;
+}
+
+/** The panel draft alone, as JSON (what the store and the form hold: nothing added). */
 export function draftJson(draft: PanelDraft): string {
 	return `${JSON.stringify(draft, null, 2)}\n`;
+}
+
+/**
+ * The draft-only `entity` key a draft FILE carries: THIS work system's own entity name (its
+ * DEDALO_ENTITY), which `provision init` writes as the Publication API v1's API_ENTITY — the
+ * work system knows it, so init never asks. Not a form field and not stored with the draft: a
+ * fact of this installation, added when the file is written (as `work` is). A name outside
+ * init's grammar (draftEntityProblem) is left out — it would make init refuse the WHOLE
+ * draft — and init then writes the instance name, as before.
+ */
+export function draftEntity(entity: string | null): { entity?: string } {
+	return entity !== null && draftEntityProblem(entity) === null ? { entity } : {};
+}
+
+/**
+ * The draft file the kit carries (`draft.json`): the panel draft plus this work system's
+ * entity name (draftEntity). Valid on two machines: the name belongs to the publication.
+ */
+export function draftFileJson(draft: PanelDraft, entity: string | null): string {
+	return `${JSON.stringify({ ...draft, ...draftEntity(entity) }, null, 2)}\n`;
 }
 
 // ------------------------------------------------------------- the one-machine install (§1.1)
@@ -777,8 +1058,12 @@ export interface InstallSource {
 	bun: string;
 	/** The account that runs Dédalo, or null when it has no name (a bare uid). */
 	user: string | null;
+	/** This work system's private directory (config/env.ts privateDir): the pairing reads it. */
+	privateDir: string;
 	/** The agent's production dependencies are present in the tree (`hostagent:install` ran). */
 	agentDeps: boolean;
+	/** This work system's entity name (config.entity, DEDALO_ENTITY): the draft file's `entity`. */
+	entity?: string | null;
 }
 
 /** The wire shape of a one-machine draft's install (root only, the draft row's `install`). */
@@ -816,15 +1101,20 @@ export function shellWord(value: string): string {
  * paths filled in —
  *   1. the draft written as a root-only file (install.sh refuses a `--draft` another account
  *      can write: root never runs config a non-root account can change);
- *   2. ONLY when the tree lacks them, the agent's production dependencies, installed in the
- *      release tree as the account that runs Dédalo (`hostagent:install`, by the pinned Bun
- *      named outright, so no PATH decides which Bun runs) — `node_modules` is tolerated by the
- *      publication manifest, so this never drifts the release the kit builder verifies;
+ *   2. ONLY when the tree is not ready (agentDepsInstalled: init's own source rules), the
+ *      agent's production dependencies, installed afresh in the release tree as the account that runs Dédalo, by the
+ *      pinned Bun named outright (no PATH decides which Bun runs), with the kit builder's own
+ *      arguments (V2_DEPS_INSTALL_ARGS: the same tree either way) and Bun's install cache in
+ *      a throwaway directory OUTSIDE the tree (agentDepsInstallCommand) — `node_modules` is
+ *      tolerated by the publication manifest, so this never drifts the release the kit
+ *      builder verifies;
  *   3. install.sh from the release tree with `--source` = that tree. It shows the source digest
  *      and asks before any of it runs as root. On one machine provision init then pairs the
  *      host itself (it runs this work system's pairing command): no kit, no package. A draft
  *      whose registry name is not its instance passes `--pair-name`, so the pairing lands
- *      under the name this panel shows.
+ *      under the name this panel shows. The draft carries this work system's own `work`
+ *      block (oneMachineDraftJson), so init pairs with it whether or not a `dedalo-ts` unit
+ *      runs it.
  * Pure: every value is shell-quoted where it is not plainly safe, and the draft goes through a
  * quoted heredoc (no expansion inside).
  */
@@ -836,7 +1126,7 @@ export function oneMachineInstall(
 	if (draft.listen.kind !== 'unix') {
 		throw new Error(`draft '${name}' listens on TLS: two machines install from the kit`);
 	}
-	const json = draftJson(draft);
+	const json = oneMachineDraftJson(draft, source);
 	if (json.split('\n').includes(DRAFT_HEREDOC_END)) {
 		throw new Error(`draft '${name}' holds the heredoc terminator line`);
 	}
@@ -851,6 +1141,7 @@ export function oneMachineInstall(
 		...json.replace(/\n$/, '').split('\n'),
 		DRAFT_HEREDOC_END,
 		...agentDepsLines(source),
+		...workMissingLines(source),
 		`# ${source.agentDeps ? 2 : 3}. The guided install from this release tree (it shows the source digest and asks first).`,
 		`sh ${installSh} ${shellWord(draft.instance)} --source ${shellWord(source.root)} --draft ${file}${pairName}`,
 	];
@@ -862,15 +1153,56 @@ export function oneMachineInstall(
 	};
 }
 
+/**
+ * Bun's in-tree cache fallback: with no usable global cache (the account that runs Dédalo is
+ * created `--no-create-home`, so `~/.bun/install/cache` cannot be made), `bun install` keeps
+ * its cache in `node_modules/.cache/` — ABSOLUTE symlinks (`zod/4.6.7@@@1 → /…/zod@4.6.7@@@1`)
+ * that install.sh's staging refuses, rightly: root never runs a tree with a link out of it.
+ */
+export const AGENT_IN_TREE_CACHE = 'node_modules/.cache';
+
+/**
+ * Step 2's shell line (run by `sh -c` as the account that runs Dédalo): drop `node_modules`
+ * WHOLE (a stale in-tree cache, and development packages a `--production` install over a
+ * development one does not remove — init refuses both), install with the cache in a fresh
+ * `mktemp -d` directory (BUN_INSTALL_CACHE_DIR) BESIDE the release tree, in its parent — on a
+ * production work system the install folder, which its fapolicyd rules name: a /tmp cache was
+ * EPERM on every package copy under fapolicyd (C6 campaign, S4) — else (a parent the account
+ * cannot write) a /tmp one; never inside the tree (an interrupted install would leave Bun's
+ * absolute cache links in it). Then remove that directory whatever the install answered, and
+ * exit with the install's status.
+ */
+export function agentDepsInstallCommand(source: InstallSource): string {
+	const agentDir = `${source.root}/publication/host_agent`;
+	const args = V2_DEPS_INSTALL_ARGS.map(shellWord).join(' ');
+	return (
+		`cd ${shellWord(agentDir)} && rm -rf node_modules && c=$(mktemp -d ${shellWord(`${dirname(source.root)}/.bun-install-cache.XXXXXX`)} 2>/dev/null || mktemp -d) || exit 1; ` +
+		`BUN_INSTALL_CACHE_DIR="$c" ${shellWord(source.bun)} ${args}; s=$?; rm -rf "$c"; exit $s`
+	);
+}
+
+/** A comment when the draft names no work system (oneMachineWork): init then prints the pairing. */
+function workMissingLines(source: InstallSource): string[] {
+	const named = oneMachineWork(source);
+	if ('work' in named) return [];
+	// The reason quotes the refused value: a control character (a newline in a path) must never end
+	// the comment and run the rest as root shell.
+	const reason = [...named.missing]
+		.map((char) => (char.charCodeAt(0) < 0x20 || char.charCodeAt(0) === 0x7f ? '?' : char))
+		.join('');
+	return [
+		`# The draft names no work system (${reason}): provision init cannot pair by itself`,
+		'#    and prints the pairing command at the end, with the account, checkout and Bun to fill in.',
+	];
+}
+
 /** Step 2 of the block: nothing when the dependencies are there, else their install. */
 function agentDepsLines(source: InstallSource): string[] {
 	if (source.agentDeps) return [];
-	const agentDir = `${source.root}/publication/host_agent`;
-	// what `bun run hostagent:install` runs (package.json), with the pinned Bun named outright
-	const install = `cd ${shellWord(agentDir)} && exec ${shellWord(source.bun)} install --frozen-lockfile --production`;
+	const install = agentDepsInstallCommand(source);
 	if (source.user === null) {
 		return [
-			"# 2. The agent's production dependencies are missing from the release tree. Install them",
+			"# 2. The agent's dependencies in the release tree are not ready (missing, a development tree, or Bun's in-tree cache). Install them",
 			'#    as the account that runs Dédalo (this server runs it under a uid with no name):',
 			`#    ${install}`,
 		];

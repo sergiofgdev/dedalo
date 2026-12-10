@@ -45,10 +45,60 @@
 // `model_id` (the per-thread catalog model choice). Bumping the suffix means
 // v1 blobs are simply ignored — no migration step (the module's design).
 const STORAGE_PREFIX	= 'dedalo_assistant_threads_v2::'
+// Every version of the key shares this stem: `<stem>v<N>::<entity>[::<user>]`.
+const THREADS_KEY_STEM	= 'dedalo_assistant_threads_'
 const MAX_THREADS		= 25
 const MAX_MESSAGES		= 200
 // cap on the serialized wire history per thread — oldest entries drop first
 const MAX_HISTORY_BYTES	= 200 * 1024
+
+
+
+/**
+* PURGE_ENTITY_THREADS
+* Removes THIS installation's other assistant-thread keys from localStorage,
+* in EVERY key version (`dedalo_assistant_threads_v<N>::`, v1 included):
+* another user's (`…<entity>::<user>` ≠ `keep_key`) and the per-installation
+* key (`…<entity>`, no user part). Another
+* installation served from the same origin keeps its own — only logout purges
+* the whole family (page.delete_cache). Never throws: a browser without
+* storage has nothing to purge.
+* @param {string} entity
+* @param {string} keep_key
+* @returns {number} how many keys were removed
+*/
+const purge_entity_threads = function (entity, keep_key) {
+	// `<stem>v<N>::` → the rest after it, or null when the key is not one of ours
+	const versioned_rest = (key) => {
+		if (!key.startsWith(THREADS_KEY_STEM + 'v')) return null
+		const after_stem = key.slice(THREADS_KEY_STEM.length + 1)
+		const sep = after_stem.indexOf('::')
+		if (sep < 1 || !/^[0-9]+$/.test(after_stem.slice(0, sep))) return null
+		return after_stem.slice(sep + 2)
+	}
+	const user_prefix = entity + '::'
+	let removed = 0
+	try {
+		const storage = window.localStorage
+		const doomed = []
+		for (let i = 0; i < storage.length; i++) {
+			const key = storage.key(i)
+			if (!key || key === keep_key) continue
+			const rest = versioned_rest(key)
+			if (rest === null) continue
+			// a user part never holds '::' — `<entity>::x::7` is another entity's
+			const other_user = rest.startsWith(user_prefix) && !rest.slice(user_prefix.length).includes('::')
+			if (rest === entity || other_user) doomed.push(key)
+		}
+		for (const key of doomed) {
+			storage.removeItem(key)
+			removed++
+		}
+	} catch (e) {
+		// no storage — nothing to purge
+	}
+	return removed
+}//end purge_entity_threads
 
 
 
@@ -58,20 +108,27 @@ export const conversation_store = class conversation_store {
 
 	/**
 	 * CONSTRUCTOR
-	 * Resolves the storage key for this browser session from the Dédalo entity.
-	 * Falls back to 'default' when `page_globals` is not yet available or has no
-	 * `dedalo_entity` value, so the store is always safe to instantiate at module
-	 * load time regardless of page_globals readiness.
+	 * Resolves the storage key for this browser session from the Dédalo entity
+	 * AND THE USER (RCX-036). The threads hold prompts and model answers quoting
+	 * record content: on a shared reading-room browser the next user must never
+	 * see them. So the key carries the principal (an absent id gets its own
+	 * 'anon' namespace, never everyone's), and opening the store PURGES this
+	 * installation's other thread keys, in every key version — a previous
+	 * user's, or the per-installation key — never another installation's on the
+	 * same origin.
+	 * Logout purges the whole family (page.delete_cache).
 	 */
 	constructor() {
-		// Resolve the entity name that scopes this store's localStorage key.
-		// page_globals is an AMD/browser global injected by Dédalo's PHP renderer.
-		this._entity = (typeof page_globals !== 'undefined' && page_globals && page_globals.dedalo_entity)
-			? String(page_globals.dedalo_entity)
+		const globals = (typeof page_globals !== 'undefined' && page_globals) ? page_globals : null
+		this._entity = (globals && globals.dedalo_entity)
+			? String(globals.dedalo_entity)
 			: 'default'
-		// Full localStorage key, e.g. "dedalo_assistant_threads_v1::my_entity".
-		// The v1 suffix allows a future migration to a new schema without touching old data.
-		this._key = STORAGE_PREFIX + this._entity
+		const user_id = (globals && globals.user_id !== undefined && globals.user_id !== null && globals.user_id !== '')
+			? String(globals.user_id)
+			: 'anon'
+		// Full localStorage key, e.g. "dedalo_assistant_threads_v2::my_entity::42".
+		this._key = STORAGE_PREFIX + this._entity + '::' + user_id
+		purge_entity_threads(this._entity, this._key)
 	}//end constructor
 
 

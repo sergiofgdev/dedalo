@@ -54,18 +54,21 @@ import {
 	TEMP_PRESET_SECTION,
 	FILTER_MASTER_COMPONENT as USERS_FILTER_MASTER_COMPONENT,
 } from '../security/permissions.ts';
+import { noteScopeConsulted } from '../security/scope_ledger.ts';
 import { scopedBrowseCount } from './bare_count.ts';
+import { BRANCH_TABLE_TOKEN } from './builders/types.ts';
 import type { ConformedFilter } from './conform.ts';
 import { conformFilter } from './conform.ts';
 import { composeContains, relationProbeGroups } from './containment.ts';
 import { planDeepFilters } from './deep_path.ts';
 import {
-	assertValidDataColumn,
+	assertOrderColumn,
 	assertValidLang,
 	assertValidTipo,
 	assertValidTipoOrColumn,
 	resolveSqlDataTipo,
 } from './identifier_gate.ts';
+import { fitsInt4Id } from './int4_id.ts';
 import {
 	NamedTokenCollector,
 	ParamsCollector,
@@ -150,7 +153,8 @@ function parseSemijoinNode(
  */
 function parseConformedFilter(node: ConformedFilter, params: ParamsCollector): string {
 	if (node.kind === 'leaf') {
-		return resolveBuilderResult(node.fragment, params);
+		const sentence = resolveBuilderResult(node.fragment, params);
+		return node.tokens === undefined ? sentence : substituteUsed(params, sentence, node.tokens);
 	}
 	if (node.kind === 'semijoin') return parseSemijoinNode(node, params);
 	if (node.kind === 'deep') {
@@ -306,7 +310,8 @@ async function buildOrderClauses(
 		// windowed wrapper strips only a LEADING alias prefix (stripAliasPrefix),
 		// so a raw array_position(..., alias.section_id) clause would reference an
 		// out-of-scope table there ("missing FROM-clause entry"). Ids are inlined
-		// as Number.isSafeInteger-validated literals — NEVER a registered bind:
+		// as Number.isSafeInteger-validated, int4-fitting literals (a pin past
+		// int4 matches no row and is skipped) — NEVER a registered bind:
 		// the count path reuses this sqo but emits no ORDER BY, so an order-time
 		// bind would arrive with no $N in the SQL text and 500 every paginator
 		// count (documented deviation from bind-everything; only validated
@@ -327,7 +332,9 @@ async function buildOrderClauses(
 						publicMessage: 'A locator_position order pin needs an integer section_id',
 					});
 				}
-				ids.push(id);
+				// int4 law (RCD-38 sibling, int4_id.ts): a pin past int4 names no
+				// row — skipped, never inlined (`::int[]` would 22003 the search).
+				if (fitsInt4Id(id)) ids.push(id);
 			}
 			if (tipos.size > 1) {
 				throw new DedaloError('engine.uncovered_scope', {
@@ -355,7 +362,7 @@ async function buildOrderClauses(
 		if (lastStep?.component_tipo === undefined) {
 			const columnField = (lastStep as { column?: unknown })?.column;
 			if (typeof columnField === 'string') {
-				const column = assertValidDataColumn(columnField, 'order column');
+				const column = assertOrderColumn(columnField);
 				pushDirectColumnOrder(column, alias, direction, selectExtra, orderClauses);
 			}
 			continue;
@@ -375,7 +382,6 @@ async function buildOrderClauses(
 				!(await rootOrderStepAllowed(
 					scope,
 					path as { section_tipo?: string; component_tipo?: string }[],
-					mainTable,
 				))
 			) {
 				continue;
@@ -1700,6 +1706,9 @@ async function composeSearchWhere(
 	nonAclWhereParts: number;
 	projectsFilterActive: boolean;
 }> {
+	// A WHERE composed FOR a principal carries the one record-scope predicate
+	// (projects + record ACL): the request's scope ledger records that it ran.
+	if (options.principal !== undefined) noteScopeConsulted();
 	const mainWhere = composeMainWhere(target, params, options.includeRootUser === true);
 	const whereParts: string[] = [];
 	const filterSql = await composeFilterWhere(sqo, target, options, params);
@@ -1733,6 +1742,17 @@ async function composeSearchWhere(
 	};
 }
 
+/**
+ * Bind a branch's own table into the shallow leaves that read it
+ * (BRANCH_TABLE_TOKEN, builders/types.ts): a multi-table UNION renders the
+ * filter ONCE, and every branch must aggregate / scan ITS table — the main
+ * FROM swap alone left later branches' '!!' and children leaves reading the
+ * first table, so their rows could never match (RCX-278).
+ */
+function bindBranchTable(sql: string, table: string): string {
+	return sql.replaceAll(BRANCH_TABLE_TOKEN, table);
+}
+
 /** The section pin + the Users root exclusion. */
 function composeMainWhere(
 	target: SearchTarget,
@@ -1757,10 +1777,30 @@ function composeMainWhere(
 	// include_negative escape hatch is server-only: the one path that
 	// legitimately includes -1 (the select-family option list, getDatalist) asks
 	// for it through SearchOptions.includeRootUser.
-	if (mainSectionTipo === config.usersSectionTipo && !includeRootUser) {
-		mainWhere.push(`${alias}.section_id > 0`);
-	}
+	if (!includeRootUser) pushRootUserExclusion(mainWhere, target, params);
 	return mainWhere;
+}
+
+/**
+ * The root-user exclusion of {@link composeMainWhere}, wherever the Users
+ * section is among the searched ones (RCX-279): a single-section search keeps
+ * the plain `section_id > 0`; a multi-section one excludes Users' non-positive
+ * ids only (`NOT (tipo = users AND id <= 0)`), so a listing naming Users
+ * second no longer hands the root record to a global admin.
+ */
+function pushRootUserExclusion(
+	mainWhere: string[],
+	target: SearchTarget,
+	params: ParamsCollector,
+): void {
+	const { alias, sectionTipos, mainSectionTipo } = target;
+	if (!target.multiSection) {
+		if (mainSectionTipo === config.usersSectionTipo) mainWhere.push(`${alias}.section_id > 0`);
+		return;
+	}
+	if (!sectionTipos.includes(config.usersSectionTipo)) return;
+	const users = params.getPlaceholder(config.usersSectionTipo);
+	mainWhere.push(`NOT (${alias}.section_tipo = ${users}::text AND ${alias}.section_id <= 0)`);
 }
 
 /**
@@ -1887,8 +1927,13 @@ function composeLocatorWhere(sqo: Sqo, alias: string, params: ParamsCollector): 
 		return placeholder;
 	};
 	const locatorClauses = sqo.filter_by_locators.map((locator) => {
+		// int4 law (RCX-277, int4_id.ts): a pin no int4 section_id can hold (or no
+		// integer at all) names no row — FALSE, never bound (it 22003'd the
+		// search, and the pin stuck in the session SQO: every list load 500'd).
+		const sectionId = Number(locator.section_id);
+		if (!fitsInt4Id(sectionId)) return '( FALSE )';
 		const fields: string[] = [];
-		fields.push(`${alias}.section_id=${params.getPlaceholder(Number(locator.section_id))}`);
+		fields.push(`${alias}.section_id=${params.getPlaceholder(sectionId)}`);
 		fields.push(
 			`${alias}.section_tipo=${tipoPlaceholder(assertValidTipo(locator.section_tipo, 'filter_by_locators'))}`,
 		);
@@ -1958,14 +2003,17 @@ export async function buildScopedRowSetSql(
 		},
 		options.tokens,
 	);
-	const whereAll = conjunctsOf(mainWhere, whereParts);
+	const branchWhereAll = conjunctsOf(mainWhere, whereParts);
 	const alias = target.alias;
 	const columns =
 		options.withRelation === true
 			? `${alias}.section_tipo, ${alias}.section_id, ${alias}.relation`
 			: `${alias}.section_tipo, ${alias}.section_id`;
 	const branch = (table: string) =>
-		`SELECT ${columns} FROM ${table} AS ${alias} WHERE ${whereAll.join(' AND ')}`;
+		bindBranchTable(
+			`SELECT ${columns} FROM ${table} AS ${alias} WHERE ${branchWhereAll.join(' AND ')}`,
+			table,
+		);
 	return {
 		sql: target.tables.map(branch).join(' UNION ALL '),
 		tokenValues: options.tokens.tokenValues,
@@ -1980,7 +2028,14 @@ export async function buildScopedRowSetSql(
 async function buildPlainSearchSql(sqo: Sqo, options: SearchOptions): Promise<SearchStatement> {
 	const params = new ParamsCollector();
 	const built = await assemblePlainSearch(sqo, options, params);
-	return createSearchStatement(built.sql, built.params, params.carriesReferencedBy);
+	// A principal-attached build IS the record-scope predicate (composeSearchWhere
+	// notes it in the request's scope ledger; runSearch admits its rows).
+	return createSearchStatement(
+		built.sql,
+		built.params,
+		params.carriesReferencedBy,
+		options.principal !== undefined,
+	);
 }
 
 /** The body of {@link buildPlainSearchSql}, rendering into `params`. */
@@ -2081,8 +2136,11 @@ async function assemblePlainSearch(
 	// repeated path in another clause reuses the same joined rows, PHP rule).
 	const joinsSql = joinFragments.size > 0 ? `\n${[...joinFragments.values()].join('\n')}` : '';
 	const fromClause = `${matrixTable} AS ${alias}${joinsSql}`;
-	// Every part is ONE conjunct (conjunctsOf).
-	const whereAll = conjunctsOf(mainWhere, whereParts);
+	// Every part is ONE conjunct (conjunctsOf). A shallow leaf that reads its
+	// own table ('!!' aggregate, children scan) names it as BRANCH_TABLE_TOKEN:
+	// bound here to the main table, and per branch in the UNION below (RCX-278).
+	const branchWhereAll = conjunctsOf(mainWhere, whereParts);
+	const whereAll = branchWhereAll.map((part) => bindBranchTable(part, matrixTable));
 	const whereSql = whereAll.length > 0 ? `\nWHERE ${whereAll.join('\n AND ')}` : '';
 	let queryInside = `SELECT ${select.join(',\n')}\nFROM ${fromClause}${whereSql}`;
 	const countScope: BrowseCountScope = {
@@ -2098,9 +2156,12 @@ async function assemblePlainSearch(
 	// --- multi-section UNION ALL (exact-substring FROM swap, PHP :1035) ---------
 	if (multiSection && tables.length > 1) {
 		const needle = `FROM ${matrixTable} AS ${alias}`;
+		const branchWhereSql = `\nWHERE ${branchWhereAll.join('\n AND ')}`;
+		const branchInside = `SELECT ${select.join(',\n')}\nFROM ${fromClause}${branchWhereSql}`;
 		const branches = [queryInside];
 		for (const table of tables.slice(1)) {
-			branches.push(queryInside.replace(needle, `FROM ${table} AS ${alias}`));
+			const swapped = branchInside.replace(needle, `FROM ${table} AS ${alias}`);
+			branches.push(bindBranchTable(swapped, table));
 		}
 		queryInside = branches.join('\nUNION ALL\n');
 	}

@@ -5,9 +5,19 @@
 
 import { config } from '../../../config/config.ts';
 import { sql, sqlStateOf, withTransaction } from '../../db/postgres.ts';
-import { isDedaloError } from '../../errors/index.ts';
+import { DedaloError, isDedaloError } from '../../errors/index.ts';
 import { getModelByTipo } from '../../ontology/resolver.ts';
+import {
+	DATAFRAME_DATA_COLUMNS,
+	fixDataframeOrphanEntries,
+	frameKeyOf,
+	historyKnownItemIds,
+	isOrphanFrame,
+	mainItemsOf,
+	pairableItemIds,
+} from '../../relations/dataframe.ts';
 import type { Principal } from '../../security/permissions.ts';
+import { dataframeScanTestScope } from './dataframe_scan_test_scope.ts';
 import type { WidgetModule, WidgetResponse } from './support.ts';
 
 /**
@@ -22,6 +32,8 @@ import type { WidgetModule, WidgetResponse } from './support.ts';
 export type DataframeScan = (
 	fix: boolean,
 	scopedTables: string[] | null,
+	budgets?: DataframeScanBudgets,
+	actor?: number | null,
 ) => Promise<WidgetResponse>;
 
 /** Models whose column is 'relation' (PHP get_components_with_relations). */
@@ -162,10 +174,16 @@ export async function dataframeControlGetValue(
  */
 export async function dataframeControlRunFix(
 	_options?: Record<string, unknown>,
-	_principal?: Principal,
+	principal?: Principal,
 	scan: DataframeScan = dataframeControlScan,
 ): Promise<WidgetResponse> {
-	return scan(true, null);
+	// RCX-276: every removal is authored — the Time Machine names who ran the fix.
+	if (principal === undefined) {
+		throw new DedaloError('internal.invariant', {
+			message: 'dataframe_control.run_fix: no principal — an orphan removal needs its author',
+		});
+	}
+	return scan(true, null, DEFAULT_BUDGETS, principal.userId);
 }
 
 /** One batch's outcome: its rows, or why the table stops here. */
@@ -189,6 +207,7 @@ async function readBatch(
 	lastId: number,
 	remainingMs: number,
 	budgets: DataframeScanBudgets,
+	scopeParams: readonly unknown[] = [],
 ): Promise<BatchOutcome> {
 	const poolCeilingMs = config.ops.dbStatementTimeoutMs;
 	const budgetBinds = poolCeilingMs <= 0 || remainingMs <= poolCeilingMs;
@@ -196,7 +215,7 @@ async function readBatch(
 	try {
 		const rows = await withTransaction(async () => {
 			await sql.unsafe(`SET LOCAL statement_timeout = ${boundMs}`, []);
-			return (await sql.unsafe(query, [lastId])) as Record<string, unknown>[];
+			return (await sql.unsafe(query, [lastId, ...scopeParams])) as Record<string, unknown>[];
 		});
 		return { rows };
 	} catch (error) {
@@ -219,6 +238,75 @@ async function readBatch(
 	}
 }
 
+/** The budget clock (ms): a gate's test-scope clock inside its call, else wall time. */
+function scanNow(): number {
+	return dataframeScanTestScope()?.now?.() ?? Date.now();
+}
+
+/**
+ * The batch's row narrowing: a gate's test scope names its records (bound
+ * parameters $2/$3 — never interpolated), else none (the production walk).
+ */
+function batchRowScope(): { sql: string; params: unknown[] } {
+	const rows = dataframeScanTestScope()?.rows;
+	if (rows === undefined) return { sql: '', params: [] };
+	return {
+		sql: ' AND section_tipo = $2 AND section_id = ANY($3::int[])',
+		params: [rows.sectionTipo, [...rows.sectionIds]],
+	};
+}
+
+/** When the table's walk started, when the scan did, and the budgets that bound both. */
+interface ScanClock {
+	tableStart: number;
+	scanStart: number;
+	budgets: DataframeScanBudgets;
+}
+
+/** The budget verdict NOW: why the table stops (rows after `lastId` unexamined), or null. */
+function budgetCut(clock: ScanClock, batches: number, lastId: number): string | null {
+	const tableElapsed = scanNow() - clock.tableStart;
+	const totalElapsed = scanNow() - clock.scanStart;
+	if (tableElapsed <= clock.budgets.tableMs && totalElapsed <= clock.budgets.totalMs) return null;
+	return (
+		`stopped after ${batches} batches / ${tableElapsed}ms ` +
+		`(per-table budget ${clock.budgets.tableMs}ms, total ${clock.budgets.totalMs}ms): ` +
+		`rows with id > ${lastId} were NOT examined`
+	);
+}
+
+/** What examineRow needs of the table being walked. */
+interface TableWalk {
+	tableColumns: readonly string[];
+	table: string;
+	report: ScanReport;
+	actor: number | null;
+}
+
+/**
+ * One batch, row by row, the budget checked before EACH ROW (review fold): a
+ * row's history read and, in fix mode, its locked fix transaction are real
+ * work — a batch of them must not run past the budget. Advances `cursor`
+ * (lastId = the last row examined); returns the cut reason, or null.
+ */
+async function examineBatch(
+	rows: readonly Record<string, unknown>[],
+	cursor: { lastId: number; rowsScanned: number },
+	clock: ScanClock,
+	batches: number,
+	walk: TableWalk,
+): Promise<string | null> {
+	for (const row of rows) {
+		const cut = budgetCut(clock, batches, cursor.lastId);
+		if (cut !== null) return cut;
+		cursor.rowsScanned++;
+		cursor.lastId = Number(row.id);
+		walk.report.scanned++;
+		await examineRow(row, walk.tableColumns, walk.table, walk.report, walk.actor);
+	}
+	return null;
+}
+
 /** The failure's registered code or SQLSTATE — never its message. */
 function failureCode(error: unknown): string {
 	if (isDedaloError(error)) return error.code;
@@ -229,16 +317,23 @@ export async function dataframeControlScan(
 	fix: boolean,
 	scopedTables: string[] | null,
 	budgets: DataframeScanBudgets = DEFAULT_BUDGETS,
+	actor: number | null = null,
 ): Promise<WidgetResponse> {
-	const report = {
+	if (fix && actor === null) {
+		throw new DedaloError('internal.invariant', {
+			message: 'dataframe_control: a fix run needs its author (actor)',
+		});
+	}
+	const report: ScanReport = {
 		scanned: 0,
 		frames_checked: 0,
 		legacy_unmigrated: 0,
+		frame_first: 0,
 		unresolved: 0,
-		unresolved_items: [] as string[],
+		unresolved_items: [],
 		orphans_fixed: 0,
 		rows_changed: 0,
-		errors: [] as string[],
+		errors: [],
 	};
 
 	// An EXPLICIT scope (tests, a future operator-chosen run) overrides the
@@ -255,18 +350,8 @@ export async function dataframeControlScan(
 				[],
 			)) as { table_name: string }[]);
 	const coverage: TableCoverage[] = [];
-	const scanStart = Date.now();
-	const dataColumns = [
-		'relation',
-		'string',
-		'date',
-		'iri',
-		'geo',
-		'number',
-		'media',
-		'misc',
-		'data',
-	];
+	const scanStart = scanNow();
+	const dataColumns = DATAFRAME_DATA_COLUMNS;
 
 	for (const { table_name: table } of tableRows) {
 		const exemptReason = scoped ? undefined : DATAFRAME_SCAN_EXEMPT_TABLES[table];
@@ -303,39 +388,40 @@ export async function dataframeControlScan(
 		}
 
 		const selectColumns = tableColumns.map((column) => `"${column}"`).join(', ');
-		const tableStart = Date.now();
+		const tableStart = scanNow();
 		let lastId = 0;
 		let batches = 0;
 		let rowsScanned = 0;
 		let status: TableCoverage['status'] = 'complete';
 		let reason: string | undefined;
 
+		const clock: ScanClock = { tableStart, scanStart, budgets };
 		for (;;) {
 			// Budgets are checked BEFORE issuing the next batch, so the cursor
 			// recorded below is exactly the last id we actually examined.
-			const tableElapsed = Date.now() - tableStart;
-			const totalElapsed = Date.now() - scanStart;
-			if (tableElapsed > budgets.tableMs || totalElapsed > budgets.totalMs) {
+			const cut = budgetCut(clock, batches, lastId);
+			if (cut !== null) {
 				status = 'budget_exhausted';
-				reason =
-					`stopped after ${batches} batches / ${tableElapsed}ms ` +
-					`(per-table budget ${budgets.tableMs}ms, total ${budgets.totalMs}ms): ` +
-					`rows with id > ${lastId} were NOT examined`;
+				reason = cut;
 				report.errors.push(`${table} | ${reason}`);
 				break;
 			}
+			const tableElapsed = scanNow() - tableStart;
+			const totalElapsed = scanNow() - scanStart;
 
 			// A cut or failed batch must NOT abort the whole scan: every later
 			// table would silently go unexamined and the caller would get no
 			// report at all (see readBatch).
+			const rowScope = batchRowScope();
 			const batch = await readBatch(
 				`SELECT id, section_tipo, section_id, ${selectColumns}
 				 FROM "${table}"
-				 WHERE id > $1 AND (relation::text LIKE '%id_key%')
+				 WHERE id > $1 AND (relation::text LIKE '%id_key%')${rowScope.sql}
 				 ORDER BY id ASC LIMIT ${DATAFRAME_BATCH_SIZE}`,
 				lastId,
 				Math.min(budgets.tableMs - tableElapsed, budgets.totalMs - totalElapsed),
 				budgets,
+				rowScope.params,
 			);
 			if (!('rows' in batch)) {
 				status = batch.status;
@@ -347,121 +433,20 @@ export async function dataframeControlScan(
 			batches++;
 			if (rows.length === 0) break;
 
-			for (const row of rows) {
-				rowsScanned++;
-				lastId = Number(row.id);
-				report.scanned++;
-				const relation = row.relation as Record<string, unknown> | null;
-				if (relation === null || typeof relation !== 'object' || Array.isArray(relation)) {
-					continue;
-				}
-				const findMainItems = (mainTipo: string): unknown[] | null => {
-					for (const column of tableColumns) {
-						const columnData = row[column] as Record<string, unknown> | null;
-						if (
-							columnData !== null &&
-							typeof columnData === 'object' &&
-							!Array.isArray(columnData) &&
-							Array.isArray(columnData[mainTipo])
-						) {
-							return columnData[mainTipo] as unknown[];
-						}
-					}
-					return null;
-				};
-				const contextRef = `${table} ${row.section_tipo}_${row.section_id}`;
-				const orphansOfRow: unknown[] = [];
-
-				for (const entries of Object.values(relation)) {
-					if (!Array.isArray(entries)) continue;
-					for (const el of entries as {
-						id_key?: unknown;
-						section_id_key?: unknown;
-						main_component_tipo?: unknown;
-						from_component_tipo?: unknown;
-						section_tipo?: unknown;
-						section_id?: unknown;
-					}[]) {
-						// only dataframe pairing locators are checked
-						if (
-							el === null ||
-							typeof el !== 'object' ||
-							!(
-								(el.id_key !== undefined || el.section_id_key !== undefined) &&
-								el.main_component_tipo !== undefined &&
-								el.from_component_tipo !== undefined
-							)
-						) {
-							continue;
-						}
-						report.frames_checked++;
-
-						if (el.id_key === undefined) {
-							const mainModel = await getModelByTipo(String(el.main_component_tipo));
-							if (await isRelationModel(mainModel)) {
-								report.legacy_unmigrated++;
-								continue;
-							}
-						}
-
-						const key = Number(el.id_key ?? el.section_id_key);
-						const mainItems = findMainItems(String(el.main_component_tipo));
-						let paired = false;
-						if (Array.isArray(mainItems)) {
-							for (const item of mainItems as {
-								id?: unknown;
-								id_key?: unknown;
-								section_id_key?: unknown;
-							}[]) {
-								if (
-									item !== null &&
-									typeof item === 'object' &&
-									item.id !== undefined &&
-									Number(item.id) === key &&
-									item.id_key === undefined &&
-									item.section_id_key === undefined
-								) {
-									paired = true;
-									break;
-								}
-							}
-						}
-						if (!paired) {
-							report.unresolved++;
-							if (report.unresolved_items.length < DATAFRAME_MAX_REPORT_ITEMS) {
-								report.unresolved_items.push(
-									`${contextRef} | ORPHAN frame: main ${el.main_component_tipo}` +
-										` has no item id ${key} (slot ${el.from_component_tipo},` +
-										` target ${el.section_tipo ?? '?'}_${el.section_id ?? '?'})`,
-								);
-							}
-							if (fix) {
-								orphansOfRow.push(el);
-							}
-						}
-					}
-				}
-				if (fix && orphansOfRow.length > 0) {
-					// S2-06: NOT a full-column overwrite from this (possibly stale)
-					// scan snapshot — fixDataframeOrphanEntries re-reads the row FOR
-					// UPDATE in a transaction and strips the orphans per component
-					// KEY (updateMatrixKeysData), so concurrent saves to the same
-					// record are never reverted. Entries edited since the scan no
-					// longer match their signature and are left for the next run.
-					try {
-						const { fixDataframeOrphanEntries } = await import('../../relations/dataframe.ts');
-						const removed = await fixDataframeOrphanEntries(
-							table,
-							String(row.section_tipo),
-							Number(row.section_id),
-							orphansOfRow as Record<string, unknown>[],
-						);
-						report.orphans_fixed += removed;
-						if (removed > 0) report.rows_changed++;
-					} catch (error) {
-						report.errors.push(`${contextRef} | fix failed: ${(error as Error).message}`);
-					}
-				}
+			const cursor = { lastId, rowsScanned };
+			const rowCut = await examineBatch(rows, cursor, clock, batches, {
+				tableColumns,
+				table,
+				report,
+				actor: fix ? actor : null,
+			});
+			lastId = cursor.lastId;
+			rowsScanned = cursor.rowsScanned;
+			if (rowCut !== null) {
+				status = 'budget_exhausted';
+				reason = rowCut;
+				report.errors.push(`${table} | ${reason}`);
+				break;
 			}
 		}
 
@@ -484,6 +469,7 @@ export async function dataframeControlScan(
 			orphans: report.unresolved,
 			orphan_items: report.unresolved_items,
 			legacy_unmigrated: report.legacy_unmigrated,
+			frame_first: report.frame_first,
 			orphans_fixed: report.orphans_fixed,
 			complete,
 			coverage,
@@ -496,11 +482,159 @@ export async function dataframeControlScan(
 					report.legacy_unmigrated > 0
 						? ` - legacy (pre-migration) frames: ${report.legacy_unmigrated}`
 						: ''
+				}${
+					report.frame_first > 0
+						? ` - frames awaiting their item (frame-first, kept): ${report.frame_first}`
+						: ''
 				}${scope}`,
 		// Passed unconditionally: the ONE wrapping site
 		// (api/handlers/dd_area_maintenance_api.ts) omits an empty list.
 		errors: report.errors,
 	};
+}
+
+/** The scan's running tally. */
+interface ScanReport {
+	scanned: number;
+	frames_checked: number;
+	legacy_unmigrated: number;
+	/** Unpaired frames whose key the main's history never knew (frame-first — kept, RCX-276). */
+	frame_first: number;
+	unresolved: number;
+	unresolved_items: string[];
+	orphans_fixed: number;
+	rows_changed: number;
+	errors: string[];
+}
+
+/** A stored relation entry as the scan reads it. */
+interface FrameLike {
+	id_key?: unknown;
+	section_id_key?: unknown;
+	main_component_tipo?: unknown;
+	from_component_tipo?: unknown;
+	section_tipo?: unknown;
+	section_id?: unknown;
+}
+
+/** Only dataframe PAIRING locators are checked: a key (id_key | section_id_key), a main and a slot. */
+function isPairingLocator(el: unknown): el is FrameLike {
+	if (el === null || typeof el !== 'object') return false;
+	const frame = el as FrameLike;
+	const keyed = frame.id_key !== undefined || frame.section_id_key !== undefined;
+	return (
+		keyed && frame.main_component_tipo !== undefined && frame.from_component_tipo !== undefined
+	);
+}
+
+/** A pre-migration frame (no id_key) of a RELATION main: counted, never judged. */
+async function isLegacyUnmigrated(frame: FrameLike): Promise<boolean> {
+	if (frame.id_key !== undefined) return false;
+	return isRelationModel(await getModelByTipo(String(frame.main_component_tipo)));
+}
+
+/** Every entry of the row's relation column, flattened (an absent / non-object column = none). */
+function relationEntries(row: Record<string, unknown>): unknown[] {
+	const relation = row.relation as Record<string, unknown> | null;
+	if (relation === null || typeof relation !== 'object' || Array.isArray(relation)) return [];
+	return Object.values(relation).flatMap((entries) => (Array.isArray(entries) ? entries : []));
+}
+
+/** One scanned row: its frames classified by THE ORPHAN LAW, then (fix) its orphans stripped. */
+async function examineRow(
+	row: Record<string, unknown>,
+	tableColumns: readonly string[],
+	table: string,
+	report: ScanReport,
+	actor: number | null,
+): Promise<void> {
+	const contextRef = `${table} ${row.section_tipo}_${row.section_id}`;
+	const judge = rowJudge(row, tableColumns);
+	const orphansOfRow: FrameLike[] = [];
+	for (const el of relationEntries(row)) {
+		if (await classifyFrame(el, judge, report, contextRef)) orphansOfRow.push(el as FrameLike);
+	}
+	if (actor !== null && orphansOfRow.length > 0) {
+		await fixRow(table, row, orphansOfRow, actor, report, contextRef);
+	}
+}
+
+/** The row's orphan verdict per frame (THE ORPHAN LAW against this row's main items and history). */
+function rowJudge(
+	row: Record<string, unknown>,
+	tableColumns: readonly string[],
+): (frame: FrameLike) => Promise<'paired' | 'orphan' | 'frame_first'> {
+	const target = { sectionTipo: String(row.section_tipo), sectionId: Number(row.section_id) };
+	const known = new Map<string, Set<string>>();
+	return async (frame) => {
+		const mainTipo = String(frame.main_component_tipo);
+		const held = pairableItemIds(mainItemsOf(row, mainTipo, tableColumns));
+		if (held.has(frameKeyOf(frame))) return 'paired';
+		const knownIds = known.get(mainTipo) ?? (await historyKnownItemIds(target, mainTipo));
+		known.set(mainTipo, knownIds);
+		return (await isOrphanFrame(frame, knownIds, held)) ? 'orphan' : 'frame_first';
+	};
+}
+
+/** Classify ONE relation entry into the report; true = an orphan (to fix). */
+async function classifyFrame(
+	el: unknown,
+	judge: (frame: FrameLike) => Promise<'paired' | 'orphan' | 'frame_first'>,
+	report: ScanReport,
+	contextRef: string,
+): Promise<boolean> {
+	if (!isPairingLocator(el)) return false;
+	report.frames_checked++;
+	if (await isLegacyUnmigrated(el)) {
+		report.legacy_unmigrated++;
+		return false;
+	}
+	const verdict = await judge(el);
+	if (verdict === 'frame_first') report.frame_first++;
+	if (verdict !== 'orphan') return false;
+	reportOrphan(el, report, contextRef);
+	return true;
+}
+
+/** Tally one orphan; its line is reported up to DATAFRAME_MAX_REPORT_ITEMS. */
+function reportOrphan(el: FrameLike, report: ScanReport, contextRef: string): void {
+	report.unresolved++;
+	if (report.unresolved_items.length >= DATAFRAME_MAX_REPORT_ITEMS) return;
+	report.unresolved_items.push(
+		`${contextRef} | ORPHAN frame: main ${el.main_component_tipo}` +
+			` has no item id ${frameKeyOf(el)} (slot ${el.from_component_tipo},` +
+			` target ${el.section_tipo ?? '?'}_${el.section_id ?? '?'})`,
+	);
+}
+
+/**
+ * The fix of one row (RCX-276): fixDataframeOrphanEntries RE-JUDGES every
+ * scanned orphan under the row lock against the live main and its history —
+ * a main item restored since the scan pairs its frame again, an entry edited
+ * since no longer matches — and strips through the record-write chokepoint
+ * with the main's frame-lane history row, authored by `actor`.
+ */
+async function fixRow(
+	table: string,
+	row: Record<string, unknown>,
+	orphans: FrameLike[],
+	actor: number,
+	report: ScanReport,
+	contextRef: string,
+): Promise<void> {
+	try {
+		const removed = await fixDataframeOrphanEntries(
+			table,
+			String(row.section_tipo),
+			Number(row.section_id),
+			orphans as Record<string, unknown>[],
+			actor,
+		);
+		report.orphans_fixed += removed;
+		if (removed > 0) report.rows_changed++;
+	} catch (error) {
+		report.errors.push(`${contextRef} | fix failed: ${(error as Error).message}`);
+	}
 }
 
 export const widget: WidgetModule = {

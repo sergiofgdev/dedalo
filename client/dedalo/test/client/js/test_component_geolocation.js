@@ -537,9 +537,9 @@ describe(`COMPONENT_GEOLOCATION DATA OPERATIONS`, function() {
 		// geolocation has current_value array
 		assert.isOk(Array.isArray(instance.current_value), 'current_value expected array')
 
-		// geo_provider from context features
-		const geo_provider = instance.context?.features?.geo_provider
-		assert.isOk(geo_provider, 'geo_provider expected in context.features')
+		// no geo_provider (retired, WC-2026-12-07-map-sources-delivery): OpenStreetMap is the
+		// one built-in base map, every other provider an ontology map-source default
+		assert.isFalse('geo_provider' in (instance.context?.features || {}), 'geo_provider expected gone from context.features')
 	});
 
 
@@ -876,6 +876,147 @@ describe(`COMPONENT_GEOLOCATION REBUILD AFTER destroy(delete_self=false) (refres
 
 		while (component_container.firstChild) {
 			component_container.removeChild(component_container.firstChild)
+		}
+	});
+});
+
+
+
+// PLAIN RE-RENDER + THE ATTACH-TOOL SURFACE HOOK
+// A plain render (no destroy before it) gives the component a new node and a new map
+// container; the map on the replaced node must be released, not left alive off-DOM with
+// self.map pointing at it until the lazy build runs. And surface_ready() — the caller
+// hook tool_common's open_as:'attach' awaits before every attach() — resolves only when
+// the map of the CURRENT render exists.
+describe(`COMPONENT_GEOLOCATION STALE MAP RELEASE + surface_ready`, function() {
+
+	this.timeout(15000);
+
+	let instance = null
+
+	after(async function() {
+		if (instance && instance.status!=='destroyed') {
+			await instance.destroy(true)
+		}
+		while (component_container.firstChild) {
+			component_container.removeChild(component_container.firstChild)
+		}
+	})
+
+	it(`get_map releases a map left on a REPLACED container; a live sibling map is kept`, async function() {
+
+		instance = await build_empty_instance('stale_map')
+
+		const old_holder = create_map_holder(component_container, 0)
+		assert.isTrue(await instance.get_map(old_holder, 0))
+		const old_map = instance.map
+		// (release_map calls map.off() first, so an 'unload' listener cannot observe it:
+		// a removed Leaflet map takes its panes out of its container)
+		assert.isNotNull(old_holder.querySelector('.leaflet-pane'), 'precondition: the old map is mounted')
+
+		// a plain re-render replaced the node: the old container leaves the page
+		old_holder.remove()
+		const new_holder = create_map_holder(component_container, 0)
+		assert.isTrue(await instance.get_map(new_holder, 0))
+
+		assert.notStrictEqual(instance.map, old_map, 'a new map on the new container')
+		assert.isNull(old_holder.querySelector('.leaflet-pane'), 'the off-DOM map was removed (released), not left alive')
+		assert.strictEqual(instance.map.getContainer(), new_holder)
+
+		// a container still on the page (a sibling entry) is not released
+		const live_map = instance.map
+		const sibling_holder = create_map_holder(component_container, 1)
+		assert.isTrue(await instance.get_map(sibling_holder, 1))
+		assert.isNotNull(new_holder.querySelector('.leaflet-pane'), 'a map whose container is connected is kept')
+		live_map.remove() // the sibling's map is this test's own; instance.map is released in after()
+	});
+
+	it(`the theme observer is ONE per instance and bound to its map: after a release, a theme toggle touches nothing`, async function() {
+
+		const fresh = await build_empty_instance('theme_observer')
+		const errors = []
+		const on_error = (event) => { errors.push(event.message || String(event.error)) }
+		window.addEventListener('error', on_error)
+		const root = document.documentElement
+		const theme_before = root.getAttribute('data-theme')
+		const holders = []
+		try {
+			// two maps built by ONE instance, both containers on the page (sibling entries):
+			// the second build must drop the first build's observer, not leak it
+			holders.push(create_map_holder(component_container, 0), create_map_holder(component_container, 1))
+			assert.isTrue(await fresh.get_map(holders[0], 0))
+			const first_map = fresh.map
+			assert.isTrue(await fresh.get_map(holders[1], 1))
+			const second_map = fresh.map
+			const tile_count = (map) => { let n = 0; map.eachLayer(layer => { if (layer instanceof L.TileLayer) n++ }); return n }
+
+			// live: a toggle swaps the base of the CURRENT map only, once
+			root.setAttribute('data-theme', theme_before==='dark' ? 'light' : 'dark')
+			await new Promise(r => setTimeout(r, 20))
+			assert.strictEqual(tile_count(second_map), 1, 'one base on the current map after the swap')
+			assert.strictEqual(tile_count(first_map), 1, 'the earlier map is not touched by a leaked observer')
+
+			// released: a late toggle finds no map and does nothing (a leaked observer threw here)
+			fresh.release_map()
+			root.setAttribute('data-theme', theme_before==='dark' ? 'dark' : 'light')
+			await new Promise(r => setTimeout(r, 20))
+			assert.deepEqual(errors, [], 'no observer ran against a released map')
+			first_map.remove()
+		} finally {
+			window.removeEventListener('error', on_error)
+			if (theme_before===null) root.removeAttribute('data-theme')
+			else root.setAttribute('data-theme', theme_before)
+			for (const holder of holders) holder.remove()
+			await fresh.destroy(true)
+		}
+	});
+
+	it(`surface_ready: at once when the current map is on the page, or when there is no map container`, async function() {
+
+		// the map built above is connected
+		const at_once = await Promise.race([instance.surface_ready(), new Promise(r => setTimeout(() => r('pending'), 50))])
+		assert.isTrue(at_once, 'resolves at once with a connected map')
+
+		const fresh = await build_empty_instance('surface_no_container')
+		try {
+			fresh.node = document.createElement('div') // a view without .leaflet_map (list/search)
+			const no_container = await Promise.race([fresh.surface_ready(), new Promise(r => setTimeout(() => r('pending'), 50))])
+			assert.isTrue(no_container, 'nothing to wait for without a map container')
+		} finally {
+			await fresh.destroy(true)
+		}
+	});
+
+	it(`surface_ready: waits for the map of the current render; notify resolves, a failed build rejects`, async function() {
+
+		const fresh = await build_empty_instance('surface_pending')
+		try {
+			// the current render's container exists, its map is not built yet (lazy)
+			fresh.node = document.createElement('div')
+			create_map_holder(fresh.node, 0)
+
+			let settled = false
+			const waiting = fresh.surface_ready().then(value => { settled = true; return value })
+			const second = fresh.surface_ready()
+			await new Promise(r => setTimeout(r, 50))
+			assert.isFalse(settled, 'pending until the map is built')
+
+			fresh.notify_surface_ready()
+			assert.isTrue(await waiting, 'resolved by notify_surface_ready')
+			assert.isTrue(await second, 'every pending caller is resolved')
+
+			const failing = fresh.surface_ready()
+			const build_error = new Error('map build failed on purpose')
+			fresh.notify_surface_ready(build_error)
+			let rejected = null
+			try {
+				await failing
+			} catch (error) {
+				rejected = error
+			}
+			assert.strictEqual(rejected, build_error, 'a failed build rejects the wait')
+		} finally {
+			await fresh.destroy(true)
 		}
 	});
 });
@@ -2345,8 +2486,9 @@ describe(`COMPONENT_GEOLOCATION MAP DEFINITION IS PRESERVED`, function() {
 // tile it can proxy: the built-in OpenStreetMap, the sources stored in the entry and the
 // ontology's default sources. A request names a source and never carries an address, which
 // is what keeps the page's CSP free of tile hosts and a canvas export of the map untainted
-// (same-origin images can be read back). ArcGIS / DARE / Google are not proxied (the core
-// relays only providers whose terms allow it) and stay direct.
+// (same-origin images can be read back). The core names no other provider: ArcGIS, DARE and the
+// rest are ontology defaults, and one declared `delivery: 'direct'` is fetched by the browser from
+// the template the server sent (WC-2026-12-07-map-sources-delivery).
 describe(`COMPONENT_GEOLOCATION TILES GO THROUGH THE TILE PROXY`, function() {
 
 	this.timeout(20000);
@@ -2368,16 +2510,16 @@ describe(`COMPONENT_GEOLOCATION TILES GO THROUGH THE TILE PROXY`, function() {
 		]
 	})
 
-	/** Builds an instance on `geo_provider`, with the ontology defaults the server would send, and its map. */
+	/** Builds an instance with the ontology defaults the server would send, and its map (over the OSM base). */
 	// `tile_direct` is pinned (default: none — the proxy posture), never borrowed from the suite
 	// server's configured origin: which built-ins the browser loads itself is the server's call
 	// per installation (core/geo/tile_proxy/direct_tiles.ts), and each test names the one it is about
-	const build_mapped = async function(id_variant, geo_provider, entry, defaults=[{ id : 'regional', label : 'Regional base', type : 'xyz' }], tile_direct=[]) {
+	const build_mapped = async function(id_variant, entry, defaults=[{ id : 'regional', label : 'Regional base', type : 'xyz' }], tile_direct=[]) {
 
 		const instance = await build_empty_instance(id_variant)
 		instance.data.entries	= entry ? [entry] : []
 		instance.db_data		= JSON.parse(JSON.stringify(instance.data))
-		instance.context.features	= { ...(instance.context.features || {}), geo_provider : geo_provider, tile_direct : tile_direct }
+		instance.context.features	= { ...(instance.context.features || {}), tile_direct : tile_direct }
 		// what the server sends: id, label, type and what the page needs to draw the layer
 		// (attribution, an xyz source's zoom bounds, a wms source's crs) — never an address
 		instance.context.properties	= {
@@ -2430,13 +2572,13 @@ describe(`COMPONENT_GEOLOCATION TILES GO THROUGH THE TILE PROXY`, function() {
 
 
 
-	it(`the OSM base layer of every provider that has one comes from the proxy, not from openstreetmap.org`, async function() {
+	it(`the OSM base layer comes from the proxy, not from openstreetmap.org`, async function() {
 
-		for (const provider of ['OSM', 'VARIOUS', 'NUMISDATA']) {
+		{
+			const provider = 'base map'
 
-			const instance = await build_mapped('tiles_osm_' + provider, provider, null)
+			const instance = await build_mapped('tiles_osm_' + provider, null)
 
-			// the OSM layer: tile_layer for OSM, a base layer of the control for the others
 			const osm_layers = []
 			instance.map.eachLayer(layer => {
 				if (layer instanceof L.TileLayer) osm_layers.push(layer)
@@ -2463,9 +2605,10 @@ describe(`COMPONENT_GEOLOCATION TILES GO THROUGH THE TILE PROXY`, function() {
 
 	it(`an installation the server lists OSM as direct for: the browser loads OpenStreetMap itself — the registry template, its attribution, zoom 19 — and nothing else leaves the proxy`, async function() {
 
-		for (const provider of ['OSM', 'VARIOUS', 'NUMISDATA']) {
+		{
+			const provider = 'base map'
 
-			const instance = await build_mapped('tiles_direct_' + provider, provider, entry_with_sources(), undefined, ['osm'])
+			const instance = await build_mapped('tiles_direct_' + provider, entry_with_sources(), undefined, ['osm'])
 
 			const tile_layers = []
 			instance.map.eachLayer(layer => {
@@ -2490,6 +2633,55 @@ describe(`COMPONENT_GEOLOCATION TILES GO THROUGH THE TILE PROXY`, function() {
 
 			await teardown(instance)
 		}
+	});
+
+
+
+	it(`the map has ONE base layer, OpenStreetMap: no third-party provider is drawn by the core`, async function() {
+
+		const instance = await build_mapped('tiles_no_provider', null, [])
+		const layers = []
+		instance.map.eachLayer(layer => {
+			if (layer instanceof L.TileLayer) layers.push(layer)
+		})
+		assert.strictEqual(layers.length, 1, 'one base layer expected')
+		assert.strictEqual(layers[0], instance.tile_layer)
+		assert.strictEqual(tile_address(layers[0]).searchParams.get('builtin'), 'osm')
+		await teardown(instance)
+	});
+
+
+
+	it(`a DIRECT ontology default is drawn from the template the server sent; a relayed one still goes through the proxy`, async function() {
+
+		const defaults = [
+			{ id : 'regional', label : 'Regional base', type : 'xyz', delivery : 'relay' },
+			{ id : 'esri', label : 'Esri imagery', type : 'xyz', delivery : 'direct', url : 'https://direct.example.org/{z}/{y}/{x}', attribution : 'Tiles (c) Esri', max_zoom : 18 },
+			// a direct entry the page cannot use is not offered at all
+			{ id : 'plain_http', label : 'http', type : 'xyz', delivery : 'direct', url : 'http://direct.example.org/{z}/{x}/{y}' },
+			{ id : 'wms_direct', label : 'wms', type : 'wms', delivery : 'direct', url : 'https://direct.example.org/wms' },
+			{ id : 'no_url', label : 'no url', type : 'xyz', delivery : 'direct' }
+		]
+		const instance = await build_mapped('tiles_direct_default', null, defaults)
+
+		assert.deepEqual(Object.keys(instance.source_layers).sort(), ['default:esri', 'default:regional'])
+		const direct = instance.source_layers['default:esri'].layer
+		// the layer is not on the map yet (overlays start off), so Leaflet has no zoom to fill: fill the template it holds
+		assert.strictEqual(direct._url, 'https://direct.example.org/{z}/{y}/{x}', 'the template the server sent, unchanged')
+		assert.strictEqual(L.Util.template(direct._url, { x : 4, y : 2, z : 3 }), 'https://direct.example.org/3/2/4')
+		assert.strictEqual(direct.options.maxNativeZoom, 18)
+		assert.include(direct.options.attribution, 'Esri')
+		const relayed = instance.source_layers['default:regional'].layer
+		assert.strictEqual(tile_address(relayed).origin, window.location.origin)
+		assert.strictEqual(tile_address(relayed).searchParams.get('default_id'), 'regional')
+
+		// get_direct_tile_url hands out a template only for a direct DEFAULT over https
+		assert.strictEqual(instance.get_direct_tile_url({ kind : 'default', direct_url : 'https://a.example.org/{z}/{x}/{y}' }), 'https://a.example.org/{z}/{x}/{y}')
+		assert.isNull(instance.get_direct_tile_url({ kind : 'stored', direct_url : 'https://a.example.org/{z}/{x}/{y}' }))
+		assert.isNull(instance.get_direct_tile_url({ kind : 'default', direct_url : 'http://a.example.org/{z}/{x}/{y}' }))
+		assert.isNull(instance.get_direct_tile_url({ kind : 'default' }))
+
+		await teardown(instance)
 	});
 
 
@@ -2520,7 +2712,7 @@ describe(`COMPONENT_GEOLOCATION TILES GO THROUGH THE TILE PROXY`, function() {
 
 	it(`stored and default sources are offered as switchable overlays through the proxy — by id, never by address`, async function() {
 
-		const instance = await build_mapped('tiles_sources', 'OSM', entry_with_sources())
+		const instance = await build_mapped('tiles_sources', entry_with_sources())
 
 		assert.deepEqual(Object.keys(instance.source_layers).sort(), ['default:regional', 'stored:2', 'stored:3'], 'expected the numbered stored sources and the default — not the unsaved one')
 
@@ -2568,7 +2760,7 @@ describe(`COMPONENT_GEOLOCATION TILES GO THROUGH THE TILE PROXY`, function() {
 			{ id : 'bounded', label : 'Bounded base', type : 'xyz', attribution : 'Bounded <i>Org</i>', min_zoom : 4, max_zoom : 12 },
 			{ id : 'plain', label : 'Plain base', type : 'xyz' }
 		]
-		const instance = await build_mapped('tiles_default_params', 'OSM', null, defaults)
+		const instance = await build_mapped('tiles_default_params', null, defaults)
 
 		const bounded = instance.source_layers['default:bounded'].layer.options
 		assert.strictEqual(bounded.minZoom, 4, 'a default xyz source expected to ask for nothing below its first zoom')
@@ -2597,7 +2789,7 @@ describe(`COMPONENT_GEOLOCATION TILES GO THROUGH THE TILE PROXY`, function() {
 		const entry = entry_with_sources()
 		entry.sources[0].attribution = hostile
 		const defaults = [{ id : 'hostile', label : hostile, type : 'xyz', attribution : '' }]
-		const instance = await build_mapped('tiles_label_markup', 'VARIOUS', entry, defaults)
+		const instance = await build_mapped('tiles_label_markup', entry, defaults)
 		await tick()
 
 		const container = instance.layer_control.getContainer()
@@ -2657,7 +2849,7 @@ describe(`COMPONENT_GEOLOCATION TILES GO THROUGH THE TILE PROXY`, function() {
 
 	it(`a tile the proxy refused is asked for again, twice at most, and never once it has left the page`, async function() {
 
-		const instance = await build_mapped('tiles_retry', 'OSM', null)
+		const instance = await build_mapped('tiles_retry', null)
 		instance.tile_retry_delays = [5, 5]
 		const layer = instance.source_layers['default:regional'].layer
 
@@ -2693,7 +2885,7 @@ describe(`COMPONENT_GEOLOCATION TILES GO THROUGH THE TILE PROXY`, function() {
 
 	it(`a layer the proxy refuses FOR GOOD (external.disabled) is not retried; a provider's own address is never retried`, async function() {
 
-		const instance = await build_mapped('tiles_retry_final', 'OSM', null)
+		const instance = await build_mapped('tiles_retry_final', null)
 		instance.tile_retry_delays = [5, 5]
 		const layer = instance.source_layers['default:regional'].layer
 
@@ -2748,7 +2940,7 @@ describe(`COMPONENT_GEOLOCATION TILES GO THROUGH THE TILE PROXY`, function() {
 			{ id : 'geographic', label : 'Geographic', type : 'wms', attribution : 'WMS', crs : 'EPSG:4326' },
 			{ id : 'mercator', label : 'Mercator', type : 'wms', attribution : 'WMS', crs : 'EPSG:3857' }
 		]
-		const instance = await build_mapped('tiles_geographic', 'OSM', entry, defaults)
+		const instance = await build_mapped('tiles_geographic', entry, defaults)
 
 		for (const key of ['stored:2', 'stored:4', 'default:geographic']) {
 			assert.strictEqual(instance.source_layers[key].layer.options.minZoom, 8, key + ': a geographic-CRS tile is relayed from zoom 8 up')
@@ -2764,7 +2956,7 @@ describe(`COMPONENT_GEOLOCATION TILES GO THROUGH THE TILE PROXY`, function() {
 
 	it(`a source that starts at zoom 8 asks for NO tile at zoom 2 — not the tens of thousands that scaling its zoom-8 tiles down would`, async function() {
 
-		const instance = await build_mapped('tiles_min_zoom', 'OSM', entry_with_sources(), [
+		const instance = await build_mapped('tiles_min_zoom', entry_with_sources(), [
 			{ id : 'regional', label : 'Regional', type : 'xyz', attribution : '', min_zoom : 8, max_zoom : 14 }
 		])
 		instance.move_camera(20, 0, 2)
@@ -2798,7 +2990,7 @@ describe(`COMPONENT_GEOLOCATION TILES GO THROUGH THE TILE PROXY`, function() {
 
 		// the OSM provider rebuilds its base layer — which is not in the layer control — when the page theme changes.
 		// The control numbers the sources 1, 2, 3 … so a base left at Leaflet's default 1 covers the first of them
-		const instance = await build_mapped('tiles_stacking', 'OSM', entry_with_sources())
+		const instance = await build_mapped('tiles_stacking', entry_with_sources())
 		const first = instance.source_layers['stored:2'].layer
 		const second = instance.source_layers['stored:3'].layer
 		first.addTo(instance.map)
@@ -2824,24 +3016,17 @@ describe(`COMPONENT_GEOLOCATION TILES GO THROUGH THE TILE PROXY`, function() {
 
 		await teardown(instance)
 
-		// the bases in the control (VARIOUS, NUMISDATA) are numbered by the control before any source,
-		// so a base picked later — Leaflet's control keeps those numbers — is under every source too
-		const various = await build_mapped('tiles_stacking_base', 'VARIOUS', entry_with_sources())
-		const entries = various.layer_control._layers
-		const bases = entries.filter(item => !item.overlay).map(item => item.layer.options.zIndex)
-		const sources = entries.filter(item => item.overlay && item.layer.options.dedalo_source).map(item => item.layer.options.zIndex)
-		assert.isAbove(bases.length, 0, 'base maps expected in the control')
-		assert.isAbove(sources.length, 0, 'sources expected in the control')
-		assert.isAbove(Math.min(...sources), Math.max(...bases), 'every source expected numbered above every base map of the control')
-
-		await teardown(various)
+		// the control holds no base map of its own (the provider bases are gone): every entry is an overlay
+		const plain = await build_mapped('tiles_stacking_base', entry_with_sources())
+		assert.deepEqual(plain.layer_control._layers.filter(item => !item.overlay), [], 'no base map expected in the control')
+		await teardown(plain)
 	});
 
 
 
 	it(`a source overlay is not a drawing layer: it never becomes the active layer and 'full' never switches it on`, async function() {
 
-		const instance = await build_mapped('tiles_hazards', 'VARIOUS', entry_with_sources())
+		const instance = await build_mapped('tiles_hazards', entry_with_sources())
 		const source_layer = instance.source_layers['stored:2'].layer
 
 		instance.active_layer_id = 7
@@ -2865,7 +3050,7 @@ describe(`COMPONENT_GEOLOCATION TILES GO THROUGH THE TILE PROXY`, function() {
 
 		// the OSM provider builds no control with its base layer; the map's first drawing layer
 		// (loaded when the map is ready) used to call addOverlay on `false`
-		const instance = await build_mapped('tiles_control', 'OSM', null, [])
+		const instance = await build_mapped('tiles_control', null, [])
 		await tick()
 
 		assert.isOk(instance.layer_control, 'loading the first drawing layer expected to create the control it adds to')
@@ -2879,7 +3064,7 @@ describe(`COMPONENT_GEOLOCATION TILES GO THROUGH THE TILE PROXY`, function() {
 
 	it(`build_source_layers is idempotent: a second call replaces the layers, and a stored entry without sources offers only the defaults`, async function() {
 
-		const instance = await build_mapped('tiles_rebuild', 'VARIOUS', entry_with_sources())
+		const instance = await build_mapped('tiles_rebuild', entry_with_sources())
 		const first = instance.source_layers['stored:2'].layer
 
 		assert.deepEqual(instance.build_source_layers(0).sort(), ['default:regional', 'stored:2', 'stored:3'])
@@ -2899,7 +3084,7 @@ describe(`COMPONENT_GEOLOCATION TILES GO THROUGH THE TILE PROXY`, function() {
 
 	it(`destroy releases the source layers with the map`, async function() {
 
-		const instance = await build_mapped('tiles_destroy', 'OSM', entry_with_sources())
+		const instance = await build_mapped('tiles_destroy', entry_with_sources())
 		assert.isOk(Object.keys(instance.source_layers).length>0)
 
 		await instance.destroy(true)

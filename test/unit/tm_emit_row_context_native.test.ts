@@ -84,7 +84,7 @@ const DUP_TEXT_NOTE_ID = 935004;
 const LANG = 'lg-spa';
 const SELECT_TIPO = 'test91'; // component_select   → SELECT family
 const PORTAL_TIPO = 'test80'; // component_portal   → PORTAL family
-const SCALAR_TIPO = 'test52'; // component_input_text → scalar cell
+const SCALAR_TIPO = 'test167'; // component_input_text of test65 → scalar cell (a stored key: the save door refuses a foreign one, WC-2026-11-28-save-section-membership)
 const ADMIN: Principal = { userId: -1, isGlobalAdmin: true, isDeveloper: true };
 
 type Item = Record<string, unknown>;
@@ -543,17 +543,11 @@ describe('emitTmRow — the record-snapshot list surface', () => {
 		expect(typeof base.section_id).toBe('number');
 		expect(typeof base.parent_section_id).toBe('number');
 
-		// PINNED DEFECT (found by this gate, 2026-08-10, NOT fixed here — a fix is
-		// a wire change and needs its own decision): the dd578 user locator and the
-		// username subdatum emit section_id as a STRING. read_tm.ts:~627 and
-		// tm_record.ts:~262 both repealed the String() on the stated ground that
-		// "row.user_id is already an int column of matrix_time_machine" — but
-		// matrix_time_machine.user_id is `character varying`, so the raw column
-		// value is the string "-1". This VIOLATES the int-canonical contract those
-		// same comments cite. Pinned so the day it is fixed this line goes red and
-		// the ledger entry gets written; NOT dressed up as correct behaviour.
+		// The dd578 user locator — pinned here as a STRING defect since 2026-08-10
+		// (matrix_time_machine.user_id is varchar) — is int-canonical since RCX-189
+		// (tm_record.ts canonicalizes the address; WC-2026-11-30-tm-user-locator-int).
 		const user = itemOf(data, snapshotRowId, 'dd578');
-		expect(typeof (user.entries as Item[])[0]?.section_id).toBe('string');
+		expect(typeof (user.entries as Item[])[0]?.section_id).toBe('number');
 	});
 });
 
@@ -573,7 +567,7 @@ describe('emitTmRow — the per-component history surface', () => {
 			{ id: 1, lang: 'lg-nolan', value: `select [${SELECT_TIPO}]` },
 		]);
 		expect(itemOf(data, historyScalarRowId, 'dd577').entries).toEqual([
-			{ id: 1, lang: 'lg-nolan', value: `input_text [${SCALAR_TIPO}]` },
+			{ id: 1, lang: 'lg-nolan', value: `input text 9 [${SCALAR_TIPO}]` },
 		]);
 		// Cross-talk floor: a history row carries ONLY its own component's value.
 		expect(itemOf(data, historySelectRowId, SCALAR_TIPO).entries).toEqual([]);

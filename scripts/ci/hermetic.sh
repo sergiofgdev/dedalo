@@ -140,6 +140,16 @@ HERMETIC_TRIPWIRES=(
 	test/unit/relogin_identity_tripwire.test.ts
 	test/unit/pdf_extract_symmetry_tripwire.test.ts
 	test/unit/ssrf_one_guard_tripwire.test.ts
+	# Harvest transport override is test-only (2026-12-06): a source census + seam calls that
+	# write nothing. Verified DB-less (DB_PORT=59999): 6 pass / 0 fail.
+	test/unit/numisdata_acquisition_seam_scope_native.test.ts
+	# The harvest transport override is a test's AT RUN TIME (2026-12-06, OUTBOUND_SPEC §3): the
+	# door's arming refusal driven against spies, no socket. Verified DB-less (DB_PORT=59999):
+	# 13 pass / 0 fail.
+	test/unit/harvest_transport_arming_native.test.ts
+	# History-door lane-law census (2026-12-06): a source census, no DB. Verified DB-less
+	# (DB_PORT=59999): 2 pass / 0 fail.
+	test/unit/history_lane_law_census_tripwire.test.ts
 	test/unit/lint_scope_tripwire.test.ts
 	test/unit/lint_scope_local_only_untracked_tripwire.test.ts
 	test/unit/compose_invocation_tripwire.test.ts
@@ -230,6 +240,7 @@ HERMETIC_TRIPWIRES=(
 	# --- static-scan tier, same change: DB-less and previously ungated ---
 	test/unit/config_census_tripwire.test.ts
 	test/unit/config_docs_tripwire.test.ts
+	test/unit/production_doc_defaults_tripwire.test.ts
 	test/unit/labels_tripwire.test.ts
 	test/unit/tool_header_contract_tripwire.test.ts
 	test/unit/tool_phone_tripwire.test.ts
@@ -530,6 +541,10 @@ HERMETIC_TRIPWIRES=(
 	test/unit/install_host_resume_drill.test.ts
 	test/unit/install_host_render_tripwire.test.ts
 	test/unit/install_host_privilege_tripwire.test.ts
+	# --- 2026-11-28 (RCD-04, the --refresh-units verb). DB-free (re-verified with DB_HOST=127.0.0.1
+	#     DB_PORT=59999 DB_NAME=ci_hermetic_no_db): the same scratch seam + recording runner.
+	test/unit/operator_sudo_commands_tripwire.test.ts
+	test/unit/refresh_units_verb_native.test.ts
 	test/unit/install_host_selinux_native.test.ts
 	test/unit/install_host_identity_native.test.ts
 	test/unit/install_stack_steps_native.test.ts
@@ -614,6 +629,28 @@ HERMETIC_TRIPWIRES=(
 	#     tools/ plus planted strings (verified with DB_HOST=127.0.0.1 DB_PORT=59999:
 	#     8 pass / 0 fail).
 	test/unit/request_lang_law_tripwire.test.ts
+	# --- 2026-11-30 (RCX-032 review, mcp_stdio sole setter). DB-free: a parsed-program scan
+	#     of the write-path corpus (non-test .ts under src/, tools/, scripts/) plus planted
+	#     sources (verified with DB_HOST=127.0.0.1 DB_PORT=59999: 2 pass / 0 fail).
+	test/unit/mcp_stdio_surface_tripwire.test.ts
+	# W8 review2 #1 (2026-11-30): docs==code set tripwires, DB-free (DB_PORT=59999: 2 pass).
+	test/unit/no_login_actions_doc_tripwire.test.ts
+	test/unit/retired_keys_doc_tripwire.test.ts
+	# W5 review 4 #3 (2026-11-30): write-door classifier census, DB-free — a parsed-program
+	#     scan of the write-path corpus plus planted sources (DB_PORT=59999: 5 pass / 0 fail).
+	test/unit/record_door_classifier_census_native.test.ts
+	# W3 (2026-12-05, RC deep G2 class): the static ReDoS lint — every regex literal in
+	#     src/ and tools/*/server/ through the pinned recheck automaton checker, DB-free
+	#     (DB_PORT=59999: 4 pass / 0 fail). Also in the serial lane (its own worker pool).
+	test/unit/redos_lint_tripwire.test.ts
+	# W2 / G1b (2026-12-06): the record-scope door census — derived from the
+	#     dispatch registry, reads gate files only; DB-free (DB_PORT=59999:
+	#     7 pass / 0 fail).
+	test/unit/record_scope_doors_tripwire.test.ts
+	# W11 / RCX-079 — explicit-id create census + the large-raise confirmation's
+	# provenance: a source scan over the shared write-path lister, no DB. Verified
+	# DB-less (DB_PORT=59999).
+	test/unit/explicit_id_headroom_census_tripwire.test.ts
 )
 
 # THE SERIAL LANE — tripwires that cannot share the machine with another test file, run
@@ -622,15 +659,14 @@ HERMETIC_TRIPWIRES=(
 # file here is a scheduling decision with a reason, never a way to quieten a flake: fix
 # the file to stop sharing, then delete its line.
 HERMETIC_SERIAL_LANE=(
-	# Plants zz_lint_scope_probe.ts INSIDE every MUST_BE_LINTED repo dir and lints it:
-	# biome's scope is path-based, and its stdin mode neither names the rule nor honours
-	# the excludes (measured 2026-10-21), so the probe must exist on disk. A tree-walking
-	# gate in a sibling worker read it mid-delete (ENOENT, the first --parallel run).
-	test/unit/lint_scope_tripwire.test.ts
 	# Flips the server_state maintenance flag (one file under the private dir that
 	# every worker's maintenance gate reads) to prove the destructive doors refuse
 	# outside maintenance: a sibling worker would see the install closed mid-run.
 	test/unit/update_door_precondition_class_tripwire.test.ts
+	# Runs its own worker pool (up to 8 recheck workers): beside a parallel batch it only
+	# runs SLOWER — a check that runs out of its 12 s budget is re-checked alone with no
+	# budget, so the verdict cannot change — but it would slow its neighbours down.
+	test/unit/redos_lint_tripwire.test.ts
 )
 
 echo "== hermetic: bun install (frozen lockfile)"

@@ -14,7 +14,10 @@
  *   4. idempotency: a stamped request executes ONCE, its twins replay its
  *      answer (CLI-01 / P0-10, WC-2026-08-28-idempotency-key — the gate block
  *      below carries the whole design, its residual window included);
- *   5. handler runs with an explicit RequestContext (no globals).
+ *   5. handler runs with an explicit RequestContext (no globals); its `ok:true`
+ *      answer then carries the request's staged machine-name config notices
+ *      (withStagedConfigNotices — the ONE generic drain, every action; a
+ *      failure envelope carries none, ERRORS_SPEC §3).
  *
  * WS-C S2-25: this file is REGISTRY ASSEMBLY + GATES + ENVELOPE only. The
  * per-class handler bodies live in api/handlers/<class>.ts (statically
@@ -37,8 +40,20 @@ import type { Rqo } from '../concepts/rqo.ts';
 import { toErrorEnvelope } from '../errors/convert.ts';
 import { DedaloError } from '../errors/dedalo_error.ts';
 import { logError } from '../errors/log.ts';
+import {
+	drainStagedConfigNotices,
+	newStagedConfigCollector,
+} from '../section_record/staged_config_notices.ts';
 import { resolvePrincipal } from '../security/permissions.ts';
-import { refusedUnderMaintenance } from '../security/session_gate.ts';
+import { RECORD_SCOPE_POSTURE } from '../security/record_scope_doors.ts';
+import type { StagedConfigCollector } from '../security/request_context.ts';
+import {
+	assertDoorAnswerScoped,
+	newRecordScopeLedger,
+	type RecordScopeLedger,
+	scopeGuardArmed,
+} from '../security/scope_ledger.ts';
+import { maintenanceModeHeld, refusedUnderMaintenance } from '../security/session_gate.ts';
 import { verifyCsrf } from '../security/session_store.ts';
 import { logApiAccess } from './access_log.ts';
 import type { ActionHandler, ApiRequestContext } from './handler_context.ts';
@@ -92,6 +107,38 @@ export const NO_LOGIN_ACTIONS: ReadonlySet<string> = new Set([
 	// manifest, fail-closed on IS_A_CODE_SERVER + a configured CODE_SERVERS code.
 	'dd_utils_api:get_code_update_info',
 ]);
+
+/**
+ * THE CALLER'S OWN LOGIN, under maintenance (RC deep RCX-292). Gate 2b refuses
+ * every non-root session while maintenance is on — and a browser still holding
+ * one could then neither log in as root (login answered auth.maintenance) nor
+ * log out (quit too): a relogin loop until the idle TTL. These actions touch
+ * only the caller's own login or session, so 2b lets them through: login
+ * decides maintenance itself (auth.ts — every non-root login refused before the
+ * verify), quit ends the caller's own session, and the login panel's context
+ * and language selector render the form. Everything else stays refused.
+ */
+export const MAINTENANCE_OWN_SESSION_ACTIONS: ReadonlySet<string> = new Set([
+	'dd_utils_api:login',
+	'dd_utils_api:quit',
+	'dd_utils_api:get_login_context',
+	'dd_utils_api:change_lang',
+]);
+
+/**
+ * May an ANONYMOUS caller run `actionKey` while maintenance is on (RC deep
+ * RCX-290)? DERIVED, fail closed: a pre-auth action that is not declared
+ * idempotent in {@link ACTION_IDEMPOTENCY} is a write (the password-reset doors
+ * rewrite dd133 and mint codes) and is held, unless it is the caller's own
+ * login ({@link MAINTENANCE_OWN_SESSION_ACTIONS}). A new pre-auth write is held
+ * until someone says otherwise.
+ */
+export function anonymousOpenUnderMaintenance(actionKey: string): boolean {
+	return (
+		MAINTENANCE_OWN_SESSION_ACTIONS.has(actionKey) ||
+		ACTION_IDEMPOTENCY.get(actionKey) === 'idempotent'
+	);
+}
 
 /**
  * Actions exempt from CSRF (PHP CSRF_EXEMPT_ACTIONS, trimmed to implemented).
@@ -521,7 +568,9 @@ export const ACTION_IDEMPOTENCY: ReadonlyMap<string, ActionIdempotency> = new Ma
 	// ── dd_identify_api ────────────────────────────────────────────────────
 	['dd_identify_api:identify_by_image', 'mutating'],
 	['dd_identify_api:find_matches', 'idempotent'],
-	['dd_identify_api:get_proposals', 'idempotent'],
+	// RCX-163: source 'all' runs AND charges a vision-model call and sends the
+	// photograph off the host — a resend must replay the answer, never re-run it.
+	['dd_identify_api:get_proposals', 'mutating'],
 	['dd_identify_api:resolve_type_link', 'idempotent'],
 	// ── dd_external_api ────────────────────────────────────────────────────
 	['dd_external_api:search', 'idempotent'],
@@ -622,6 +671,25 @@ interface LedgerEntry {
  * can never answer another's request. Cleared wholesale only by the test seam.
  */
 const idempotencyLedger = new Map<string, LedgerEntry>();
+
+/**
+ * THE LEDGER'S GENERATION (RCX-035): one opaque id per process life, i.e. per
+ * ledger. Sent beside `csrf_token` on every KEYED authenticated answer
+ * (`ledger_generation`, executeRqo), carried back by every client RESEND
+ * (`idempotency_generation`). A resend naming another generation for a key this
+ * ledger does NOT hold may already have run in a dead process: withIdempotency
+ * refuses it (`idempotency.replay_unavailable`, refuseReplayFromAnotherLedger);
+ * a held key is answered whatever generation it names. The client-side law
+ * (snapshot at send, attempt 1 unstamped, null = unfenced) is the WC's:
+ * WC-2026-12-06-client-unknown-outcome-replay. Module-level by necessity: it IS the process identity, the
+ * same lifetime as the ledger it names; no request identity rides in it.
+ */
+const LEDGER_GENERATION: string = crypto.randomUUID();
+
+/** TEST SEAM (client_unknown_outcome_save): the generation this process answers with. */
+export function ledgerGenerationForTests(): string {
+	return LEDGER_GENERATION;
+}
 
 /** Running total of stored answer sizes — the second half of the memory bound. */
 let idempotencyLedgerBytes = 0;
@@ -790,7 +858,12 @@ function sweepIdempotencyLedger(now: number): void {
  * be serialized: a lawful request is never failed by this gate's own bookkeeping.
  */
 function requestFingerprint(rqo: Rqo): string | null {
-	const { idempotency_key: _key, csrf_token: _token, ...rest } = rqo;
+	const {
+		idempotency_key: _key,
+		idempotency_generation: _generation,
+		csrf_token: _token,
+		...rest
+	} = rqo;
 	try {
 		return new Bun.CryptoHasher('sha256').update(JSON.stringify(rest)).digest('hex');
 	} catch {
@@ -1038,6 +1111,26 @@ async function ledgerAdmission(
 }
 
 /**
+ * A RESEND fenced to another ledger generation (RCX-035), for a key THIS ledger
+ * does not hold: the process that may have run the original is gone, and with it
+ * the entry that would answer this key — executing it here could write a second
+ * time. Refused, never run. An absent generation (a call's first attempt, or a
+ * page that had seen no keyed answer yet — documented as unfenced) is not a
+ * resend claim and passes. The refusal carries no `details` on the wire (the
+ * registry declares none); `coordinates` name it in the log.
+ */
+function refuseReplayFromAnotherLedger(rqo: Rqo, actionKey: string): void {
+	const generation = rqo.idempotency_generation;
+	if (generation === undefined || generation === LEDGER_GENERATION) return;
+	throw new DedaloError('idempotency.replay_unavailable', {
+		message:
+			`The resend of '${actionKey}' was issued for a server process that has since restarted; ` +
+			'its outcome cannot be known here, so it was refused rather than executed again.',
+		coordinates: { action: actionKey, reason: 'ledger_restarted' },
+	});
+}
+
+/**
  * Gate 4 itself: run once under this key, or answer with what the once produced.
  *
  * A READ-ONLY TOOL ACTION IS NOT LEDGERED (`tool_request` only). Its resend is
@@ -1077,6 +1170,10 @@ async function withIdempotency(
 		}
 		dropLedgerEntry(ledgerKey, existing);
 	}
+	// No entry here: a RESEND fenced to another ledger generation may already have
+	// run there — refused, never led (RCX-035). A key this ledger DOES hold was
+	// answered above whatever generation the resend names.
+	refuseReplayFromAnotherLedger(rqo, actionKey);
 	return runIdempotentLeader(ledgerKey, principalKey, fingerprint, context.requestId, run);
 }
 
@@ -1107,7 +1204,19 @@ async function executeRqo(rqo: Rqo, context: ApiRequestContext): Promise<ApiResu
 		result.body.csrf_token = context.session.csrfToken;
 		result.body.session_user_id = context.session.userId;
 	}
+	stampLedgerGeneration(result, rqo, context);
 	return result;
+}
+
+/**
+ * RCX-035: a KEYED authenticated answer (success AND failure) names the ledger
+ * generation that holds (or would hold) its key, so the client's resends can be
+ * fenced to it. Unkeyed calls (every read) and anonymous ones are left as they were.
+ */
+function stampLedgerGeneration(result: ApiResult, rqo: Rqo, context: ApiRequestContext): void {
+	if (context.session !== null && typeof rqo.idempotency_key === 'string') {
+		(result.body as unknown as Record<string, unknown>).ledger_generation = LEDGER_GENERATION;
+	}
 }
 
 /**
@@ -1176,7 +1285,10 @@ function unknownAction(action: unknown): DedaloError {
  * the exact corruption window this closes. Re-checked per request; refuses
  * every non-superuser session with `auth.maintenance` (401 — the
  * unauthenticated status, so the client's relogin policy keys on BOTH codes)
- * so only root — who enables and lifts maintenance — traverses.
+ * so only root — who enables and lifts maintenance — traverses. Two carve-outs
+ * (RCX-290 / RCX-292): a session may still run its OWN login/logout
+ * (MAINTENANCE_OWN_SESSION_ACTIONS), and an anonymous pre-auth WRITE (the
+ * password-reset doors) is held too (anonymousOpenUnderMaintenance).
  * `session.userId` is the user's section_id (-1 === SUPERUSER_ID for root),
  * the same identity the login gate keys on; getServerState() reads
  * ts_state.json uncached, so the flag is live the instant root sets it.
@@ -1195,9 +1307,14 @@ async function runAuthGates(
 ): Promise<void> {
 	if (context.session === null) {
 		if (!NO_LOGIN_ACTIONS.has(actionKey)) throw new DedaloError('auth.not_logged');
+		if (maintenanceModeHeld() && !anonymousOpenUnderMaintenance(actionKey)) {
+			throw new DedaloError('auth.maintenance');
+		}
 		return;
 	}
-	await refuseUnderMaintenance(context.session.userId);
+	if (!MAINTENANCE_OWN_SESSION_ACTIONS.has(actionKey)) {
+		await refuseUnderMaintenance(context.session.userId);
+	}
 	if (!CSRF_EXEMPT_ACTIONS.has(actionKey) && !verifyCsrf(context.session, context.csrfCandidate)) {
 		// ONE diagnostic line, in the LOG only (the wire body is unchanged — envelope
 		// keys are contract). `auth.csrf_failed` alone cannot be acted on: a token that
@@ -1266,12 +1383,18 @@ async function runHandlerScoped(
 ): Promise<ApiResult> {
 	const { runWithRequestContext } = await import('../security/request_context.ts');
 	const { runWithRequestLangs, seedRequestLangs } = await import('../resolve/request_lang.ts');
-	return runWithRequestContext(
+	const recordScope = newRecordScopeLedger();
+	// The staged machine-name config collector — EAGER, one per request, so every
+	// derived context below shares it (request_context.ts `stagedConfig`).
+	const stagedConfig = newStagedConfigCollector();
+	const handled = await runWithRequestContext(
 		{
 			principal: context.principal,
 			session: context.session,
 			requestId: context.requestId,
 			clientIp: context.clientIp,
+			recordScope,
+			stagedConfig,
 		},
 		() =>
 			runWithRequestLangs(
@@ -1283,6 +1406,64 @@ async function runHandlerScoped(
 				() => handler(rqo, context),
 			),
 	);
+	judgeRecordScope(rqo, context, recordScope, handled);
+	return withStagedConfigNotices(handled, stagedConfig);
+}
+
+/**
+ * THE GENERIC STAGED-CONFIG DRAIN (staged machine-name config plan P2;
+ * section_record/staged_config_notices.ts): every `ok:true` envelope of every
+ * action carries an `ontology.machine_name_staged` notice per ontology record
+ * whose committed write left its machine-name configuration incomplete (still
+ * incomplete when recomputed after the handler) — the save handler, delete /
+ * delete_data, a portal delete_locator, a tool, MCP, an import alike, with no
+ * per-handler wiring. Appended after the handler's own notices.
+ *
+ * A FAILURE envelope is returned untouched and the collector is NOT drained:
+ * ERRORS_SPEC §3 gives `notices` to the success shape only (the failure shape is
+ * `error`, and `notices` is a reserved key no extension may add). A staged
+ * write that COMMITTED before the action failed is therefore counted + logged
+ * at its commit (staged_config_notices.ts §2), never noticed — the stated limit
+ * (WC-2026-11-04-ontology-machine-names addendum 2026-12-07). A stream (no
+ * serialized body) is returned untouched too.
+ */
+async function withStagedConfigNotices(
+	result: ApiResult,
+	stagedConfig: StagedConfigCollector,
+): Promise<ApiResult> {
+	if (result.stream !== undefined || result.body.ok !== true) return result;
+	const notices = await drainStagedConfigNotices(stagedConfig);
+	if (notices.length === 0) return result;
+	const body = result.body;
+	return { ...result, body: { ...body, notices: [...(body.notices ?? []), ...notices] } };
+}
+
+/**
+ * THE DOOR CHECK of the record-scope ledger (security/scope_ledger.ts; armed in
+ * a test process / dev server, inert in production): an `ok` answer from a door
+ * classified `scoped` (security/record_scope_doors.ts) must have consulted the
+ * one record-scope predicate, and one from an `admin_only` door must have gone
+ * to a global admin. Judged against the principal the handler ran as.
+ */
+function judgeRecordScope(
+	rqo: Rqo,
+	context: ApiRequestContext,
+	recordScope: RecordScopeLedger,
+	result: ApiResult,
+): void {
+	if (!judgedAnswer(context, result)) return;
+	const door = `${rqo.dd_api ?? 'dd_core_api'}:${rqo.action}`;
+	const posture = RECORD_SCOPE_POSTURE.get(door);
+	if (posture === undefined) return;
+	assertDoorAnswerScoped(door, posture.records, recordScope);
+}
+
+/** Armed, a scoped principal (no global admin), and an `ok` answer: the answers the door check judges. */
+function judgedAnswer(context: ApiRequestContext, result: ApiResult): boolean {
+	if (!scopeGuardArmed()) return false;
+	const principal = context.principal;
+	if (principal === undefined || principal.isGlobalAdmin) return false;
+	return (result.body as { ok?: unknown } | undefined)?.ok === true;
 }
 
 /**

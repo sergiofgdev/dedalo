@@ -933,6 +933,8 @@ This parameter defines the type of the image file used to create the posterframe
 
 The posterframe is the image that will show before load the audiovisual files and identify it. This parameter define the type of this image. By default Dédalo use jpg standard to create the posterframe.
 
+Allowed values: `jpg`, `jpeg`, `png`, `webp` (case-insensitive) — raster images a browser shows as an inert picture, never a document. Any other value stops the server at start, naming this key.
+
 ```bash
 DEDALO_AV_POSTERFRAME_EXTENSION="jpg"
 ```
@@ -1086,22 +1088,6 @@ DEDALO_GEO_DEFAULT_ZOOM="2"
 ```
 
 *Default: 2*
-
----
-
-### Georeferencing variables
-
-DEDALO_GEO_PROVIDER `string`
-
-This parameter defines the tile maps provider to be used.
-
-The param can be change the provider to specific configurations, for ex, if you want to use the ancient roman map and the actual OSM map you can use the "NUMISDATA" provider that include both maps. values supported: OSM | ARCGIS | GOOGLE | VARIOUS | ARCGIS | NUMISDATA
-
-```bash
-DEDALO_GEO_PROVIDER="VARIOUS"
-```
-
-*Default: VARIOUS*
 
 ---
 
@@ -2098,7 +2084,7 @@ The limit is enforced at three points, and it is a ceiling on the FILE, not on o
 
 A transfer refused for size is QUARANTINED, never deleted: the parts already received stay on disk under a rejection marker, and are released by cancelling the upload or by the ordinary 24 h sweep of staged files.
 
-By default the limit is 2 GB (`2147483648`). Raise it for collections of long, high-resolution video — and remember that the web server in front of Dédalo has a limit of its own (`client_max_body_size` in nginx, `LimitRequestBody` in Apache) which must be at least as large, or the upload dies before it reaches the engine. Splitting the file into chunks (DEDALO_UPLOAD_SERVICE_CHUNK_FILES) is what keeps a single request small; it does not raise this ceiling.
+By default the limit is 2 GB (`2147483648`). Raise it for collections of long, high-resolution video. The web server in front of Dédalo limits each upload REQUEST, not the file: the client sends a file in chunks (DEDALO_UPLOAD_SERVICE_CHUNK_FILES), and the shipped sites allow one chunk up to `SERVER_MAX_BODY_BYTES` plus headroom. Chunking is what keeps a single request small; it does not raise this ceiling.
 
 ```bash
 DEDALO_UPLOAD_MAX_SIZE_BYTES=2147483648
@@ -2912,15 +2898,95 @@ always uploads large files in chunks, so a single request only ever has to carry
 The per-file limit is `DEDALO_UPLOAD_MAX_SIZE_BYTES`, and the chunk size is
 `DEDALO_UPLOAD_SERVICE_CHUNK_FILES`.
 
-Raise it only if a legitimate single request genuinely needs more, and remember the web
-server has its own limit — in nginx, `client_max_body_size` — which will reject the request
-first if it is lower.
+Raise it only if a legitimate single request genuinely needs more. The web server has its own
+limit on an upload request, which refuses it first if it is lower. The production installer writes the web server's limit
+from the value in this instance's `private/.env` when it plans the install (its Review), so an
+install over an instance that already sets it follows it. On a production instance, a value
+raised AFTER the install has ONE path: run the installer's `--refresh-units` as root, which
+re-renders the site, the server drop-in's `DEDALO_PROXY_BODY_LIMITS` and the install record
+together from this `private/.env`, then restart the instance. A `deploy/` file or the Docker
+stack's nginx site carries the default: the Maintenance **Check config** card then reports the
+mismatch (`DEDALO_PROXY_BODY_LIMITS`) and names the web server limit to set — the new value
+plus headroom (an eighth, at least 1 MiB, rounded up to whole MiB).
 
 ```bash
 SERVER_MAX_BODY_BYTES=268435456
 ```
 
 *Default: 268435456*
+
+---
+
+### Defining the maximum API body size for a caller without a session
+
+SERVER_MAX_JSON_BODY_ANON_BYTES `int`
+
+The ceiling, in bytes, on the JSON body of an API request sent WITHOUT a live
+session (the login form, the language picker, anything a visitor can reach). It is checked
+before the body is read into memory and before it is parsed, so a large anonymous body costs
+the server nothing: it is refused with `request.body_too_large`.
+
+Default `65536` (64 KiB): a login carries a user name and a password, nothing more.
+Lower it if you like; there is no legitimate reason to raise it.
+
+```bash
+SERVER_MAX_JSON_BODY_ANON_BYTES=65536
+```
+
+*Default: 65536*
+
+---
+
+### Defining the maximum API body size for a logged-in user
+
+SERVER_MAX_JSON_BODY_AUTH_BYTES `int`
+
+The ceiling, in bytes, on the JSON body of an API request sent WITH a live session.
+It is checked before the body is read into memory and before it is parsed; a larger body is
+refused with `request.body_too_large`. Media uploads do not count against it: they travel
+as multipart chunks, bounded by `SERVER_MAX_BODY_BYTES`.
+
+Default `8388608` (8 MiB), far above any record save the client sends. Raise it only if a
+legitimate save of one record genuinely needs more. The web server allows this value plus
+headroom (9 MiB with the default) on every request that is not an upload, and refuses anything
+larger before the engine sees it. The production installer writes the web server's limit
+from the value in this instance's `private/.env` when it plans the install (its Review), so an
+install over an instance that already sets it follows it. On a production instance, a value
+raised AFTER the install has ONE path: run the installer's `--refresh-units` as root, which
+re-renders the site, the server drop-in's `DEDALO_PROXY_BODY_LIMITS` and the install record
+together from this `private/.env`, then restart the instance. A `deploy/` file or the Docker
+stack's nginx site carries the default: the Maintenance **Check config** card then reports the
+mismatch (`DEDALO_PROXY_BODY_LIMITS`) and names the web server limit to set — the new value
+plus headroom (an eighth, at least 1 MiB, rounded up to whole MiB).
+
+```bash
+SERVER_MAX_JSON_BODY_AUTH_BYTES=8388608
+```
+
+*Default: 8388608*
+
+---
+
+### Defining how long an API request may take to send its body
+
+SERVER_JSON_BODY_READ_TIMEOUT_MS `int`
+
+The most time, in milliseconds, the server waits for the WHOLE JSON body of an API
+request to arrive. A body still arriving after it is refused with `request.body_timeout`.
+The server's idle timeout does not cover this: it restarts with every byte, so a client sending
+one byte at a time could otherwise hold a connection open indefinitely. Media uploads do not
+count against it: they travel as multipart chunks on their own path.
+
+Default `120000` (2 minutes): the largest body a logged-in user may send
+(`SERVER_MAX_JSON_BODY_AUTH_BYTES`, 8 MiB) arrives well within it on any working link.
+Raise it only for installations reached over very slow connections; values are kept between
+`1000` and `3600000` (one hour).
+
+```bash
+SERVER_JSON_BODY_READ_TIMEOUT_MS=120000
+```
+
+*Default: 120000*
 
 ---
 
@@ -3346,6 +3412,12 @@ outside the served tree for security. Defaults to `<install>/../backups/code`.
 This is distinct from `DEDALO_BACKUP_DIR`, which sets the directory for database
 backups (see [Database connection](config_db.md)).
 
+**On an instance the installer set up, leave it unset.** That instance's rollback and
+watchdog units are pinned to `<install>/../backups/code` and never read this file. A
+code update whose root is anywhere else is refused, because no supervisor would find
+its restore point. To keep code backups on other storage, mount that storage at the
+pinned directory instead.
+
 ```bash
 DEDALO_BACKUP_PATH="/srv/dedalo/backups/code"
 ```
@@ -3649,6 +3721,68 @@ DEDALO_EXPORT_JOBS_PER_USER=2
 ```
 
 *Default: 2*
+
+---
+
+### Defining the largest export output of one record
+
+DEDALO_EXPORT_RECORD_MAX_CHARS `int`
+
+This parameter defines the most characters the export output of ONE record may hold: all the
+rows a record spreads over in a table export, or one cell of a value export that repeats each
+term's parent chain. The output of a record is built in memory before it is written, so without a
+limit two long values of one record could multiply into gigabytes (a record-level text repeated on
+every row of a long list, or a parent chain repeated for every piece of a long term).
+
+An export that reaches a record over the limit stops with a message naming the record and the
+limit; nothing past it is written. 32 Mi characters (about 64 MB of memory) by default; at least
+1 Mi. Raise it only when a legitimate record needs more, and size the server's memory for it.
+
+```bash
+DEDALO_EXPORT_RECORD_MAX_CHARS=33554432
+```
+
+*Default: 33554432*
+
+---
+
+### Defining the largest media list a publication host may send
+
+DEDALO_PUBLICATION_MEDIA_MANIFEST_MAX_ENTRIES `int`
+
+This parameter defines how many files (and irregular entries) the media list of a publication
+host in copy mode may hold. Dédalo reads that list, page by page, to plan which files to copy and to
+verify what the host holds; it is kept in the memory of the work server while a copy is planned. A
+host that keeps sending pages past the limit — a damaged or compromised publication machine — stops
+the copy with an error naming the host, instead of filling the work server's memory.
+
+Two million by default; at least ten thousand. Raise it only for a media tree that really holds more
+files, and size the server's memory for it (about 300 bytes per file).
+
+```bash
+DEDALO_PUBLICATION_MEDIA_MANIFEST_MAX_ENTRIES=2000000
+```
+
+*Default: 2000000*
+
+---
+
+### Defining the largest media list a publication host may send, in characters
+
+DEDALO_PUBLICATION_MEDIA_MANIFEST_MAX_CHARS `int`
+
+This parameter defines how many characters of file names and checksums the media list of a
+publication host in copy mode may hold in all, across its pages. It is the second limit beside
+DEDALO_PUBLICATION_MEDIA_MANIFEST_MAX_ENTRIES: a list within the file count but of very long names
+stops here, with the same error naming the host.
+
+512 Mi characters by default; at least 16 Mi.
+
+```bash
+DEDALO_PUBLICATION_MEDIA_MANIFEST_MAX_CHARS=536870912
+```
+
+*Default: 536870912*
 
 ---
 
@@ -3987,9 +4121,12 @@ DEDALO_DIFFUSION_LEDGER_RETENTION_DAYS=365
 DEDALO_RETENTION_SCHEDULER_ENABLED `bool`
 
 Whether **this** server applies the configured retention windows by itself, once
-after boot and then daily. With every window at its default (`0` = keep everything) it has
-nothing to do, so leaving it on costs nothing and means that the day an operator sets a
-window, it takes effect.
+after boot and then daily, so the day an operator sets a window, it takes effect. It is
+**not** idle at defaults: `error_reports` are deleted after 90 days and beyond 100000
+rows (`DEDALO_ERROR_REPORT_RETENTION_DAYS`), terminal publication jobs
+(`diffusion_jobs`) after 7 days, and expired sessions, login buckets and password
+resets (`session_store`) after a day. The activity log and the publication ledger are
+kept for ever until you set their window.
 
 Set it to `false` on an instance that shares a database with the live installation — a
 maintenance or smoke-test copy — where a scheduled delete would act on data it does not own.
@@ -4276,6 +4413,42 @@ DEDALO_AGENT_MAX_TOKENS=16000
 
 ---
 
+### Limiting the assistant tool calls per step
+
+DEDALO_AGENT_MAX_TOOL_CALLS_PER_TURN `int`
+
+The most tool calls the assistant runs in one step of a conversation. A model may ask for
+many searches or record reads at once; each one is a query against the database (a semantic
+search is hundreds), so an unbounded request lets one conversation hold the whole server.
+Calls past this number are not run: the model is told to ask for fewer.
+
+16 covers a model that compares a handful of records or searches a few terms side by side.
+The value is kept between 1 and 32 whatever is written here.
+
+```bash
+DEDALO_AGENT_MAX_TOOL_CALLS_PER_TURN=16
+```
+
+*Default: 16*
+
+---
+
+### Limiting the assistant tool calls run at once
+
+DEDALO_AGENT_TOOL_CONCURRENCY `int`
+
+How many of the tool calls of one assistant step run at the same time; the others wait for
+a free slot. It keeps one conversation from taking every database connection while other
+people work. 4 is a fraction of the default connection pool. The value is kept between 1 and 8.
+
+```bash
+DEDALO_AGENT_TOOL_CONCURRENCY=4
+```
+
+*Default: 4*
+
+---
+
 ### Defining the assistant model catalog
 
 DEDALO_AGENT_MODELS `array of objects (JSON)`
@@ -4334,7 +4507,17 @@ DEDALO_AGENT_WRITE_SECTIONS `string[]`
 A comma-separated list of section `tipo`s the assistant's change plans may touch. It
 narrows write mode to the part of the repository you are willing to let a model propose edits
 in — a cataloguing section, say, and nothing else. A plan naming any other section is refused
-before it reaches the database.
+before it reaches the database. The list also bounds three kinds of record a write reaches
+WITHOUT naming it: the child records a children field saves through, the frame records a
+duplicate re-creates or a `delete_target` dataframe slot empties, and the records whose links
+to a deleted record are stripped. Deleting a hierarchy or ontology registry record uninstalls
+its TLD, so it needs the ontology registry and the TLD's node section (`<tld>0`) listed too. If
+one of those lives in a section outside the list, the whole write is refused and nothing is
+changed. Two things stay outside that bound: derived
+values an observer field mirrors into records of other sections, and a `delete_target` frame
+record's OWN `delete_target` frames, emptied after the write commits — one of those in an
+unlisted section is left in place and logged as an orphan, and the write itself still
+succeeds.
 
 Read the default carefully. **UNSET means no narrowing at all** — with
 `DEDALO_AGENT_ALLOW_WRITE=true` and this key absent, a confirmed plan may write to any
@@ -4384,9 +4567,13 @@ path**. Unset by default, and unset means the whole path-based branch is disable
 call that names a file path is refused, and media can only be uploaded as inline data.
 
 Point it at a dedicated staging directory (an ingest drop-box), never at a home directory or
-the media store itself. Every requested path is resolved to its real location and must land
-inside this directory — a `..` traversal or a symbolic link that points outside is refused,
-not followed.
+the media store itself. A requested path must be written UNDER THIS SETTING'S OWN SPELLING: it
+is compared as text first, so a path through another name for the same directory (a symbolic
+link to it, `/private/tmp` for `/tmp` on macOS) is refused. Only then is it resolved to its
+real location, which must also land inside this directory — a `..` traversal or a symbolic
+link that points outside is refused, not followed. The path must be absolute (a relative one
+is refused as such, before any lookup); every refusal of an absolute path is the same "not a
+readable file" answer, whether or not the file exists.
 
 ```bash
 DEDALO_MCP_MEDIA_IMPORT_DIR="/var/dedalo/ingest"
@@ -4447,6 +4634,14 @@ DEDALO_MCP_WRITE_SECTIONS `string[]`
 
 A comma-separated list of section `tipo`s the stand-alone tool server's write tools may
 target. A write call addressing any other section is refused before the engine is reached.
+The same bound holds for the records the write reaches without naming it — children
+saved through, dataframe frame records re-created or emptied, links stripped from other records
+when a record is deleted, and the ontology registry and node section (`<tld>0`) a deleted
+hierarchy or ontology registry record uninstalls: one of those outside the list refuses the
+whole write, nothing changed. Observer mirrors (derived values written into records of other sections) are not
+bounded, and neither is a frame record's own `delete_target` cascade, which runs after the
+write commits: an unlisted record there is left in place and logged as an orphan, and the
+write still succeeds.
 
 As with the assistant's twin setting, **UNSET means no narrowing**: with
 `DEDALO_MCP_ALLOW_WRITE=true` and this key absent, the tool server may write to every section
@@ -5024,6 +5219,24 @@ DEDALO_RAG_CHARACTERIZE_TOP_K=20
 
 ---
 
+### Limiting the fragments a similarity search starts from
+
+DEDALO_RAG_SIMILAR_MAX_SEEDS `int`
+
+"Find similar records" compares the stored fragments of one record against the index. A long
+transcription indexed in several languages has hundreds of fragments, and each one is a
+search of the whole index. This sets how many of the record's fragments are used: the first
+ones of each text, in the language of the request when the record has it. 8 keeps the
+answer close to what the record is about. The value is kept between 1 and 32.
+
+```bash
+DEDALO_RAG_SIMILAR_MAX_SEEDS=8
+```
+
+*Default: 8*
+
+---
+
 ### Defining the embedding service timeout
 
 DEDALO_RAG_PROVIDER_TIMEOUT `int`
@@ -5389,6 +5602,29 @@ DEDALO_EXTERNAL_MAX_ENTRIES=50
 ```
 
 *Default: 50*
+
+---
+
+### Defining the memory of external records
+
+DEDALO_EXTERNAL_ROW_CACHE_BYTES `int`
+
+How many bytes of memory the engine may use to remember records it fetched from external
+services, so the same record is not asked for again on every page. When the memory is full, the
+record used least recently is forgotten first. One eighth of it is kept for remembering records the
+service said do not exist, so a burst of unknown identifiers cannot push real records out. A
+remembered record is also forgotten once it is older than twelve times DEDALO_EXTERNAL_SOFT_TTL_MS
+or one day, whichever is longer (a missing one: one soft age or one minute), whether or not it was
+used — so during an outage the last good values keep being shown for at least a day.
+
+Without a limit, every distinct identifier anyone looked up stayed in memory until the next
+ontology change. 64 MiB by default; at least 1 MiB.
+
+```bash
+DEDALO_EXTERNAL_ROW_CACHE_BYTES=67108864
+```
+
+*Default: 67108864*
 
 ---
 
@@ -5962,7 +6198,8 @@ out the empty entry a stock v6 configuration ships.
 
 Empty by default: no buttons are shown. The codes are only sent to global administrators,
 the only users who can open the maintenance area. The publication server API v2 is configured in its own `.env`;
-its documentation button comes from `DEDALO_PUBLICATION_API_V2_URL`.
+its documentation buttons come from the paired publication hosts (or
+`DEDALO_PUBLICATION_API_V2_URL` for an API not paired through the panel).
 
 ```bash
 API_WEB_USER_CODE_MULTIPLE=[{"db_name":"web_my_entity","code":"my_api_code"}]
@@ -6181,16 +6418,21 @@ DEDALO_DIFFUSION_SCHEDULER_ENABLED=false
 
 DEDALO_PUBLICATION_API_V2_URL `string` *optional*
 
-The address of the publication server API v2 (`publication/server_api/v2`), its
-`BASE_PATH` included — the same address a client of the API uses, e.g.
-`https://pub.example.org/publication/server_api/v2`. The maintenance dashboard
-(Publication → Publication server API) shows one "Open API v2 docs" button opening
+An explicit address for a publication server API v2 that was NOT paired through the
+Publication hosts panel: its `BASE_PATH` included — the same address a client of the API
+uses, e.g. `https://pub.example.org/publication/server_api/v2`. The maintenance dashboard
+(Publication → Publication server API) then shows an "Open API v2 docs" button opening
 `<address>/docs`, the API's own interactive documentation (Swagger UI and Scalar).
 
-The v2 API is a separate application with its own `.env`; Dédalo does not serve it and
-does not probe it, so the button works only when that address answers. Only an
-`http(s)://` or a root-relative address is accepted; anything else is ignored and reported
-at boot. A trailing `/` is dropped. Unset by default: no v2 button is shown.
+A PAIRED publication host needs nothing here: the same panel shows one button per paired
+host, built from the public address recorded at pairing and the API path that host's
+draft derives (`/dedalo/publication/server_api/v2` by default).
+
+Dédalo does not serve the v2 API and does not probe it, so the button works only when that
+address answers. Only an absolute `http(s)://` address is accepted. A root-relative value
+(`/dedalo/publication/server_api/v2`) is refused and reported at boot: the browser would
+open it on this work server, which never serves the v2 API. A trailing `/` is dropped.
+Unset by default.
 
 ```bash
 DEDALO_PUBLICATION_API_V2_URL=https://pub.example.org/publication/server_api/v2

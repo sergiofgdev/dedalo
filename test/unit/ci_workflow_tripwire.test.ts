@@ -478,6 +478,10 @@ function ledgerTripwires(): string[] {
  */
 const NOT_HERMETIC: ReadonlyMap<string, string> = new Map([
 	[
+		'test/unit/client_page_globals_census.test.ts',
+		'Its emitted set is the object buildPageGlobals RETURNS, called anonymous and as a real root session (W12 final review #14: the source parse missed conditional spreads) — that call reads the suite database (projects default langs, the error-report grant, the user UI preferences)',
+	],
+	[
 		'test/unit/restore_door_native.test.ts',
 		'It pg_dumps the whole suite database into a real custom-format archive and drives the door against a scratch Postgres database (CREATE/RENAME/DROP DATABASE, pg_restore, a held psql backend, the real reconcile plan through the pool), so without Postgres + pg_dump/pg_restore the describe.if skips 10 of 12 tests loudly and only the plan-totality and identifier-grammar legs run',
 	],
@@ -794,6 +798,10 @@ const NOT_HERMETIC: ReadonlyMap<string, string> = new Map([
 		'Every case builds the zzot / zzoh observer fixtures on the suite database, drives a real restore, undelete, bulk revert, create, duplicate or delete door, and reads back the stored mirrors, relation_search and Time Machine rows after COMMIT; the ledger it tests drains through the transaction commit lane, which exists only on a live suite Postgres.',
 	],
 	[
+		'test/unit/durable_observer_obligation_native.test.ts',
+		'Its dd1604 matrix_pending_task rows are written INSIDE suite-Postgres save transactions and read back across rollback and savepoint; leg A crashes a real child process between COMMIT and drain and the boot legs spawn the real server on the suite database to replay them; leg F restores the committed seed into a scratch database and runs the real boot migration lane on it. None of it exists without a live suite Postgres.',
+	],
+	[
 		'test/unit/media_files_info_lost_update_native.test.ts',
 		'Its legs are two-connection interleaves on the suite database: a second session holds an uncommitted write on the zzmu row while the update_cache and files_info doors run, and the wait is proven by pg_blocking_pids and a real 55P03 lock timeout, so the lost update it gates cannot be reproduced without a live suite Postgres.',
 	],
@@ -824,6 +832,10 @@ const NOT_HERMETIC: ReadonlyMap<string, string> = new Map([
 	[
 		'test/unit/machine_name_native.test.ts',
 		"It writes raw zzmp scratch ontology source records and two localontology0 override records into the suite database's matrix_ontology, rebuilds the tld through rebuildOntology and reads the derived dd_ontology columns back, so it cannot run without a live suite Postgres.",
+	],
+	[
+		'test/unit/ontology_node_staged_config_native.test.ts',
+		"It writes raw zzsg scratch ontology source records and allocator-minted localontology0 overrides into the suite database's matrix_ontology, saves them through the dd_core_api handler, MCP setField and a CSV import, and reads the dd_ontology projection back, so it cannot run without a live suite Postgres.",
 	],
 	[
 		'test/unit/machine_name_classification_native.test.ts',
@@ -900,6 +912,22 @@ const NOT_HERMETIC: ReadonlyMap<string, string> = new Map([
 	[
 		'test/unit/datalist_record_filter_native.test.ts',
 		'It builds the zzdlr situation (owner, person, option and grouping sections with their records) on the suite database and drives the datalist build, the read door and the save echo against those rows, so it cannot run without a live suite Postgres.',
+	],
+	[
+		'test/unit/security_cache_generation_native.test.ts',
+		'Its in-transaction leg opens a real withTransaction on the suite Postgres for every security cache, and the runtime census LOADS every src/core/security module (some read the database at load), so it cannot run without a live suite Postgres.',
+	],
+	[
+		'test/unit/secret_value_never_raw_native.test.ts',
+		'It writes an Argon2 sentinel into the ACL fixture user and a scratch test3 record, then drives read_raw, every export format, the raw GET view and the SQO console against the suite Postgres, so it cannot run without a live suite Postgres.',
+	],
+	[
+		'test/unit/data_cache_generation_native.test.ts',
+		'Its outcome legs race real reads (hierarchy1, ontology35, dd1244 presets, the dd153 authorized projects) and an in-transaction read against the suite Postgres, so it cannot run without a live suite Postgres.',
+	],
+	[
+		'test/unit/scope_records_native.test.ts',
+		'It builds a zz situation with a projects filter and mints a project-scoped persona, then drives the record doors (record jobs, locks, widget data, activity metric, related references) through dispatch against the suite Postgres, so it cannot run without a live suite Postgres.',
 	],
 ]);
 
@@ -2312,6 +2340,30 @@ describe('CI workflow tripwire', () => {
 		).toEqual([]);
 	});
 
+	// Owner ruling 2026-12-08: the db job's container shares the runner VM's PID
+	// namespace. Without it PID 1 and every process run as uid 1001, nothing answers
+	// `kill -0` with EPERM, and tree_backup_pid_lock_native's another-user-holder leg
+	// skips on GitHub while it runs in ci:local --docker (root PID 1) — one floor, two
+	// measurements, a red either way. The leg is what this option exists for.
+	test('the GitHub db job container runs with --pid=host (a root PID 1, as ci:local has)', () => {
+		const dbJobOptions = (src: string): string | null => {
+			const job = src.match(/^ {2}db:\s*(?:#.*)?\n((?:(?: {4}.*)?\n)*)/m)?.[1] ?? '';
+			const container = job.match(/^ {4}container:\s*(?:#.*)?\n((?:(?: {6}.*)?\n)*)/m)?.[1] ?? '';
+			return container.match(/^ {6}options:\s*([^\n#]*)/m)?.[1]?.trim() ?? null;
+		};
+		// Controls: present → found; absent, or on another job → not.
+		const job = (name: string, options: string) =>
+			`jobs:\n  ${name}:\n    container:\n      image: x\n      # note\n      options: ${options}\n    steps:\n      - run: true\n`;
+		expect(dbJobOptions(job('db', '--user 1001 --pid=host'))).toContain('--pid=host');
+		expect(dbJobOptions(job('db', '--user 1001'))).not.toContain('--pid=host');
+		expect(dbJobOptions(job('instance', '--user 1001 --pid=host'))).toBeNull();
+
+		const options = dbJobOptions(read('.github/workflows/db.yml'));
+		expect(options, 'db.yml has a `db:` job with container options').not.toBeNull();
+		expect(options?.split(/\s+/)).toContain('--pid=host');
+		expect(options?.split(/\s+/)).toContain('1001');
+	});
+
 	// Binds to BOTH tiers: the self-hosted jobs now live in workflows-selfhosted/, and the
 	// invariant has to travel with them or it silently stops guarding anything.
 	test('self-hosted workflows running parity/verify set ORACLE_REQUIRED: "1"', () => {
@@ -3612,7 +3664,8 @@ describe('CI workflow tripwire', () => {
 	 * ACCIDENTAL-EDIT TRIPWIRE for the suite-building tier caps. This pins the
 	 * numbers; it does NOT prove a cap fits the work (a tier can outgrow a cap
 	 * while this stays green) and it must not stop a measured re-pin DOWN after
-	 * sharding. The values: db 90 (recent green runs 62–71 min), instance 120
+	 * sharding. The values: db 120 (owner ruling 2026-12-09: green runs 74–81 min,
+	 * two runs cancelled at the old 90 after their unit + parity verdicts), instance 120
 	 * (provisional: the 2026-11-03 full-stage run took 48 min; the 2026-11-04
 	 * run was cancelled at 60 at the end of the root persona's last journey — a
 	 * ~3x excursion whose cause is unestablished). A re-pin changes the number
@@ -3624,8 +3677,8 @@ describe('CI workflow tripwire', () => {
 		};
 		expect(
 			workflow.jobs.db?.['timeout-minutes'],
-			'db job timeout-minutes — recent green runs 62–71 min; 90 is the current cap',
-		).toBe(90);
+			'db job timeout-minutes — green runs 74–81 min, two cancelled at 90 after no drift; 120 is the current cap',
+		).toBe(120);
 		expect(
 			workflow.jobs.instance?.['timeout-minutes'],
 			'instance job timeout-minutes — 120 is provisional; re-pin from the TOOK lines of a complete run',
@@ -3744,3 +3797,49 @@ function gitlabLogArtifactFaults(yml: string): string[] {
 		faults.push('artifacts do not keep `ci-logs/hermetic/`');
 	return faults;
 }
+
+// EXEC BIT (W12 final review #10): a scripts/ci/*.sh someone RUNS keeps its exec bit
+// in the index (505f33f2bb dropped hermetic.sh's to 100644 unnoticed: CI spells
+// `bash …`, a developer running `./scripts/ci/hermetic.sh` was refused). A script
+// another one `source`s is a library and may stay 100644. Read from the INDEX —
+// the mode git commits — never the working tree's stat.
+describe('scripts/ci shell scripts keep their exec bit', () => {
+	/** paths that must be 100755: shebang'd, not sourced by another CI script */
+	const mustBeExecutable = (scripts: { path: string; text: string }[]): string[] => {
+		const sourced = new Set<string>();
+		for (const { text } of scripts)
+			for (const m of text.matchAll(/^\s*(?:source|\.)\s+(scripts\/ci\/[A-Za-z0-9_.-]+\.sh)\b/gm))
+				sourced.add(m[1] as string);
+		return scripts
+			.filter(({ path, text }) => text.startsWith('#!') && !sourced.has(path))
+			.map(({ path }) => path);
+	};
+
+	test('control: a sourced library is exempt, a run script is not', () => {
+		expect(
+			mustBeExecutable([
+				{ path: 'scripts/ci/run.sh', text: '#!/usr/bin/env bash\nsource scripts/ci/lib.sh\n' },
+				{ path: 'scripts/ci/lib.sh', text: '#!/usr/bin/env bash\nX=1\n' },
+				{ path: 'scripts/ci/frag.sh', text: 'X=1\n' },
+			]),
+		).toEqual(['scripts/ci/run.sh']);
+	});
+
+	test('every run script is 100755 in the index', () => {
+		const listed = Bun.spawnSync(['git', 'ls-files', '-s', '--', 'scripts/ci/*.sh'], {
+			cwd: repoRoot,
+			stdout: 'pipe',
+		});
+		const modes = new Map<string, string>();
+		for (const line of new TextDecoder().decode(listed.stdout).split('\n').filter(Boolean)) {
+			const [meta, path] = line.split('\t');
+			modes.set(path as string, (meta as string).split(' ')[0] as string);
+		}
+		expect(modes.size).toBeGreaterThan(5);
+		const scripts = [...modes.keys()].map((path) => ({ path, text: read(path) }));
+		const runnable = mustBeExecutable(scripts);
+		expect(runnable).toContain('scripts/ci/hermetic.sh');
+		const wrong = runnable.filter((path) => modes.get(path) !== '100755');
+		expect(wrong, 'chmod: git update-index --chmod=+x <path>').toEqual([]);
+	});
+});

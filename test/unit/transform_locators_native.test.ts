@@ -37,9 +37,27 @@
 
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { MATRIX_TABLE_ALLOWLIST } from '../../src/core/db/matrix.ts';
-import { sql } from '../../src/core/db/postgres.ts';
-import { executeChangesInLocators } from '../../src/core/update/transform/locators.ts';
+import { runDetachedFromTransaction, sql, withTransaction } from '../../src/core/db/postgres.ts';
+import {
+	type RagRecordEvent,
+	registeredRagRecordHook,
+	registerRagRecordHook,
+	registerSectionDataListener,
+	unregisterSectionDataListener,
+} from '../../src/core/section_record/save_event.ts';
+import {
+	executeChangesInLocators as executeChangesInLocatorsUnscoped,
+	REBASE_PAGE_SIZE,
+	rebaseReferencingLocators as rebaseReferencingLocatorsUnscoped,
+} from '../../src/core/update/transform/locators.ts';
 import { TransformRecorder } from '../../src/core/update/transform/report.ts';
+import { asTransformOperator } from '../helpers/transform_operator.ts';
+
+/** The executors as their job door runs them: under the operator's principal. */
+const executeChangesInLocators = (...args: Parameters<typeof executeChangesInLocatorsUnscoped>) =>
+	asTransformOperator(() => executeChangesInLocatorsUnscoped(...args));
+const rebaseReferencingLocators = (...args: Parameters<typeof rebaseReferencingLocatorsUnscoped>) =>
+	asTransformOperator(() => rebaseReferencingLocatorsUnscoped(...args));
 
 const OLD_TIPO = 'zztlocmva1';
 const NEW_TIPO = 'zztlocmvb1';
@@ -194,6 +212,8 @@ afterAll(async () => {
 // ---------------------------------------------------------------------------
 
 interface MainState {
+	ragEvents: RagRecordEvent[];
+	notified: string[];
 	moved: ScratchRow[];
 	movedById: Map<number, ScratchRow>;
 	ref: ScratchRow;
@@ -257,10 +277,29 @@ test(
 		});
 		const decoyBefore = await readRow(idDecoy);
 
+		// W9 review3 S2-1: every written row is a record write — observe its RAG
+		// events and data-cache fan-out (both restored after, never leaked)
+		const ragEvents: RagRecordEvent[] = [];
+		const notified: string[] = [];
+		const listener = (tipo: string): void => {
+			notified.push(tipo);
+		};
+		const previousRag = registeredRagRecordHook();
+		registerSectionDataListener(listener);
+		registerRagRecordHook(async (event) => {
+			ragEvents.push(event);
+		});
 		const recorder = new TransformRecorder(false);
-		await executeChangesInLocators([moveItem()], recorder);
+		try {
+			await executeChangesInLocators([moveItem()], recorder);
+		} finally {
+			unregisterSectionDataListener(listener);
+			registerRagRecordHook(previousRag);
+		}
 
 		main = {
+			ragEvents,
+			notified,
 			moved: await readSection(NEW_TIPO),
 			movedById: new Map(
 				await Promise.all([idA, idB].map(async (id) => [id, await readRow(id)] as const)),
@@ -289,6 +328,27 @@ test(
 	},
 	RUN_TIMEOUT,
 );
+
+test('W9 review3 S2-1: every written row is a RECORD WRITE — a moved row dies at the old address and is born at the new one, a rebased row is re-indexed, both sections fan out', () => {
+	const state = requireMain();
+	const key = (event: RagRecordEvent): string =>
+		`${event.kind} ${event.sectionTipo}/${event.sectionId}`;
+	expect(state.ragEvents.map(key).sort()).toEqual(
+		[
+			// the moved rows: the old address forgotten, the new one indexed
+			`delete ${OLD_TIPO}/901001`,
+			`delete ${OLD_TIPO}/901002`,
+			`index ${NEW_TIPO}/901501`,
+			`index ${NEW_TIPO}/901502`,
+			// the rebased referencer; the decoy (no locator rewritten) is no write
+			`index ${REF_TIPO}/901009`,
+		].sort(),
+	);
+	for (const tipo of [OLD_TIPO, NEW_TIPO, REF_TIPO]) {
+		expect(state.notified, `the ${tipo} data caches were never told`).toContain(tipo);
+	}
+	expect(state.notified).not.toContain(OTHER_TIPO);
+});
 
 test('execute: records exactly one update delta, on the one table that held rows', () => {
 	const state = requireMain();
@@ -555,6 +615,71 @@ test(
 	RUN_TIMEOUT,
 );
 
+test(
+	'W9 review4 #1/#5: a SELF-move (old === new) over more than a page of rows is refused — no row changes, the walk never starts',
+	async () => {
+		await cleanScratch();
+		// a REAL offset (W9 review5 #3): a re-key would move every row by it, so the
+		// byte-identical check below can see one — and the counter must not move
+		await setCounter(OLD_TIPO, BASE);
+		// more rows than one page: the old page-by-tipo walk re-took the same page forever
+		await sql.unsafe(
+			`INSERT INTO matrix_test (section_id, section_tipo, data)
+			 SELECT 902100 + n, $1, '{}'::jsonb FROM generate_series(1, $2::int) n`,
+			[OLD_TIPO, REBASE_PAGE_SIZE + 20],
+		);
+		const before = await readSection(OLD_TIPO);
+		expect(before).toHaveLength(REBASE_PAGE_SIZE + 20);
+
+		const recorder = new TransformRecorder(false);
+		await executeChangesInLocators(
+			[{ old: OLD_TIPO, new: OLD_TIPO, type: 'section', perform: [] }],
+			recorder,
+		);
+		expect(recorder.errors).toEqual([
+			`changes_in_locators: self-move ${OLD_TIPO}→${OLD_TIPO} refused`,
+		]);
+		expect(recorder.counts).toEqual({});
+		expect(await readSection(OLD_TIPO)).toEqual(before);
+		expect(await counterValue(OLD_TIPO)).toBe(BASE);
+	},
+	RUN_TIMEOUT,
+);
+
+test(
+	'W9 review5 #1: a REAL move over more than one page lands EVERY row — the keyset cursor reaches page 2',
+	async () => {
+		await cleanScratch();
+		await setCounter(NEW_TIPO, BASE);
+		const seeded = REBASE_PAGE_SIZE + 20;
+		// section_ids far above any row id: a cursor read from section_id (not id)
+		// would jump past every remaining row and leave page 2 under the old tipo
+		const FIRST = 1_900_000_000;
+		await sql.unsafe(
+			`INSERT INTO matrix_test (section_id, section_tipo, data)
+			 SELECT $3::int + n, $1, '{}'::jsonb FROM generate_series(1, $2::int) n`,
+			[OLD_TIPO, seeded, FIRST],
+		);
+		const before = (await readSection(OLD_TIPO)).map((row) => [
+			Number(row.id),
+			Number(row.section_id),
+		]);
+		expect(before).toHaveLength(seeded);
+
+		const recorder = new TransformRecorder(false);
+		await executeChangesInLocators([moveItem()], recorder);
+		expect(recorder.errors).toEqual([]);
+		expect(await readSection(OLD_TIPO), 'rows left under the old tipo').toEqual([]);
+		const after = (await readSection(NEW_TIPO)).map((row) => [
+			Number(row.id),
+			Number(row.section_id),
+		]);
+		expect(after).toHaveLength(seeded);
+		expect(after).toEqual(before.map(([id, sectionId]) => [Number(id), Number(sectionId) + BASE]));
+	},
+	RUN_TIMEOUT,
+);
+
 test('non-array rawItems is a no-op, not a throw', async () => {
 	for (const raw of [null, undefined, {}, 'section', 7]) {
 		const recorder = new TransformRecorder(false);
@@ -570,34 +695,42 @@ test('non-array rawItems is a no-op, not a throw', async () => {
 // ---------------------------------------------------------------------------
 
 test(
-	'hooks: only set_move_identification_value fires, invalid section_tipo errors, target falls back',
+	'hooks: only set_move_identification_value fires; a malformed one is REPORTED on a dry run, nothing written',
 	async () => {
 		await cleanScratch();
 		expect(await scratchRowCount()).toBe(0);
 
-		const recorder = new TransformRecorder(false);
+		// RCX-148: the hook now WRITES (move_identification.ts, its own gate
+		// transform_move_identification_native). Here: the dispatch and the
+		// validation, on a dry run (an execute REFUSES a malformed hook).
+		const valid = {
+			action: 'new_only_once',
+			section_tipo: REF_TIPO,
+			component_tipo: KEY_TIPO,
+			from_component_tipo: KEY_TIPO,
+			type: 'dd151',
+			q: 'Moved from ZZT',
+			value: { 'lg-eng': ['Moved from ZZT'] },
+		};
+		const recorder = new TransformRecorder(true);
 		await executeChangesInLocators(
 			[
 				moveItem({
 					add_data_to_new_section: [
 						{
 							fn: 'transform_data::set_move_identification_value',
-							options: { section_tipo: 'NOT A TIPO', name: 'ignored' },
+							options: { ...valid, section_tipo: 'NOT A TIPO' },
 						},
 						{
 							fn: 'transform_data::set_move_identification_value',
-							options: { section_tipo: REF_TIPO, name: 'Moved from ZZT', q: 'unused' },
+							options: { ...valid, action: 'other' },
 						},
 						{
 							fn: 'transform_data::set_move_identification_value',
-							options: { section_tipo: REF_TIPO, q: 'query-fallback' },
-						},
-						{
-							fn: 'transform_data::set_move_identification_value',
-							options: { section_tipo: REF_TIPO },
+							options: { ...valid, q: '' },
 						},
 						// an unknown fn must be ignored silently, not dispatched
-						{ fn: 'transform_data::some_other_hook', options: { section_tipo: REF_TIPO } },
+						{ fn: 'transform_data::some_other_hook', options: valid },
 					],
 				}),
 			],
@@ -606,18 +739,182 @@ test(
 
 		expect(recorder.errors).toEqual([
 			'set_move_identification_value: invalid section_tipo NOT A TIPO',
+			'set_move_identification_value: unsupported action other',
+			'set_move_identification_value: missing q',
 		]);
-		expect(recorder.counts.link_portal).toBe(3);
-		const links = recorder.sample.filter((delta) => delta.op === 'link_portal');
-		expect(links.map((delta) => delta.target)).toEqual([
-			'Moved from ZZT',
-			'query-fallback',
-			'identification',
-		]);
-		expect(links.every((delta) => delta.table === REF_TIPO)).toBe(true);
-		expect(links[0]?.detail).toBe('Moved-from reference locator (idempotent new_only_once)');
-		// the hook is recorded intent only — it must not create a record
+		expect(recorder.counts.link_portal).toBeUndefined();
 		expect(await readSection(REF_TIPO)).toEqual([]);
 	},
 	RUN_TIMEOUT,
 );
+
+// ---------------------------------------------------------------------------
+// RCX-303 — the rebase walk is keyset-paged: its resident set is bounded
+// ---------------------------------------------------------------------------
+
+test('RCX-303: the rebase walk fetches at most pageSize rows at a time and still rebases every one', async () => {
+	await cleanScratch();
+	const ids: number[] = [];
+	for (let index = 0; index < 5; index++) {
+		ids.push(
+			await seedRow({
+				section_id: 901040 + index,
+				section_tipo: REF_TIPO,
+				relation: {
+					[KEY_TIPO]: [
+						{ type: 'dd150', section_tipo: OLD_TIPO, section_id: String(901050 + index) },
+					],
+				},
+			}),
+		);
+	}
+	const pages: number[] = [];
+	const recorder = new TransformRecorder(false);
+	await rebaseReferencingLocators('matrix_test', OLD_TIPO, NEW_TIPO, 100, recorder, {
+		pageSize: 2,
+		onPage: (rows) => {
+			pages.push(rows);
+		},
+	});
+	// The bound: no page above 2 rows; the 5 rows took 3 pages (2+2+1).
+	expect(pages).toEqual([2, 2, 1]);
+	expect(recorder.counts.rewrite_locator).toBe(5);
+	for (const [index, id] of ids.entries()) {
+		const row = await readRow(id);
+		const locator = (
+			JSON.parse(row.relation ?? '{}') as Record<
+				string,
+				{ section_tipo: string; section_id: unknown }[]
+			>
+		)[KEY_TIPO]?.[0];
+		expect(locator?.section_tipo).toBe(NEW_TIPO);
+		expect(Number(locator?.section_id)).toBe(901050 + index + 100);
+	}
+	await cleanScratch();
+});
+
+test('RCX-303: a DRY-RUN walk (rows never change) still advances page by page and ends', async () => {
+	await cleanScratch();
+	for (let index = 0; index < 5; index++) {
+		await seedRow({
+			section_id: 901060 + index,
+			section_tipo: REF_TIPO,
+			relation: {
+				[KEY_TIPO]: [{ type: 'dd150', section_tipo: OLD_TIPO, section_id: String(901070 + index) }],
+			},
+		});
+	}
+	const pages: number[] = [];
+	const recorder = new TransformRecorder(true);
+	await rebaseReferencingLocators('matrix_test', OLD_TIPO, NEW_TIPO, 100, recorder, {
+		pageSize: 2,
+		onPage: (rows) => {
+			pages.push(rows);
+			// a walk that re-reads its first page never ends: fail it, do not hang
+			if (pages.length > 3) throw new Error(`rebase walk did not advance: pages ${pages}`);
+		},
+	});
+	expect(pages).toEqual([2, 2, 1]);
+	expect(recorder.counts.rewrite_locator).toBe(5);
+	await cleanScratch();
+}, 30_000);
+
+// ---------------------------------------------------------------------------
+// W9 review S2-1 — a save that commits between the page read and the write-back survives
+// ---------------------------------------------------------------------------
+
+test('S2-1: an executing walk locks its page — a concurrent save to the same column is never overwritten', async () => {
+	await cleanScratch();
+	const id = await seedRow({
+		section_id: 901090,
+		section_tipo: REF_TIPO,
+		relation: {
+			[KEY_TIPO]: [{ type: 'dd150', section_tipo: OLD_TIPO, section_id: '901091' }],
+		},
+	});
+	// The concurrent "save": another connection (outside the walk's transaction)
+	// writes a sibling key of the SAME column, atomically, as a live save would.
+	let save: Promise<unknown> | null = null;
+	const recorder = new TransformRecorder(false);
+	await withTransaction(async () => {
+		await rebaseReferencingLocators('matrix_test', OLD_TIPO, NEW_TIPO, 100, recorder, {
+			onPage: async (rows) => {
+				// the FIRST non-empty page only (no early return: gate_vacuity census)
+				if (rows > 0 && save === null) {
+					save = runDetachedFromTransaction(() =>
+						sql.unsafe(
+							`UPDATE matrix_test SET relation = jsonb_set(relation, '{zztlocsaved}', '["user"]'::jsonb) WHERE id = $1`,
+							[id],
+						),
+					);
+					// unlocked, the save COMMITS here — and the write-back below then
+					// overwrites it; locked, it WAITS on the walk's backend until its
+					// COMMIT. Decided on observed state, never a timer (review3 #17):
+					// the save settled, or its backend is blocked by the walk's pid.
+					let settled = false;
+					save.then(
+						() => {
+							settled = true;
+						},
+						() => {
+							settled = true;
+						},
+					);
+					const walkPid = (
+						(await sql.unsafe('SELECT pg_backend_pid() AS pid', [])) as { pid: number }[]
+					)[0]?.pid;
+					const deadline = Date.now() + 10_000;
+					for (;;) {
+						const [blocked] = (await sql.unsafe(
+							`SELECT count(*)::int AS waiting FROM pg_stat_activity
+							  WHERE $1 = ANY(pg_blocking_pids(pid))`,
+							[walkPid],
+						)) as { waiting: number }[];
+						if (settled || (blocked?.waiting ?? 0) > 0) break;
+						if (Date.now() > deadline)
+							throw new Error('within 10 s the save neither committed nor waited on the walk');
+						await Bun.sleep(20);
+					}
+				}
+			},
+		});
+	});
+	expect(save).not.toBeNull();
+	await save;
+	const relation = JSON.parse((await readRow(id)).relation ?? '{}') as Record<
+		string,
+		{ section_tipo: string; section_id: unknown }[] | string[]
+	>;
+	expect(relation.zztlocsaved).toEqual(['user']);
+	const locator = relation[KEY_TIPO]?.[0] as { section_tipo: string; section_id: unknown };
+	expect(locator.section_tipo).toBe(NEW_TIPO);
+	expect(Number(locator.section_id)).toBe(901091 + 100);
+	await cleanScratch();
+}, 30_000);
+
+test('W9 review3 #20: an EXECUTE with no acting principal is refused before any write; a dry run needs none', async () => {
+	await cleanScratch();
+	await setCounter(NEW_TIPO, BASE);
+	const id = await seedRow({
+		section_id: 901095,
+		section_tipo: OLD_TIPO,
+		data: { [KEY_TIPO]: ['x'] },
+	});
+	try {
+		const dry = new TransformRecorder(true);
+		await executeChangesInLocatorsUnscoped([moveItem()], dry);
+		// FLOOR: the dry run saw the row it would move
+		expect(dry.sample).toContainEqual(expect.objectContaining({ op: 'update', target: OLD_TIPO }));
+		await expect(
+			executeChangesInLocatorsUnscoped([moveItem()], new TransformRecorder(false)),
+		).rejects.toMatchObject({
+			code: 'update.refused',
+			coordinates: { rule: 'move_locator_no_principal' },
+		});
+		const row = await readRow(id);
+		expect(row.section_tipo).toBe(OLD_TIPO);
+		expect(row.section_id).toBe(901095);
+	} finally {
+		await cleanScratch();
+	}
+}, 60_000);

@@ -181,6 +181,11 @@ const CENSUS: Census = {
 		reason:
 			'portal locator delete (persistRelationRemovalKeys): writes the STORED key minus the removed locator — a subset of stored items, nothing authored',
 	},
+	'src/core/relations/dataframe.ts#stripSlotOrphans': {
+		verdict: 'non_literal',
+		reason:
+			"the dataframe orphan fix (RCX-276, persistRelationRemovalKeys): writes one frame slot's STORED entries minus the orphans the law re-judged under the row lock (null when none remain) — a subset of stored items, nothing authored",
+	},
 	'src/core/section/record/delete_record.ts#removeAllInverseReferences': {
 		verdict: 'non_literal',
 		reason:
@@ -204,6 +209,11 @@ const CENSUS: Census = {
 	'src/core/section/record/observers.ts#applyRefreshDataClear': {
 		verdict: 'non_literal',
 		reason: 'the refresh_data clear (persistObserverResaveKeys): writes the EMPTY value `[]`',
+	},
+	'src/core/media/tools/files_info_persist.ts#writeAuditedItems': {
+		verdict: 'gated',
+		reason:
+			'the AUDITED media write (a user upload, owner ruling 2026-12-06): the transformed items pass gateComponentItems before persistRecordKeys — every save the same way (C58)',
 	},
 };
 

@@ -6,7 +6,7 @@ Symptom first. Each entry names the cause and the fix. On a production instance 
 
 ```shell
 sudo journalctl -u dedalo-ts@<i> -n 100 -o cat                 # the engine's own words
-sudo curl --fail --unix-socket /run/dedalo-<i>/dedalo_ts.sock http://localhost/health
+sudo -u <service user> curl --fail --unix-socket /run/dedalo-<i>/dedalo_ts.sock http://localhost/health
 ```
 
 The socket's directory is the instance's own (`0750`): `curl` reaches it as root, or as a member of the service group — hence `sudo`.
@@ -63,7 +63,7 @@ The socket's directory is the instance's own (`0750`): `curl` reaches it as root
 
 | Refusal | Fix |
 | --- | --- |
-| `the production route must run as root: sudo sh install.sh …` | run it with `sudo` |
+| `the production route must run as root: sudo sh install.sh …` | run it with `sudo`. `install.sh` is a copy you downloaded, never the one inside the instance folder. |
 | `account <u> is a system account (uid <n>) — …` | a leftover of an earlier install (`ded_<i>` created as a system account) or a system account: remove it with `userdel`, or choose another `--service-user` |
 | `service user <u> is already the service user of instance <j> (<file>) — …`, the same for the group | one account and one group per instance: choose another, or remove the stale `<file>` |
 | `install folder <d> overlaps instance <j>'s folder <dj> (…) — …` | choose a folder of its own (`--install-dir`) |
@@ -114,8 +114,8 @@ The Docker and Trial routes are different: Docker publishes their ports with its
 **Fix.** Install the CA's certificate in this machine's trust store, then run the same command again (or `--resume`):
 
 ```shell
-sudo cp <your CA>.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates   # Debian, Ubuntu
-sudo cp <your CA>.crt /etc/pki/ca-trust/source/anchors/ && sudo update-ca-trust          # RHEL family
+sudo cp /path/to/<your CA>.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates   # Debian, Ubuntu
+sudo cp /path/to/<your CA>.crt /etc/pki/ca-trust/source/anchors/ && sudo update-ca-trust          # RHEL family
 ```
 
 Every computer that opens the site needs the same CA, or its browser warns.
@@ -143,7 +143,7 @@ Every computer that opens the site needs the same CA, or its browser warns.
 **Fix.** Check by hand, in this order:
 
 ```shell
-sudo curl --fail --unix-socket /run/dedalo-<i>/dedalo_ts.sock http://localhost/health   # the engine
+sudo -u <service user> curl --fail --unix-socket /run/dedalo-<i>/dedalo_ts.sock http://localhost/health   # the engine
 sudo nginx -t                                                                            # or sudo apachectl -t
 curl --fail --resolve <address>:443:127.0.0.1 https://<address>/health                 # the site, locally
 ```
@@ -335,17 +335,17 @@ The systemd units do **not** restart a server that exits 78
 and `systemctl start` it. A container under `restart: unless-stopped` is
 restarted by Docker (about once a minute) and prints the same line each time.
 
-### `Config key 'DEDALO_PREFIX_TIPOS' is RETIRED`
+### `Config keys RETIRED and not renamed: …`
 
-**Cause.** A **retired** key is not an alias: it configures nothing. Left in
-place it would silently fall back to the replacement key's default, so the server
-refuses to boot instead.
+**Cause.** A **retired** key configures nothing. The engine renames one in
+`../private/.env` itself, by appending the new key with the same value (see
+[Upgrading › Retired configuration keys](upgrading.md#retired-configuration-keys)).
+It refuses the boot only where it cannot do that: the key is set in the process
+environment (a systemd unit's `Environment=`, a container's `environment:`), or
+`.env` is not writable by the service user. The message names each key and the case.
 
-**Fix.** Rename the line in `../private/.env`:
-
-```dotenv
-ACTIVE_ONTOLOGY_TLDS=dd,rsc,ontology,ontologytype,hierarchy,lg,oh,ich
-```
+**Fix.** Rename the key where the message says it is set, or make `.env` writable by
+the service user, then start again.
 
 ### `Config key 'DB_SOCKET': the PostgreSQL socket '…' is not an absolute path`
 
@@ -461,12 +461,14 @@ systemctl cat dedalo-ts@<i>    # what the unit and its drop-ins actually say
 
     ```shell
     sudo groupadd <name> && sudo usermod -g <name> <service user>
-    sudo chown -R <service user>:<name> <install home> <media path>
+    # now hand the install folder and MEDIA_PATH to <service user>:<name> (Phase E, below)
     sudo usermod -aG <name> www-data && sudo systemctl restart apache2
     ```
 
-    On an upgraded install this is a documented migration step, with the reasoning:
-    [Phase E](migrating_from_v6.md#82-give-the-adopted-user-its-own-group).
+    The folders to hand over are this host's own: on an upgraded install, the v6
+    install folder and `MEDIA_PATH`, wherever they are. The migration's
+    [Phase E](migrating_from_v6.md#82-give-the-adopted-user-its-own-group) does
+    this step with them, with the reasoning and the checks that follow it.
 
 2. **Point `Group=` at the group that exists** (`systemctl edit <unit>`).
    Unblocks a test box; on a shared host it hands socket access to every member
@@ -524,7 +526,7 @@ report it.
 
 ### Every request is a `502`
 
-**First, wait for the boot.** Right after a start or a restart (`systemctl restart dedalo-ts@<i>`, a reboot), the engine is still booting: it runs its migrations and warms its caches before it opens the socket, and until then every request is a `502`. That takes seconds on a server, and a minute or two on a small or emulated machine. The unit reads *active (running)* from the start (the engine does not report its readiness to systemd), so watch `journalctl -u dedalo-ts@<i> -f` instead, or `sudo curl --fail --unix-socket /run/dedalo-<i>/dedalo_ts.sock http://localhost/health`, which answers once the boot has ended; the `502` goes away by itself then. A `502` that stays is one of the causes below.
+**First, wait for the boot.** Right after a start or a restart (`systemctl restart dedalo-ts@<i>`, a reboot), the engine is still booting: it runs its migrations and warms its caches before it opens the socket, and until then every request is a `502`. That takes seconds on a server, and a minute or two on a small or emulated machine — longer when a large database needs its search stores rebuilt. On a docker stack the healthcheck leaves a boot alone, however long it takes (see below). The unit reads *active (running)* from the start (the engine does not report its readiness to systemd), so watch `journalctl -u dedalo-ts@<i> -f` instead, or `sudo -u <service user> curl --fail --unix-socket /run/dedalo-<i>/dedalo_ts.sock http://localhost/health`, which answers once the boot has ended; the `502` goes away by itself then. A `502` that stays is one of the causes below.
 
 **Cause.** The web server cannot connect to the unix socket. Connecting to a
 unix socket needs **write** permission on the socket file. The server makes the
@@ -698,11 +700,16 @@ at least `SERVER_IDLE_TIMEOUT_S` (255).
 
 ### Uploads fail with `413 Request Entity Too Large`
 
-**Cause.** nginx's `client_max_body_size` defaults to **1 MB**, and the client
-uploads in ~4 MB chunks.
+**Cause.** The upload did not get the upload limit. nginx's `client_max_body_size`
+defaults to **1 MB**, the client uploads in ~4 MB chunks, and the shipped sites
+allow only 9 MB on everything that is not an API multipart upload.
 
-**Fix.** `client_max_body_size 300m;` (Apache's default is unlimited — nothing to
-do there).
+**Fix.** Keep the shipped split: the server-scope `if ($http_content_type …)`
+rewrite to the internal `/__dedalo_upload/` location, which carries the upload
+limit (see [the reverse proxy page](reverse_proxy.md)). A site that dropped the
+rewrite, or moved it inside the API location, refuses every chunk over 9 MB. On
+Apache, keep the three `RewriteCond expr "req('Content-Length') …"` rules of the
+shipped site as they are.
 
 ### A script 404s with `MIME type ('application/json') is not executable`
 
@@ -756,9 +763,11 @@ watchdog recycles the process rather than serving identical failures forever.
 Under systemd the health timer polls every 30 seconds and restarts the unit.
 On a docker stack the healthcheck is `scripts/ops/container_watchdog.sh`, which
 recycles the container after **three consecutive red probes at 30-second
-intervals — roughly 90 seconds**, and only once the container has answered green
-at least once (so it never recycles a box that never came up — one that is not
-installed exits 78 instead).
+intervals — roughly 90 seconds**, and only once the engine running now has
+answered green at least once. A restart or a reboot starts it unarmed again, so
+it never recycles a boot in progress (nor a box that never came up — one that
+is not installed exits 78 instead), and a red that needs a human (a failed boot
+migration, a data version ahead of the code) is never recycled.
 Either way it is a code defect — capture the log and report it.
 
 ### The maintenance widget reports the engine down while the socket probe is green

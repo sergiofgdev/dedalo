@@ -103,6 +103,10 @@ import {
 } from '../../../src/core/relations/dataframe_slots.ts';
 import { NOLAN } from '../../../src/core/relations/main_lanes.ts';
 import {
+	assertRestoredParentLinksAllowed,
+	restoredRelationKeys,
+} from '../../../src/core/relations/parent_link_rule.ts';
+import {
 	gateOrCollect,
 	gateReplayedColumns,
 	gateReplayedValue,
@@ -114,7 +118,12 @@ import {
 	persistRecordColumns,
 	persistRestoredKeys,
 } from '../../../src/core/section_record/index.ts';
-import { principalCanAccessRecord } from '../../../src/core/security/record_scope.ts';
+import type { Principal } from '../../../src/core/security/permissions.ts';
+import { isActorsOwnUserRecord } from '../../../src/core/security/permissions.ts';
+import {
+	assertRecordWriteTarget,
+	principalCanAccessRecord,
+} from '../../../src/core/security/record_scope.ts';
 import { currentRequestContext } from '../../../src/core/security/request_context.ts';
 import { dropSessionSqo } from '../../../src/core/security/session_store.ts';
 import { authorizeRecordAccess, type FrameOf } from '../../../src/core/security/write_door.ts';
@@ -137,6 +146,7 @@ import {
 	type FrameSlice,
 	planDataframeRestore,
 } from './dataframe_restore.ts';
+import { assertRestoredKeysStored } from './restore_common.ts';
 
 /**
  * SECTION restore (PHP apply_value model==='section'): the snapshot is a full
@@ -153,6 +163,10 @@ import {
  * live record (persistRecordColumns — asked behind the row lock; a throw rolls
  * the restore back). apply_value passes the dd128-aware one; an engine caller
  * that already authorized the whole record passes none.
+ *
+ * `principal`: who the PARENT-LINK RULE judges (relations/parent_link_rule.ts —
+ * every parent link the image adds over the live row; RCD-21 sibling). Absent:
+ * the request's, else `userId` — never skipped.
  */
 export async function restoreSection(
 	snapshot: unknown,
@@ -161,7 +175,8 @@ export async function restoreSection(
 	sectionId: number,
 	userId: number,
 	door?: ChangedKeysDoor,
-): Promise<void> {
+	principal?: Principal,
+): Promise<{ keptKeys: readonly string[] }> {
 	// THE RECORD AV HOLD (A1-01 review M3), BEFORE anything is written: a build,
 	// upload or av operation live on an av component of the record refuses the
 	// restore (media.build_running, nothing written); held through the file
@@ -171,9 +186,21 @@ export async function restoreSection(
 			? (snapshot as { media?: unknown }).media
 			: undefined;
 	const avHold = await holdRecordAvComponents(sectionTipo, sectionId, snapshotMedia);
+	let keptKeys: readonly string[] = [];
 	try {
 		const columns = await withTransaction(async () => {
-			const written = await restoreSectionRow(snapshot, tmId, sectionTipo, sectionId, userId, door);
+			const written = await restoreSectionRow(
+				snapshot,
+				tmId,
+				sectionTipo,
+				sectionId,
+				userId,
+				door,
+				(keys) => {
+					keptKeys = keys;
+				},
+				principal,
+			);
 			await recordRecoverRow(sectionTipo, sectionId, userId);
 			return written;
 		});
@@ -184,6 +211,7 @@ export async function restoreSection(
 	// The restored TM row is NOT consumed: it stays history, and the recover row
 	// written above takes it off the deleted-records list (see the header). The
 	// session-SQO drop is apply_value's (the caller with a session).
+	return { keptKeys };
 }
 
 /**
@@ -241,6 +269,8 @@ export async function restoreSectionRow(
 	sectionId: number,
 	userId: number,
 	door?: ChangedKeysDoor,
+	onKept?: (keys: readonly string[]) => void,
+	principal?: Principal,
 ): Promise<Partial<Record<MatrixJsonbColumn, unknown>>> {
 	const image = await snapshotColumns(snapshot, tmId, sectionTipo, sectionId);
 	// THE VALUE GATES (C58, WC-2026-11-17-tm-restore-value-gates): every component
@@ -248,13 +278,27 @@ export async function restoreSectionRow(
 	// refuses the WHOLE restore (typed, before anything is written), a value they
 	// clean is written cleaned, never raw.
 	const columns = await gateReplayedColumns(image.columns);
-	await persistRecordColumns(
-		{ table: image.table, sectionTipo, sectionId },
-		columns,
-		{ userId },
-		{ actor: userId },
-		door,
-	);
+	// ROOT'S PASSWORD IS KEPT (S07-Q7, owner ruling 2026-11-27 —
+	// WC-2026-11-27-root-account-operator): a restore of the root user record
+	// writes every field of the snapshot EXCEPT dd133, which stays as stored — read
+	// by the chokepoint under the row lock. Inert on every other record.
+	const target = { table: image.table, sectionTipo, sectionId };
+	await withTransaction(async () => {
+		// THE PARENT-LINK RULE (RCD-21 sibling): every parent link the image adds
+		// over the live row — read under its lock, in this transaction.
+		await assertRestoredParentLinksAllowed(
+			{ principal, userId },
+			target,
+			restoredRelationKeys(columns),
+		);
+		await persistRecordColumns(
+			target,
+			columns,
+			{ userId },
+			{ actor: userId, keepRootPassword: true, ...(onKept === undefined ? {} : { onKept }) },
+			door,
+		);
+	});
 	return columns;
 }
 
@@ -293,6 +337,10 @@ export async function restoreSectionRow(
  * re-derived from today's thesaurus (the snapshot's is the delete-time chain),
  * the record's edges declared to the observer ledger — every target's mirror
  * lists the record again (CORE-1). Answers the columns AS WRITTEN.
+ *
+ * THE PARENT-LINK RULE (RCD-21 sibling): every parent link the image carries is
+ * ADDED by the birth and judged for `principal` (absent: the request's, else
+ * `actor`) — a refusal is one more collected refusal under a verdict.
  */
 export async function restoreAbsentSectionRow(
 	snapshot: unknown,
@@ -302,10 +350,22 @@ export async function restoreAbsentSectionRow(
 	stamp: { userId: number } | false,
 	actor: number,
 	judgeRestoredRow?: () => Promise<void>,
+	principal?: Principal,
 ): Promise<Partial<Record<MatrixJsonbColumn, unknown>> | null> {
 	const insert = async (refusals?: DedaloError[]) => {
 		const image = await snapshotColumns(snapshot, tmId, sectionTipo, sectionId, refusals);
 		const columns = await gateReplayedColumns(image.columns, refusals);
+		// THE PARENT-LINK RULE (RCD-21 sibling): a birth adds every link it carries.
+		await collectOrThrow(
+			() =>
+				assertRestoredParentLinksAllowed(
+					{ principal, userId: actor },
+					{ table: image.table, sectionTipo, sectionId },
+					restoredRelationKeys(columns),
+					true,
+				),
+			refusals,
+		);
 		return (await persistRecordBirth(
 			{ table: image.table, sectionTipo, sectionId },
 			columns,
@@ -317,6 +377,20 @@ export async function restoreAbsentSectionRow(
 	// ONE transaction (the caller's, when it has one): the row judged below may
 	// lack the keys the gates refused, and must never outlive the refusal.
 	return withTransaction(() => judgedInsert(insert, judgeRestoredRow));
+}
+
+/**
+ * Run a refusing check; with `refusals` (a {@link judgedInsert}) a typed refusal
+ * is COLLECTED — thrown after the caller's verdict, rolling the row back — never
+ * swallowed. Without it, it throws at once.
+ */
+async function collectOrThrow(check: () => Promise<void>, refusals?: DedaloError[]): Promise<void> {
+	try {
+		await check();
+	} catch (error) {
+		if (refusals === undefined || !(error instanceof DedaloError)) throw error;
+		refusals.push(error);
+	}
 }
 
 /**
@@ -619,6 +693,9 @@ async function authorizeComponentWrite(
 			level: 2,
 			sectionFloor: 1,
 			door: 'tool_time_machine.apply_value',
+			// Step 4b is asked by the restore's own law (assertRestoredKeysStored):
+			// a removal / shrink of a foreign key is served, an alias resolved.
+			membership: 'caller',
 			// A FIXED dataframe slot (dd560) is judged against its main (T0-4).
 			...(frameOf === undefined ? {} : { frameOf }),
 		},
@@ -710,6 +787,21 @@ export async function toolTimeMachineApplyValue(context: ToolActionContext): Pro
 				publicMessage: 'dry_run is not supported for a section restore',
 			});
 		}
+		// THE RECORD TARGET of a whole-record restore, asked whatever it changes. The
+		// per-record scope above runs for a positive id only and the component door
+		// below is asked per CHANGED key — so a restore of root (dd128/-1) that changes
+		// nothing (a snapshot equal to live, or one differing only in the password the
+		// chokepoint keeps, S07-Q7) reached the write with no gate at all: a non-root
+		// caller stamped its modified-by on root and ended every root session. The
+		// non-positive-id refusal is the save door's (assertRecordWriteTarget); the
+		// account's OWN record is its one exception, as at every write door.
+		await assertRecordWriteTarget(
+			sectionTipo,
+			sectionId,
+			context.principal,
+			'tool_time_machine.apply_value',
+			{ selfServiceAccountWrite: isActorsOwnUserRecord(context.principal, sectionTipo, sectionId) },
+		);
 		// THE WRITE DOOR of every component the restore CHANGES (cross-write:r3):
 		// the declarative 'tipo' gate read the (section, section) pair, which names
 		// no component — so on dd128 the own-record downgrade never applied, and a
@@ -727,7 +819,15 @@ export async function toolTimeMachineApplyValue(context: ToolActionContext): Pro
 		};
 		// Throws on refusal (the dispatch catch converts), so the activity row is
 		// appended only for a restore that actually landed.
-		await restoreSection(tmRow.data, tmRow.id, sectionTipo, sectionId, userId, door);
+		const { keptKeys } = await restoreSection(
+			tmRow.data,
+			tmRow.id,
+			sectionTipo,
+			sectionId,
+			userId,
+			door,
+			context.principal,
+		);
 		await logRecoverActivity(
 			context,
 			'RECOVER SECTION',
@@ -739,11 +839,18 @@ export async function toolTimeMachineApplyValue(context: ToolActionContext): Pro
 				top_tipo: sectionTipo,
 				table: (await getMatrixTableFromTipo(sectionTipo)) ?? 'matrix',
 				tm_id: matrixId,
+				// S07-Q7: the keys the restore left as stored (root's password) — names only.
+				...(keptKeys.length === 0 ? {} : { kept_keys: [...keptKeys] }),
 			},
 			sectionTipo,
 		);
 		dropRestoredSectionSqo(sectionTipo);
-		return ok(true, { requestId: toolRequestId(context) });
+		// The restore landed, minus root's password: say so (ERRORS_SPEC §3 notices).
+		const keptNotice = 'record.root_password_kept' as const;
+		const { label_key, retryable } = specOf(keptNotice);
+		const notices =
+			keptKeys.length === 0 ? undefined : [{ code: keptNotice, label_key, retryable }];
+		return ok(true, { requestId: toolRequestId(context), notices });
 	}
 
 	// COMPONENT restore.
@@ -793,9 +900,10 @@ export async function toolTimeMachineApplyValue(context: ToolActionContext): Pro
 		});
 	}
 	const writeTarget = { table, sectionTipo, sectionId };
-	// THE LANE LAW of this main (relations/main_lanes.ts): the write engine's
-	// own `isLangSlicedModel` (save_component.ts, PHP supports_translation &&
-	// !is_relation) — never the ontology `translatable` flag alone, which
+	// THE LANE LAW of this main (relations/main_lanes.ts, built by registry.ts
+	// `keyLaneLaw` inside mainIdentity): the write engine's own region law
+	// (`isLangSlicedKey` — a lang-sliced class, PHP supports_translation &&
+	// !is_relation, or a translatable media key) — never the ontology `translatable` flag alone, which
 	// mis-slices an ontology-non-translatable input_text (it slices on the
 	// `lg-nolan` the engine normalizes it to) — and, for a SLICED model only, the
 	// translatable flag, which decides whether the lg-nolan lane holds a value.
@@ -884,12 +992,18 @@ export async function toolTimeMachineApplyValue(context: ToolActionContext): Pro
 		// paired to its items) stands for this transaction, is never propagated,
 		// and the slot converges on truth after COMMIT — a referencer that left
 		// since is never written back as a phantom (record_write §3e).
-		await persistRestoredKeys(
+		const savePath = [{ column: column as MatrixJsonbColumn, key: tipo, value: restoredValue }];
+		// THE PARENT-LINK RULE (relations/parent_link_rule.ts, RCD-21 sibling): every parent link the restore adds over the
+		// locked live key — a stale row (before a regraft, a grant change) is judged.
+		await assertRestoredParentLinksAllowed(
+			{ principal: context.principal, userId },
 			writeTarget,
-			[{ column: column as MatrixJsonbColumn, key: tipo, value: restoredValue }],
-			{ userId },
-			{ actor: userId },
+			savePath,
 		);
+		// THE SECTION-MEMBERSHIP LAW (restore_common.ts, RCD-50 TM twin): a value
+		// under a key the record's section does not store is never written back.
+		await assertRestoredKeysStored(writeTarget, savePath);
+		await persistRestoredKeys(writeTarget, savePath, { userId }, { actor: userId });
 		// Restored items carry explicit ids; raise the counter so a later insert
 		// cannot mint a duplicate (PHP raises on every set_data). For a
 		// dataframe-paired main this is load-bearing: a duplicated main item id

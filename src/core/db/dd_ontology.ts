@@ -70,6 +70,8 @@ import { isValidTipo, isValidTld } from '../concepts/ontology.ts';
 import { DedaloError } from '../errors/dedalo_error.ts';
 import {
 	clearOntologyDerivedCaches,
+	currentOntologyGeneration,
+	mayMemoizeAt,
 	registerOntologyCacheClearer,
 } from '../ontology/cache_invalidation.ts';
 import { deriveLegacyMachineName } from '../ontology/machine_name.ts';
@@ -788,6 +790,21 @@ export async function listTiposWithApiConfig(): Promise<string[]> {
 	return rows.map((row) => row.tipo);
 }
 
+/**
+ * Every component_geolocation node that carries `properties.map_sources` (its
+ * ontology DEFAULT map sources), with its properties — what the CSP's direct
+ * tile hosts are computed from (geo/direct_tile_hosts_loader.ts). Read-only,
+ * uncached (the loader holds the result). Lives here so raw SQL stays confined
+ * to the db layer (sql_confinement tiering).
+ */
+export async function listGeolocationMapSourcesProperties(): Promise<
+	{ tipo: string; properties: unknown }[]
+> {
+	return (await sql.unsafe(
+		`SELECT tipo, properties FROM dd_ontology WHERE model = 'component_geolocation' AND properties ? 'map_sources'`,
+	)) as { tipo: string; properties: unknown }[];
+}
+
 /** One node that DECLARES a request_config (readDdOntologyRequestConfigRows). */
 export interface DdOntologyRequestConfigRow {
 	tipo: string;
@@ -905,11 +922,13 @@ export async function getActiveTlds(): Promise<string[]> {
 	if (activeTldsCache !== null) {
 		return activeTldsCache;
 	}
+	const generation = currentOntologyGeneration();
 	const rows = (await sql`SELECT tld FROM dd_ontology GROUP BY tld`) as { tld: string | null }[];
-	activeTldsCache = rows
+	const tlds = rows
 		.map((row) => row.tld)
 		.filter((tld): tld is string => tld !== null && tld !== '');
-	return activeTldsCache;
+	if (mayMemoizeAt(generation)) activeTldsCache = tlds;
+	return tlds;
 }
 
 /**
@@ -971,13 +990,15 @@ export async function getPopulatedTlds(): Promise<string[]> {
 	if (populatedTldsCache !== null) {
 		return populatedTldsCache;
 	}
+	const generation = currentOntologyGeneration();
 	const rows = (await sql`
 		SELECT tld FROM dd_ontology WHERE tipo <> tld || '0' GROUP BY tld
 	`) as { tld: string | null }[];
-	populatedTldsCache = rows
+	const tlds = rows
 		.map((row) => row.tld)
 		.filter((tld): tld is string => tld !== null && tld !== '');
-	return populatedTldsCache;
+	if (mayMemoizeAt(generation)) populatedTldsCache = tlds;
+	return tlds;
 }
 
 /**

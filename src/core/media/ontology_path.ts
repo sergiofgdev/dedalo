@@ -39,6 +39,7 @@ import { memoizedReadMatrixRecord } from '../db/record_memo.ts';
 import { DedaloError } from '../errors/index.ts';
 import { getMatrixTableFromTipo, getModelByTipo, getNode } from '../ontology/resolver.ts';
 import { readComponentItems } from '../resolve/component_data.ts';
+import { assertImageIdNotTranslatable } from './image_id_siblings.ts';
 import { assertMediaFileStem, type MediaIdentity, type MediaPathOptions } from './path.ts';
 
 /**
@@ -80,6 +81,11 @@ export const SECTION_SCOPED_PATH_OPTION_CALLERS: ReadonlyArray<{
 			'caches options per (section, component) and reads only relativeDir, so the image_id stem never matters to it — but a record-scoped additional_path bucket does: a record with a named bucket is exported from the numeric one (neighbour of T1-10, not fixed by it)',
 	},
 	{
+		file: 'src/core/media/stem_address.ts',
+		reason:
+			"NOT migration debt: the media-address probe (RCD-37) compares OTHER records' addresses with the owner's, and a holder's stored stem must not be re-asserted by the record form (a holder with a bad stem would then block every other record's claim). It takes the section-scoped options for initial_media_path + max_items_folder and completes the bucket itself through resolveAdditionalPathOverride (record-scoped) — the stem is the probed value, never read from the row",
+	},
+	{
 		file: 'src/core/media/stem_rules.ts',
 		reason:
 			'NOT migration debt: the stem LOCK (T1-10 OD-3 ruled c, filesUnderStem) builds the locations of the STORED image_id stem — the value a save is about to replace — so it must not go through the record form, whose resolveFileIdOverride re-asserts that very value (a bad stored stem must stay replaceable). It takes the section-scoped options and completes the bucket itself through resolveAdditionalPathOverride (record-scoped) and the stored stem as fileIdOverride',
@@ -101,6 +107,8 @@ export async function resolveMediaPathOptions(
 	sectionId?: number,
 	scope: RecordScope = {},
 ): Promise<MediaPathOptions> {
+	// a translatable image naming its files by image_id is refused before any path is built
+	await assertImageIdNotTranslatable(componentTipo);
 	const componentNode = await getNode(componentTipo);
 	const sectionNode = await getNode(sectionTipo);
 
@@ -212,6 +220,7 @@ export async function completeMediaPathOptions(
 	identity: MediaIdentity,
 	options: MediaPathOptions,
 ): Promise<MediaPathOptions> {
+	await assertImageIdNotTranslatable(identity.componentTipo);
 	const needsBucket = options.additionalPathOverride === undefined;
 	const needsStem = options.fileIdOverride === undefined;
 	if (!needsBucket && !needsStem) return options;
@@ -261,6 +270,7 @@ export async function resolveFileIdOverride(
 	record?: MatrixRecord | null | RecordSource,
 ): Promise<string | null> {
 	if ((await getModelByTipo(componentTipo)) !== 'component_image') return null;
+	await assertImageIdNotTranslatable(componentTipo);
 	const properties = ((await getNode(componentTipo))?.properties ?? {}) as { image_id?: unknown };
 	const siblingTipo = properties.image_id;
 	if (typeof siblingTipo !== 'string' || siblingTipo === '') return null;
@@ -316,16 +326,27 @@ export async function resolveAdditionalPathOverride(
 export function normalizeAdditionalPath(raw: string): string {
 	let value = raw.trim();
 	if (value === '') return '';
+	// Every refusal is TYPED (RCD-37 review): the address probe skips a holder the
+	// path law refuses by its code, and an untyped arm turned it into a 500.
 	if (value.includes('\0')) {
-		throw new Error('additional_path value contains a NUL byte');
+		throw new DedaloError('media.invalid_identifier', {
+			message: 'additional_path value contains a NUL byte',
+		});
 	}
 	// The folder reaches HTML attributes VERBATIM: a glyph URL is an `<img src>`,
 	// and the published render html-entity-decodes its whole output (PHP parity),
 	// so an escaped quote comes back as a real one and closes the attribute.
-	// No legitimate folder name needs these characters (T0-10).
-	if (/["<>]/.test(value)) {
+	// No legitimate folder name needs these characters (T0-10). And the folder is
+	// spelled RAW in the same URLs and href as the file stem (mediaUrlOf,
+	// defaultRasterUrl, the client, the SVG envelope's xlink:href), so it obeys the
+	// stem's URL law too (RCD-17 review): `#` `?` end a URL path, `%` starts an
+	// escape, `&` starts an XML entity, a browser reads `\` as `/` and drops a tab
+	// or newline — the folder on disk would never be the one requested. Interior
+	// `/` stays (multi-segment). A control character IS the refusal (lint note).
+	// biome-ignore lint/suspicious/noControlCharactersInRegex: the control range IS the refusal
+	if (/["<>&#?%\\\u0001-\u001f\u007f]/.test(value)) {
 		throw new DedaloError('media.invalid_identifier', {
-			message: `additional_path value '${raw}' contains a character refused in a media path (" < >)`,
+			message: `additional_path value '${raw}' contains a character refused in a media path (a control character or one of " < > \\ & # ? %)`,
 		});
 	}
 	if (!value.startsWith('/')) value = `/${value}`;
@@ -333,7 +354,9 @@ export function normalizeAdditionalPath(raw: string): string {
 	if (value === '') return '';
 	for (const segment of value.slice(1).split('/')) {
 		if (segment === '.' || segment === '..') {
-			throw new Error(`additional_path value '${raw}' escapes the media tree`);
+			throw new DedaloError('media.invalid_identifier', {
+				message: `additional_path value '${raw}' escapes the media tree`,
+			});
 		}
 	}
 	return value;

@@ -29,10 +29,51 @@
  * problem+json. Documentation assets are not part of the data wire contract.
  */
 
-import { readFileSync, existsSync } from 'fs';
+import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { config } from '../config';
-import { html, yaml, binary, json } from '../utils/response';
+import { stripBasePath } from '../utils/base-path';
+import { binary, html, json, yaml } from '../utils/response';
+
+/**
+ * NO THIRD PARTY, ENFORCED BY THE BROWSER. "Offline" above is about what the pages LINK; the
+ * renderers are vendored bundles with network defaults of their own (measured 2026-11-30:
+ * Swagger UI asked validator.swagger.io for a badge, handing it the site's spec URL; Scalar
+ * loaded its fonts from fonts.scalar.com). Each known default is switched off in the page's
+ * own config below, and this policy is the part that does not depend on knowing them: every
+ * docs page is served with it, so a request, image, font, style, script or worker from any
+ * origin but this one is refused by the browser — also the next default a package upgrade
+ * brings. Inline script/style are the shell pages' own; 'unsafe-eval' is not granted.
+ * Gate: tests/docs-no-third-party.test.ts.
+ */
+export const DOCS_CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "font-src 'self' data:",
+  "connect-src 'self'",
+  "worker-src 'self' blob:",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+].join('; ');
+
+/**
+ * Every answer of the docs surface leaves through here: the three shell pages AND the vendored
+ * packages' files, which include HTML of their own (swagger-ui-dist/index.html loads a spec
+ * from petstore.swagger.io when opened).
+ */
+function underDocsPolicy(res: Response): Response {
+  res.headers.set('Content-Security-Policy', DOCS_CONTENT_SECURITY_POLICY);
+  res.headers.set('Referrer-Policy', 'no-referrer');
+  return res;
+}
+
+/** A docs shell page: HTML under the no-third-party policy. */
+function docsPage(content: string): Response {
+  return underDocsPolicy(html(content));
+}
 
 /** Extension → Content-Type for the renderer bundles. Unknown types fall back to
  *  octet-stream: a served asset never guesses a type it cannot vouch for. */
@@ -114,7 +155,7 @@ function serveStaticFile(packageName: string, filename: string): Response {
 /**
  * URL tail → the ONE asset filename it may name.
  *
- * Strips the deployment's BASE_PATH and the route prefix, then rejects anything
+ * Strips the deployment's BASE_PATH (utils/base-path.ts, as the router) and the route prefix, then rejects anything
  * still containing `..` OR `/`. That leaves a flat filename with no directory
  * component at all: not "traversal is filtered out" but "a path is not
  * expressible in the first place". It reads the raw `url.pathname`, which is
@@ -124,11 +165,8 @@ function serveStaticFile(packageName: string, filename: string): Response {
  *
  * Throws rather than returning a Response so callers cannot forget to handle it.
  */
-function extractAssetFilename(pathname: string, basePath: string, prefix: string): string {
-  let path = pathname;
-  if (basePath && path.startsWith(basePath)) {
-    path = path.slice(basePath.length);
-  }
+function extractAssetFilename(pathname: string, prefix: string): string {
+  let path = stripBasePath(pathname);
   if (path.startsWith(prefix)) {
     path = path.slice(prefix.length);
   }
@@ -144,11 +182,12 @@ function extractAssetFilename(pathname: string, basePath: string, prefix: string
  * Self-contained by construction: the CSS is inline and the logo is read off
  * disk and embedded as a base64 data: URI, so the page needs no asset route of
  * its own and survives with no network. A missing/unreadable logo degrades to
- * no logo — documentation is still worth serving without its picture.
+ * no logo — documentation is still worth serving without its picture. Its links
+ * are BASE_PATH-built (BASE_PATH + route path), like every self-link.
  */
-export async function handleDocs(req: Request): Promise<Response> {
+export async function handleDocs(_req: Request): Promise<Response> {
   const basePath = config.BASE_PATH || '';
-  
+
   let logoBase64 = '';
   try {
     // NOTE: the directory really is spelled "asests" on disk.
@@ -164,7 +203,7 @@ export async function handleDocs(req: Request): Promise<Response> {
     ? `<img src="data:image/png;base64,${logoBase64}" alt="Dédalo Coding" style="width: 100%; height: 100%; object-fit: contain; filter: drop-shadow(0 0 15px rgba(247, 138, 28, 0.3));" />`
     : '';
 
-  return html(`<!DOCTYPE html>
+  return docsPage(`<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8"/>
@@ -425,15 +464,13 @@ export async function handleDocs(req: Request): Promise<Response> {
  * fetched by the BROWSER, so every URL in here must be one the browser can
  * reach — i.e. prefixed with the path the API is actually mounted at.
  */
-export async function handleSwaggerUI(req: Request): Promise<Response> {
-  const url = new URL(req.url);
-  // The mount prefix is recovered from the request path itself rather than read
-  // from config.BASE_PATH (which is what the other two pages do). Under a normal
-  // deployment the two agree, since this handler only runs at BASE_PATH + the
-  // suffix being stripped here.
-  const basePath = url.pathname.replace(/\/docs\/swagger$/, '');
+export async function handleSwaggerUI(_req: Request): Promise<Response> {
+  // From BASE_PATH, as every self-link — NEVER from the request path: behind a proxy that
+  // strips the mount prefix the request path no longer carries the prefix the browser needs,
+  // and the page loaded with every asset and the spec at the site root (404, a blank page).
+  const basePath = config.BASE_PATH || '';
 
-  return html(`<!DOCTYPE html>
+  return docsPage(`<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
@@ -459,6 +496,8 @@ export async function handleSwaggerUI(req: Request): Promise<Response> {
         plugins: [SwaggerUIBundle.plugins.DownloadUrl],
         layout: "StandaloneLayout",
         deepLinking: true,
+        // null = no validator badge: the default asks validator.swagger.io, with this site's spec URL
+        validatorUrl: null,
         showExtensions: true,
         showCommonExtensions: true
       });
@@ -480,7 +519,7 @@ export async function handleSwaggerUI(req: Request): Promise<Response> {
 export async function handleScalarUI(_req: Request): Promise<Response> {
   const basePath = config.BASE_PATH || '';
 
-  return html(`<!DOCTYPE html>
+  return docsPage(`<!DOCTYPE html>
 <html>
 <head>
   <title>Dédalo API v2 - Scalar</title>
@@ -499,7 +538,18 @@ export async function handleScalarUI(_req: Request): Promise<Response> {
   <script>
     try {
       if (typeof Scalar !== 'undefined' && Scalar.createApiReference) {
-        Scalar.createApiReference('#scalar-app', { spec: { url: '${basePath}/openapi.yaml' } });
+        // Every default of the bundle that reaches (or links the reader to) a server of Scalar's is off:
+        // its hosted fonts, telemetry, the AI agent and MCP panels, the share/deploy developer tools and
+        // the "open in client.scalar.com" button, which carries this site's spec URL.
+        Scalar.createApiReference('#scalar-app', {
+          url: '${basePath}/openapi.yaml',
+          withDefaultFonts: false,
+          telemetry: false,
+          agent: { disabled: true },
+          mcp: { disabled: true },
+          showDeveloperTools: 'never',
+          hideClientButton: true
+        });
       } else {
         throw new Error('Scalar library not loaded');
       }
@@ -522,8 +572,8 @@ export async function handleScalarUI(_req: Request): Promise<Response> {
 export async function handleSwaggerAssets(req: Request): Promise<Response> {
   const url = new URL(req.url);
   try {
-    const filename = extractAssetFilename(url.pathname, config.BASE_PATH, '/docs/swagger/');
-    return serveStaticFile('swagger-ui-dist', filename);
+    const filename = extractAssetFilename(url.pathname, '/docs/swagger/');
+    return underDocsPolicy(serveStaticFile('swagger-ui-dist', filename));
   } catch {
     return json({ error: 'Invalid asset path', status: 400 }, 400);
   }
@@ -544,16 +594,16 @@ export async function handleSwaggerAssets(req: Request): Promise<Response> {
 export async function handleScalarAssets(req: Request): Promise<Response> {
   const url = new URL(req.url);
   try {
-    const filename = extractAssetFilename(url.pathname, config.BASE_PATH, '/docs/scalar/');
+    const filename = extractAssetFilename(url.pathname, '/docs/scalar/');
 
     if (filename === 'style.css') {
-      return serveStaticFile('@scalar/api-reference', 'dist/style.css');
+      return underDocsPolicy(serveStaticFile('@scalar/api-reference', 'dist/style.css'));
     }
     if (filename === 'standalone.js') {
-      return serveStaticFile('@scalar/api-reference', 'dist/browser/standalone.js');
+      return underDocsPolicy(serveStaticFile('@scalar/api-reference', 'dist/browser/standalone.js'));
     }
 
-    return serveStaticFile('@scalar/api-reference', `dist/browser/${filename}`);
+    return underDocsPolicy(serveStaticFile('@scalar/api-reference', `dist/browser/${filename}`));
   } catch {
     return json({ error: 'Invalid asset path', status: 400 }, 400);
   }
@@ -567,11 +617,33 @@ export async function handleScalarAssets(req: Request): Promise<Response> {
  * exposed as a first-class route rather than hidden behind /docs.
  */
 export async function handleOpenApiSpec(_req: Request): Promise<Response> {
+  let spec: string;
   try {
     const specPath = join(import.meta.dir, '..', 'docs', 'openapi.yaml');
-    const spec = readFileSync(specPath, 'utf-8');
-    return yaml(spec);
+    spec = readFileSync(specPath, 'utf-8');
   } catch {
     return json({ error: 'OpenAPI spec not found', status: 500 }, 500);
   }
+  try {
+    return yaml(withDeploymentServers(spec));
+  } catch {
+    return json({ error: 'OpenAPI spec has no servers block to place this deployment in', status: 500 }, 500);
+  }
+}
+
+/** The spec file's `servers:` block: one entry, the default deployment. Matched exactly, once. */
+const SERVERS_BLOCK = /^servers:\n {2}- url: [^\n]*\n {4}description: [^\n]*$/gm;
+
+/**
+ * The spec with `servers` naming THIS deployment's mount path (BASE_PATH, `/` when served
+ * from the root) instead of the file's default: "Try it out" in both renderers, and any
+ * client generated from the served spec, address the API where it actually is. The value
+ * passes config.ts basePathSchema (unreserved URL characters only), so it is a plain YAML
+ * scalar. A spec whose servers block changed shape throws: the replacement must never
+ * silently leave the file's default in place.
+ */
+export function withDeploymentServers(spec: string, basePath: string = config.BASE_PATH): string {
+  const found = spec.match(SERVERS_BLOCK) ?? [];
+  if (found.length !== 1) throw new Error(`openapi.yaml: expected exactly one servers block, found ${found.length}`);
+  return spec.replace(SERVERS_BLOCK, `servers:\n  - url: ${basePath || '/'}\n    description: This deployment (BASE_PATH)`);
 }

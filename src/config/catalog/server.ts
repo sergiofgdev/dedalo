@@ -156,6 +156,37 @@ re-renders the units from the install's plan. Without the check a path moved in 
 place the unit does not allow would fail at its first write, in the middle of an upload or a
 backup. Unset (every installation that is not a production systemd instance): no check.`,
 	},
+	DEDALO_PROXY_BODY_LIMITS: {
+		// Written by whoever renders the web server's body limits
+		// (src/core/api/proxy_body_limits.ts PROXY_LIMITS_KEY): the production
+		// installer's server drop-in, the container stacks' compose environment. Read by
+		// check_config (area_maintenance/widgets/proxy_body_limits_check.ts). Empty = unset
+		// (no check): a compose line with no value, and the gate's way to shadow the
+		// ../private/.env fallback of readEnv.
+		type: 'string',
+		scope: 'environment',
+		default: undefined,
+		emptyIsUnset: true,
+		heading: 'The request-body limits the web server in front was given',
+		typeLabel: 'api=<bytes>,upload=<bytes>',
+		typeSuffix: '(set by the installer’s systemd drop-in or the container stack; unset = no check)',
+		doc: `Set by whoever wrote the web server's request-body limits, never by hand: the
+production installer puts it in the instance's systemd drop-in, from the same values it wrote
+into the site; the container stacks set it in their compose file to the limits their nginx
+files carry. It records those two limits in bytes — \`api\`, every request but an API upload,
+and \`upload\`, one API multipart upload chunk.
+
+The engine derives the limits the web server NEEDS from its own caps
+(\`SERVER_MAX_JSON_BODY_AUTH_BYTES\` and \`SERVER_MAX_BODY_BYTES\`, each plus an eighth, at
+least 1 MiB, rounded up to whole MiB) and the Maintenance **Check config** card reports an
+error when they differ from this record: a cap raised after the site was written means the
+web server refuses, with a bare 413, bodies the engine would accept. Raise the web server's
+limit to the value the error names, then this record with it — on a production instance both
+at once with the installer's \`--refresh-units\` (the site, this drop-in record and the install
+record re-rendered from \`private/.env\`; then restart the instance), on a container stack
+\`DEDALO_PROXY_BODY_LIMITS\` in its \`.dedalo.env\`. A value not in the
+\`api=<bytes>,upload=<bytes>\` form is reported too. Unset (a host set up by hand): no check.`,
+	},
 	DEDALO_CONTAINER_IMAGE: {
 		// Read from the PROCESS environment only (src/core/update/image_source.ts):
 		// the container stack declares the image it runs. Not DEDALO_IMAGE_*: that
@@ -242,12 +273,90 @@ always uploads large files in chunks, so a single request only ever has to carry
 The per-file limit is \`DEDALO_UPLOAD_MAX_SIZE_BYTES\`, and the chunk size is
 \`DEDALO_UPLOAD_SERVICE_CHUNK_FILES\`.
 
-Raise it only if a legitimate single request genuinely needs more, and remember the web
-server has its own limit — in nginx, \`client_max_body_size\` — which will reject the request
-first if it is lower.
+Raise it only if a legitimate single request genuinely needs more. The web server has its own
+limit on an upload request, which refuses it first if it is lower. The production installer writes the web server's limit
+from the value in this instance's \`private/.env\` when it plans the install (its Review), so an
+install over an instance that already sets it follows it. On a production instance, a value
+raised AFTER the install has ONE path: run the installer's \`--refresh-units\` as root, which
+re-renders the site, the server drop-in's \`DEDALO_PROXY_BODY_LIMITS\` and the install record
+together from this \`private/.env\`, then restart the instance. A \`deploy/\` file or the Docker
+stack's nginx site carries the default: the Maintenance **Check config** card then reports the
+mismatch (\`DEDALO_PROXY_BODY_LIMITS\`) and names the web server limit to set — the new value
+plus headroom (an eighth, at least 1 MiB, rounded up to whole MiB).
 
 \`\`\`bash
 SERVER_MAX_BODY_BYTES=268435456
+\`\`\``,
+	},
+	SERVER_MAX_JSON_BODY_ANON_BYTES: {
+		type: 'number',
+		scope: 'operator',
+		default: 64 * 1024,
+		clamp: { min: 1024 },
+		heading: 'Defining the maximum API body size for a caller without a session',
+		typeLabel: 'int',
+		doc: `The ceiling, in bytes, on the JSON body of an API request sent WITHOUT a live
+session (the login form, the language picker, anything a visitor can reach). It is checked
+before the body is read into memory and before it is parsed, so a large anonymous body costs
+the server nothing: it is refused with \`request.body_too_large\`.
+
+Default \`65536\` (64 KiB): a login carries a user name and a password, nothing more.
+Lower it if you like; there is no legitimate reason to raise it.
+
+\`\`\`bash
+SERVER_MAX_JSON_BODY_ANON_BYTES=65536
+\`\`\``,
+	},
+	SERVER_MAX_JSON_BODY_AUTH_BYTES: {
+		type: 'number',
+		scope: 'operator',
+		default: 8 * 1024 * 1024,
+		clamp: { min: 64 * 1024 },
+		heading: 'Defining the maximum API body size for a logged-in user',
+		typeLabel: 'int',
+		doc: `The ceiling, in bytes, on the JSON body of an API request sent WITH a live session.
+It is checked before the body is read into memory and before it is parsed; a larger body is
+refused with \`request.body_too_large\`. Media uploads do not count against it: they travel
+as multipart chunks, bounded by \`SERVER_MAX_BODY_BYTES\`.
+
+Default \`8388608\` (8 MiB), far above any record save the client sends. Raise it only if a
+legitimate save of one record genuinely needs more. The web server allows this value plus
+headroom (9 MiB with the default) on every request that is not an upload, and refuses anything
+larger before the engine sees it. The production installer writes the web server's limit
+from the value in this instance's \`private/.env\` when it plans the install (its Review), so an
+install over an instance that already sets it follows it. On a production instance, a value
+raised AFTER the install has ONE path: run the installer's \`--refresh-units\` as root, which
+re-renders the site, the server drop-in's \`DEDALO_PROXY_BODY_LIMITS\` and the install record
+together from this \`private/.env\`, then restart the instance. A \`deploy/\` file or the Docker
+stack's nginx site carries the default: the Maintenance **Check config** card then reports the
+mismatch (\`DEDALO_PROXY_BODY_LIMITS\`) and names the web server limit to set — the new value
+plus headroom (an eighth, at least 1 MiB, rounded up to whole MiB).
+
+\`\`\`bash
+SERVER_MAX_JSON_BODY_AUTH_BYTES=8388608
+\`\`\``,
+	},
+	SERVER_JSON_BODY_READ_TIMEOUT_MS: {
+		type: 'number',
+		scope: 'operator',
+		default: 120_000,
+		// max: one hour, inside setTimeout's 2^31-1 ms range (a larger delay fires at once).
+		clamp: { min: 1000, max: 3_600_000 },
+		heading: 'Defining how long an API request may take to send its body',
+		typeLabel: 'int',
+		doc: `The most time, in milliseconds, the server waits for the WHOLE JSON body of an API
+request to arrive. A body still arriving after it is refused with \`request.body_timeout\`.
+The server's idle timeout does not cover this: it restarts with every byte, so a client sending
+one byte at a time could otherwise hold a connection open indefinitely. Media uploads do not
+count against it: they travel as multipart chunks on their own path.
+
+Default \`120000\` (2 minutes): the largest body a logged-in user may send
+(\`SERVER_MAX_JSON_BODY_AUTH_BYTES\`, 8 MiB) arrives well within it on any working link.
+Raise it only for installations reached over very slow connections; values are kept between
+\`1000\` and \`3600000\` (one hour).
+
+\`\`\`bash
+SERVER_JSON_BODY_READ_TIMEOUT_MS=120000
 \`\`\``,
 	},
 	SERVER_SHUTDOWN_GRACE_MS: {

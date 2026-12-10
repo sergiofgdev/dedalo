@@ -45,7 +45,7 @@ Each action is recorded as six typed columns:
 
 | field | component tipo | matrix column | source |
 | --- | --- | --- | --- |
-| IP / host | `dd544` | `string` | the resolved client host (`::1` / `127.0.0.1` → `localhost`) |
+| IP / host | `dd544` | `string` | the resolved client host (`::1` / `127.0.0.1` → `localhost`; no client → `unknown`, never empty) |
 | WHO | `dd543` | `relation` | a locator into the Users section (`dd128`) for the acting user |
 | WHAT | `dd545` | `relation` | a locator into `dd42` — the event code |
 | WHERE | `dd546` | `string` | the `tipo` being acted on |
@@ -97,7 +97,7 @@ is no deferred queue and no shutdown flush.
 | `LOG OUT` | `src/core/api/handlers/dd_utils_api.ts` — the `quit` action, before the session is destroyed |
 | `NEW` | `src/core/api/handlers/dd_core_api.ts` — the `create` action |
 | `SAVE` | `src/core/api/handlers/dd_core_api.ts` — after a component save |
-| `SAVE` (on the maintenance area, `dd88`) | `src/core/security/legacy_password_migration.ts` — one entry per run of the v6 password conversion, dry or executed, from the **Legacy passwords** panel and from `bun run dedalo:migrate-passwords`: `action: 'legacy_passwords.migrate'`, `via` (`panel` / `cli`), `execute` (`false` for a dry run), the converted user `section_id`s and the counts. The panel works through the accounts 25 at a time and each batch is its own entry. Never a credential value, a hash or the v6 key values. A run that converts more than 200 accounts is split over several entries (`part` / `parts`). Like every activity entry it is best-effort: a failed write is reported in the server log and the conversion stands |
+| `SAVE` (on the maintenance area, `dd88`) | `src/core/security/legacy_password_migration.ts` — one entry per run of the v6 password conversion, dry or executed, from the **Legacy passwords** panel and from `bun run dedalo:migrate-passwords`: `action: 'legacy_passwords.migrate'`, `via` (`panel` / `cli`), `execute` (`false` for a dry run), the converted user `section_id`s and the counts. The panel works through the accounts 25 at a time and each batch is its own entry; every entry of one run (one panel click, one command-line invocation) carries the same `run_id`, which links them. The command line prints it. Never a credential value, a hash or the v6 key values. A run that converts more than 200 accounts is split over several entries (`part` / `parts`). Like every activity entry it is best-effort: a failed write is reported in the server log and the conversion stands |
 | `DELETE` | `src/core/api/handlers/dd_core_api.ts` — after a record delete, per deleted record |
 | `LOAD EDIT` / `LOAD LIST` | `src/core/api/handlers/dd_core_api.ts` — `logReadActivity`, on a section or area read |
 | `UPLOAD COMPLETE` | `tools/tool_upload/server/index.ts` — after the uploaded file is processed and persisted |
@@ -152,7 +152,7 @@ including any added later — inherits it.
 | `logActivity(entry, now?)` | Append one `matrix_activity` row. Returns early — no write — when `entry.what` has no mapped `dd42` code, when the tipo is empty, when the tipo is the activity section's own, or when the action's section keeps no history. **Never throws.** |
 | `activitySectionOf(entry)` | The action's section: `data.section_tipo` when set, else the WHERE tipo. What the history-free skip reads. |
 | `ActivityEntry` | The input shape: `{ what, tipo, userId, host, data }`. |
-| `hostFromClientIp(clientIp)` | Resolve the `dd544` host value: loopback becomes `localhost`, a missing address becomes `unknown`. Use it rather than re-deriving the rule. |
+| `hostFromClientIp(clientIp)` | Resolve the `dd544` host value: loopback becomes `localhost`, a missing or blank address (a background scope's `clientIp: ''`) becomes `UNKNOWN_ACTIVITY_HOST` (`unknown`). Use it rather than re-deriving the rule; `logActivity` applies it again to every entry, so no row stores an empty host. |
 | `ANONYMOUS_USER_ID` | The WHO used when no one is authenticated (`-666`). |
 
 `ActivityEntry` fields:
@@ -216,6 +216,11 @@ console.error('activity log write failed (swallowed):', error);
 
 ```ts
 import { hostFromClientIp, logActivity } from './activity_log.ts';
+import { saveRequestLang } from '../../section/record/save_request_lang.ts';
+
+// The lang the save request speaks: source.lang, else the request's data lang
+// for a translatable component and lg-nolan for any other.
+const requestLang = await saveRequestLang(source.tipo, source.lang);
 
 await logActivity({
     what: 'SAVE',                 // → dd42 code 5
@@ -224,7 +229,7 @@ await logActivity({
     host: hostFromClientIp(context.clientIp),
     data: {
         msg: 'Saved component data',
-        lang: source.lang ?? 'lg-nolan',
+        lang: requestLang,
         tipo: source.tipo,
     },
 });

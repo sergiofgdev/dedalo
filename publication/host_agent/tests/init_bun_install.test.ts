@@ -14,7 +14,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { scratchDir } from '../../../test/helpers/scratch_dir';
-import { initExec } from '../src/exec';
+import { initExec, provisionSpawner } from '../src/exec';
 import type { ExecResult } from '../src/provision/exec_contract';
 import { sha256Hex } from '../src/provision/init/bun_asset';
 import { BUN_EXTRACT_DIR_NAME, BunInstallFailed, type BunInstallPorts, BunInstallRefused, installBun } from '../src/provision/init/bun_install';
@@ -44,7 +44,7 @@ interface FakeWorld {
 
 function world(): FakeWorld {
   const dirs = new Map<string, { uid: number; mode: number; symlink?: boolean }>();
-  for (const d of ['/var', '/var/lib', '/var/lib/dd_init', '/var/lib/dd_init/inst', '/opt']) dirs.set(d, { uid: 0, mode: 0o755 });
+  for (const d of ['/', '/var', '/var/lib', '/var/lib/dd_init', '/var/lib/dd_init/inst', '/opt']) dirs.set(d, { uid: 0, mode: 0o755 });
   const files = new Map<string, { bytes: Uint8Array; uid: number; mode: number }>();
   files.set('/var/lib/dd_init/inst/stage/bun/bun-linux-x64.zip', { bytes: ZIP, uid: 0, mode: 0o600 });
   return { files, dirs, calls: [], versions: new Map(), unzipCode: 0, sizes: new Map() };
@@ -262,7 +262,49 @@ describe('installBun (fake ports)', () => {
   test('a failing post-write --version without a previous file says so', () => {
     const w = world();
     w.versions.set('/opt/bun', { code: 0, stdout: '0.0.1\n', stderr: '' });
-    expect(() => installBun(ARCHIVE, null, PIN, CPU, '/opt/bun', fakePorts(w))).toThrow(/no previous bun_bin/);
+    expect(() => installBun(ARCHIVE, null, PIN, CPU, '/opt/bun', fakePorts(w))).toThrow(/no previous bun_bin of root's own/);
+  });
+
+  /**
+   * RCX-112: root runs a Bun only when the file and every directory above it are root's alone.
+   * `--version` RUNS the file, so nothing an account wrote or can swap is ever asked its version.
+   */
+  test('an extracted binary that is not root\'s alone is never run, and nothing is written', () => {
+    for (const plant of [
+      (w: FakeWorld) => w.dirs.set('/var/lib/dd_init', { uid: 1001, mode: 0o755 }),
+      (w: FakeWorld) => w.dirs.set('/var/lib/dd_init/inst', { uid: 0, mode: 0o775 }),
+      (w: FakeWorld) => w.dirs.set('/var/lib', { uid: 0, mode: 0o755, symlink: true }),
+    ]) {
+      const w = world();
+      plant(w);
+      expect(() => installBun(ARCHIVE, null, PIN, CPU, '/opt/bun', fakePorts(w))).toThrow(/was not run \(root runs only a program that is root's alone\)/);
+      expect(w.calls.filter(c => c.startsWith('version') || c.startsWith('write'))).toEqual([]);
+    }
+    const w = world();
+    const ports = fakePorts(w);
+    const unzip = ports.exec.unzipBun;
+    (ports.exec as { unzipBun: typeof unzip }).unzipBun = (zip, asset, dest) => {
+      const result = unzip(zip, asset, dest);
+      (w.files.get(`${dest}/bun`) as { uid: number }).uid = 1001;
+      return result;
+    };
+    expect(() => installBun(ARCHIVE, null, PIN, CPU, '/opt/bun', ports)).toThrow(/bun_extract\/bun is not root's \(uid 1001\)/);
+    expect(w.calls.filter(c => c.startsWith('version') || c.startsWith('write'))).toEqual([]);
+  });
+
+  test("a previous bun_bin an account owned is replaced, and never written back as root's on a failed check", () => {
+    const w = world();
+    w.files.set('/opt/bun', { bytes: enc.encode('OLD bun'), uid: 1001, mode: 0o755 });
+    w.versions.set('/opt/bun', { code: 126, stdout: '', stderr: '' });
+    expect(() => installBun(ARCHIVE, null, PIN, CPU, '/opt/bun', fakePorts(w))).toThrow(/no previous bun_bin of root's own/);
+    expect(w.calls.filter(c => c.startsWith('write'))).toEqual(['write /opt/bun 755 0:0 new']);
+    // The account's file was never asked its version: the only target run is the one root wrote.
+    expect(w.calls.filter(c => c === 'version /opt/bun')).toHaveLength(1);
+    const writable = world();
+    writable.files.set('/opt/bun', { bytes: enc.encode('OLD bun'), uid: 0, mode: 0o775 });
+    writable.versions.set('/opt/bun', { code: 126, stdout: '', stderr: '' });
+    expect(() => installBun(ARCHIVE, null, PIN, CPU, '/opt/bun', fakePorts(writable))).toThrow(/no previous bun_bin of root's own/);
+    expect(writable.calls.filter(c => c.startsWith('write'))).toEqual(['write /opt/bun 755 0:0 new']);
   });
 
   test('a replaced file is reported', () => {
@@ -285,25 +327,29 @@ describe('installBun (fake ports)', () => {
 
 const SCRATCH = scratchDir('dd_p5_bun_install', { realpath: true });
 
+const asRoot = (uid: number): number => (uid === process.getuid?.() ? 0 : uid);
+
+/** lstat with the ONE seam (the ports' and the exec door's probe alike). */
+function realLstat(path: string): { type: 'file' | 'dir' | 'symlink' | 'other'; uid: number; mode: number } | null {
+  // The scenario is SCRATCH and below. Its ancestors are the test host's own tmpdir chain,
+  // which installBun rightly refuses on Linux (/tmp is root 1777: writable by others) and
+  // which no install would place bun_bin under; they read as the root-owned 0755 chain a
+  // real host has above /opt. The ancestor refusals are the fake-ports tests' job above.
+  if (path === '/' || SCRATCH.startsWith(`${path}/`)) return { type: 'dir', uid: 0, mode: 0o755 };
+  try {
+    const s = lstatSync(path);
+    return { type: s.isSymbolicLink() ? 'symlink' : s.isDirectory() ? 'dir' : s.isFile() ? 'file' : 'other', uid: asRoot(s.uid), mode: s.mode & 0o7777 };
+  } catch {
+    return null;
+  }
+}
+
 /** Real fs doors; the ONE seam: files this user owns are reported as uid 0 (non-root gate). */
 function realPorts(stateDir: string): BunInstallPorts {
-  const asRoot = (uid: number): number => (uid === process.getuid?.() ? 0 : uid);
   return {
     table: TABLE,
     stateDir,
-    lstat: (path: string) => {
-      // The scenario is SCRATCH and below. Its ancestors are the test host's own tmpdir chain,
-      // which installBun rightly refuses on Linux (/tmp is root 1777: writable by others) and
-      // which no install would place bun_bin under; they read as the root-owned 0755 chain a
-      // real host has above /opt. The ancestor refusals are the fake-ports tests' job above.
-      if (SCRATCH.startsWith(`${path}/`)) return { type: 'dir', uid: 0, mode: 0o755 };
-      try {
-        const s = lstatSync(path);
-        return { type: s.isSymbolicLink() ? 'symlink' : s.isDirectory() ? 'dir' : s.isFile() ? 'file' : 'other', uid: asRoot(s.uid), mode: s.mode & 0o7777 };
-      } catch {
-        return null;
-      }
-    },
+    lstat: realLstat,
     io: {
       readOperatorFile: (path: string) => {
         const bytes = new Uint8Array(readFileSync(path));
@@ -325,9 +371,78 @@ function realPorts(stateDir: string): BunInstallPorts {
         rmSync(path, { recursive: true, force: true });
       },
     },
-    exec: initExec(),
+    // The exec door judges the program before it spawns it (RCX-112): the same seam as the ports.
+    exec: initExec(provisionSpawner, { lstat: realLstat, realpath: path => path }),
   };
 }
+
+/*
+ * C8 campaign S4 F1 (RHEL 10.2, default fapolicyd): the extracted Bun and the installed one were
+ * denied execution (90-deny-execute, exit 127) and init blamed glibc. fapolicyd is modelled here:
+ * a program runs only from a directory the admit door has admitted.
+ */
+describe('installBun under a running fapolicyd (C8 S4 F1)', () => {
+  /** The fake fapolicyd: an execute denied (127, as the spawner reports EPERM) outside an admitted directory. */
+  function underFapolicyd(w: FakeWorld, admitted: string[]): BunInstallPorts {
+    const base = fakePorts(w);
+    return {
+      ...base,
+      exec: {
+        ...base.exec,
+        bunVersion: (bin: string) => {
+          if (!admitted.some(dir => dirname(bin) === dir)) {
+            w.calls.push(`denied ${bin}`);
+            return { code: 127, stdout: '', stderr: 'EPERM' };
+          }
+          return base.exec.bunVersion(bin);
+        },
+      },
+      fapolicyd: {
+        admit: (extract: string, target: string) => {
+          w.calls.push(`admit ${extract} ${target}`);
+          admitted.push(extract, dirname(target));
+          return '/etc/fapolicyd/rules.d/40-dedalo-pubhost-init-inst.rules';
+        },
+      },
+    };
+  }
+
+  test('both Buns are admitted BEFORE the first of them runs, and the install completes', () => {
+    const w = world();
+    const target = '/opt/dd/bun/bin/bun';
+    installBun(ARCHIVE, null, PIN, CPU, target, underFapolicyd(w, []));
+    const admit = w.calls.indexOf(`admit ${EXTRACT} ${target}`);
+    expect(admit).toBeGreaterThan(w.calls.indexOf(`unzip ${ARCHIVE} ${ASSET} ${EXTRACT}`));
+    expect(admit).toBeLessThan(w.calls.indexOf(`version ${EXTRACT}/bun`));
+    expect(w.calls.filter(call => call.startsWith('denied'))).toEqual([]);
+    expect(w.calls).toContain(`version ${target}`);
+    expect(w.calls.filter(call => call.startsWith('admit'))).toHaveLength(1);
+  });
+
+  test('a denial that still happens names fapolicyd and the rule file, never glibc; nothing is written', () => {
+    const w = world();
+    const ports = underFapolicyd(w, []);
+    const denied: BunInstallPorts = { ...ports, fapolicyd: { admit: () => '/etc/fapolicyd/rules.d/40-dedalo-pubhost-init-inst.rules' } };
+    let message = '';
+    try {
+      installBun(ARCHIVE, null, PIN, CPU, '/opt/dd/bun/bin/bun', denied);
+    } catch (error) {
+      expect(error).toBeInstanceOf(BunInstallFailed);
+      message = (error as Error).message;
+    }
+    expect(message).toContain('fapolicyd denied running');
+    expect(message).toContain('40-dedalo-pubhost-init-inst.rules');
+    expect(message).toContain('ausearch -m fanotify');
+    expect(message).not.toContain('glibc');
+    expect(w.calls.some(call => call.startsWith('write '))).toBe(false);
+  });
+
+  test('without fapolicyd a 127 still names glibc (the door is absent: nothing is admitted, nothing named)', () => {
+    const w = world();
+    w.versions.set(`${EXTRACT}/bun`, { code: 127, stdout: '', stderr: '' });
+    expect(() => installBun(ARCHIVE, null, PIN, CPU, '/opt/dd/bun/bin/bun', { ...fakePorts(w), fapolicyd: null })).toThrow(/glibc/);
+  });
+});
 
 describe('installBun (real unzip, real files)', () => {
   beforeAll(() => {

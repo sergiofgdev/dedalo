@@ -32,7 +32,11 @@
  *     the ddo_map branch — creators → person → URI) is found among the records
  *     the target already links to, by walking the ddo_map path down to the
  *     resource's identifier; v6 answered null for an existing one and so skipped
- *     its children — here it is bound, and its children run.
+ *     its children — here it is bound, and its children run. A term's lookup
+ *     runs UNDER ITS CLAIM (RCD-22, `claimTermIdentifiers`): the value claim
+ *     lock of every identifier the plan's terms name, taken first in the IRI's
+ *     transaction, sorted — two concurrent imports linking one new term create
+ *     ONE record.
  *   - EVERY WRITE ASKS THE WRITE DOOR, as the importing principal: an existing
  *     record's component through `authorizeRecordAccess` (section floor, the
  *     dd128-aware pair, the write scope — `assertRecordWriteTarget` — of a record
@@ -43,6 +47,10 @@
  *   - THE TARGET CHECK FIRST (rdf_import_prune.ts): a link into a section its
  *     component does not target — an ontology node mapping the wrong section —
  *     is skipped with that reason before anything is found, fetched or created.
+ *     Then THE MEMBERSHIP CHECK (rdf_import_membership.ts, RCD-50): an op whose
+ *     component is not a member of its record's section is skipped the same way
+ *     (`request.invalid_data`) — the write door cannot see it (a global admin
+ *     holds level 3 on every tipo).
  *   - ONE TRANSACTION PER IRI, ONE SAVEPOINT PER OP. A partial failure is
  *     partial: an op the engine REFUSES (a caller/permission/conflict error —
  *     `relation.insert_refused`, `perm.denied`, `request.invalid_data`,
@@ -74,9 +82,16 @@
 
 import { getComponentModel, getImportAppendPolicy } from '../../../src/core/components/registry.ts';
 import { compareLocators, type Locator } from '../../../src/core/concepts/locator.ts';
-import { readMatrixRecord } from '../../../src/core/db/matrix.ts';
-import { withSavepoint, withTransaction } from '../../../src/core/db/postgres.ts';
+import { type MatrixJsonbColumn, readMatrixRecord } from '../../../src/core/db/matrix.ts';
+import { readMatrixKeyForUpdate } from '../../../src/core/db/matrix_write.ts';
+import {
+	acquireNodeLock,
+	acquireValueClaimLock,
+	withSavepoint,
+	withTransaction,
+} from '../../../src/core/db/postgres.ts';
 import { DedaloError, isDedaloError, spec } from '../../../src/core/errors/dedalo_error.ts';
+import { resolveDataTipo } from '../../../src/core/ontology/alias.ts';
 import {
 	getColumnNameByModel,
 	getMatrixTableFromTipo,
@@ -94,6 +109,7 @@ import type { Principal } from '../../../src/core/security/permissions.ts';
 import {
 	authorizeRecordAccess,
 	authorizeSectionTarget,
+	isRecordDoorRefusal,
 } from '../../../src/core/security/write_door.ts';
 import { withLazyLiveBulkRun } from '../../../src/core/tools/bulk_run_registry.ts';
 import {
@@ -104,6 +120,7 @@ import {
 	itemAsText,
 } from '../../../src/core/tools/import_code_lookup.ts';
 import { createBulkProcessRecord } from '../../../src/core/tools/import_execute.ts';
+import { pruneWritable } from './rdf_import_membership.ts';
 import {
 	isWebIri,
 	RDF_GEO_TAG,
@@ -118,7 +135,7 @@ import {
 	type RdfSkipOp,
 	type RecordRef,
 } from './rdf_import_plan.ts';
-import { dependsOn, pruneOffTarget } from './rdf_import_prune.ts';
+import { dependsOn } from './rdf_import_prune.ts';
 
 // ---------------------------------------------------------------------------
 // The request and the report
@@ -287,9 +304,7 @@ function keyName(key: string): string {
 
 /** A write the door refused (a level, the scope, a malformed address). */
 function isRefusal(error: unknown): error is DedaloError {
-	return (
-		isDedaloError(error) && (error.code.startsWith('perm.') || error.code === 'request.invalid')
-	);
+	return isRecordDoorRefusal(error);
 }
 
 function skip(
@@ -490,6 +505,42 @@ async function literalWritePlan(
 		: { items, reason: null };
 }
 
+/**
+ * THE NEVER-OVERWRITE DECISION IS TAKEN ON THE LOCKED ROW (RCD-40 twin). The
+ * plan below fills only an EMPTY slice (a single choice only an empty one), and
+ * the target may be a pre-existing record a curator is editing: an unlocked read
+ * saw an uncommitted curator save as empty, the save then waited on the
+ * curator's row lock and, once it committed, REPLACED the curator's choice (or
+ * appended a remote value into the now-filled slice). `readMatrixKeyForUpdate`
+ * holds the row to the IRI's COMMIT (and refuses outside a transaction — every
+ * op runs inside the IRI's, so the lock cannot be silently lost); the items are
+ * then decoded through the read chokepoint on the same connection, after the
+ * lock — the version the save that follows is judged against. A vanished row
+ * reads as empty: the save that follows refuses it.
+ */
+async function lockedStoredItems(
+	record: { section_tipo: string; section_id: number },
+	componentTipo: string,
+	model: string,
+): Promise<unknown[]> {
+	const table = await getMatrixTableFromTipo(record.section_tipo);
+	const column = getColumnNameByModel(model);
+	if (table === null || column === null) {
+		throw new DedaloError('request.invalid_tipo', {
+			coordinates: { tipo: componentTipo, section_tipo: record.section_tipo },
+		});
+	}
+	const locked = await readMatrixKeyForUpdate(
+		table,
+		record.section_tipo,
+		record.section_id,
+		column as MatrixJsonbColumn,
+		componentTipo,
+	);
+	if (locked === null) return [];
+	return storedItems(record, componentTipo, model);
+}
+
 async function writePlanFor(
 	record: BoundRecord,
 	componentTipo: string,
@@ -497,7 +548,7 @@ async function writePlanFor(
 	lang: string,
 	items: RdfPlanItem[],
 ): Promise<WritePlan> {
-	const stored = await storedItems(record, componentTipo, model);
+	const stored = await lockedStoredItems(record, componentTipo, model);
 	if (getColumnNameByModel(model) === 'relation') return relationWritePlan(model, stored, items);
 	if (model === 'component_iri') return iriWritePlan(stored, items);
 	return literalWritePlan(componentTipo, model, lang, stored, items);
@@ -807,7 +858,19 @@ function matchOfRecords(op: TermLookupOp, ids: ReadonlySet<number>): TermMatch {
  * prefix answer.
  */
 export async function matchTerm(op: TermLookupOp, principal: Principal): Promise<TermMatch> {
+	// RCX-234: the equivalents are REMOTE content — a term naming more identifiers
+	// than one term may claim is refused BEFORE any search (a conflict: linked to
+	// nothing, created as nothing — never a false "none"). Its searches are then at
+	// most 1 + ceil(RDF_MAX_TERM_IDENTIFIERS / RDF_EQUIVALENTS_PER_SEARCH).
+	if (overClaimed(op)) return overClaimedMatch(op);
 	return (await ownMatch(op, principal)) ?? equivalentMatch(op, principal);
+}
+
+function overClaimedMatch(op: TermLookupOp): TermMatch {
+	return {
+		kind: 'conflict',
+		reason: `The linked term '${op.match_value.trim()}' names ${TOO_MANY_IDENTIFIERS}`,
+	};
 }
 
 /**
@@ -834,6 +897,7 @@ export async function findTermRecord(
 async function identifierRefusal(op: RdfFindOrCreateOp): Promise<string | null> {
 	const value = op.match_value.trim();
 	if (value === '') return 'no identifier — not matched, not created';
+	if (overClaimed(op)) return TOO_MANY_IDENTIFIERS;
 	const model = await getModelByTipo(op.match_component_tipo);
 	return model === 'component_iri' && !isWebIri(value) ? UNSUPPORTED_IRI : null;
 }
@@ -875,6 +939,116 @@ function bornMatch(run: IriRun, op: RdfFindOrCreateOp): TermMatch {
 		if (identity.values.some((value) => wanted.has(value))) ids.add(record.section_id);
 	}
 	return matchOfRecords(op, ids);
+}
+
+/** One identifier a term of the plan claims: `value` in `component_tipo` of `section_tipo`. */
+interface TermClaim {
+	readonly section_tipo: string;
+	readonly component_tipo: string;
+	readonly value: string;
+}
+
+/**
+ * How many identifiers ONE term may be claimed by (its own, its equivalents,
+ * the http/https twin of each). Each is one advisory lock held to the IRI's
+ * COMMIT, in Postgres's SHARED lock table (max_locks_per_transaction ×
+ * max_connections slots for the whole server): the equivalents are REMOTE
+ * content, so an unbounded claim would let one fetched document exhaust it
+ * ('out of shared memory') for every session. 128: a live Nomisma term names 7
+ * equivalents (16 identifiers); a place or mint rarely more than a dozen.
+ */
+export const RDF_MAX_TERM_IDENTIFIERS = 128;
+
+/**
+ * How many claims ONE IRI may take in all (its terms, deduped). Past it the IRI
+ * is REFUSED before any claim — `tool.rdf_graph_too_large`, bound `term_claims`
+ * — fail closed, never a prefix of the claims (an unclaimed term is the RCD-22
+ * race again). 1024: 32 fetched terms of 16 identifiers each is 512.
+ */
+export const RDF_MAX_IRI_CLAIMS = 1024;
+
+const TOO_MANY_IDENTIFIERS =
+	`more than ${RDF_MAX_TERM_IDENTIFIERS} identifiers (its own, its equivalents and their ` +
+	'http/https twins) — not matched, not created';
+
+/** Does the term name more identifiers than one term may claim? (refused, never claimed) */
+function overClaimed(op: TermLookupOp): boolean {
+	return identityOf(op).length > RDF_MAX_TERM_IDENTIFIERS;
+}
+
+/** The claims of one op: every identifier a find_or_create looks its term up by, none for any other op. */
+function opClaims(op: RdfImportOp): TermClaim[] {
+	if (op.op !== 'find_or_create' || overClaimed(op)) return [];
+	return identityOf(op)
+		.filter((value) => value !== '')
+		.map((value) => ({
+			section_tipo: op.section_tipo,
+			component_tipo: op.match_component_tipo,
+			value,
+		}));
+}
+
+/** Every claim of `ops`, deduped, in ONE order (the sorted claim key) whatever the plan's order. */
+function termClaims(ops: readonly RdfImportOp[]): TermClaim[] {
+	const byKey = new Map<string, TermClaim>();
+	for (const claim of ops.flatMap(opClaims)) {
+		byKey.set(`${claim.section_tipo}\u0000${claim.component_tipo}\u0000${claim.value}`, claim);
+	}
+	return [...byKey.keys()].sort().map((key) => byKey.get(key) as TermClaim);
+}
+
+/**
+ * THE TERM CLAIM (RCD-22, the law of the mapped importers — import_execute.ts
+ * `claimedRecord`): FIRST in the IRI's transaction, before any op, the value
+ * claim lock of every identifier every find_or_create names (its own, each
+ * equivalent, the http/https twins), sorted. The lookup then runs under it: a
+ * term a concurrent import is creating is waited on and FOUND, never created a
+ * second time (two records holding one IRI make every later lookup a
+ * conflict). All taken up front in one order, so two runs naming the same
+ * terms in different orders never deadlock. Released at COMMIT/ROLLBACK.
+ */
+export async function claimTermIdentifiers(ops: readonly RdfImportOp[]): Promise<void> {
+	const claims = termClaims(ops);
+	if (claims.length > RDF_MAX_IRI_CLAIMS) {
+		throw new DedaloError('tool.rdf_graph_too_large', {
+			message: `tool_import_rdf: the IRI's terms name ${claims.length} identifiers to claim`,
+			details: { limit: RDF_MAX_IRI_CLAIMS },
+			coordinates: { bound: 'term_claims' },
+		});
+	}
+	// RCX-082: lock the STORED key — an alias and its target are one claim — and
+	// keep ONE global order over the resolved keys (no crossed-order deadlock).
+	const resolved = new Map<string, [string, string, string]>();
+	for (const claim of claims) {
+		const dataTipo = await resolveDataTipo(claim.component_tipo);
+		resolved.set(`${claim.section_tipo}\u0000${dataTipo}\u0000${claim.value}`, [
+			claim.section_tipo,
+			dataTipo,
+			claim.value,
+		]);
+	}
+	for (const key of [...resolved.keys()].sort()) {
+		const [sectionTipo, dataTipo, value] = resolved.get(key) as [string, string, string];
+		await acquireValueClaimLock(sectionTipo, dataTipo, value);
+	}
+}
+
+/**
+ * THE CALLER CLAIM (the intermediate sibling of RCD-22): an intermediate linked
+ * from the CALLER is found by reading the caller's links (see
+ * {@link linkedIntermediate}) and, when none leads to the resource, created —
+ * no identifier claim covers it (its path may end in a plain value, no term).
+ * Two imports into ONE caller would both see none and both create one: two
+ * intermediates for one resource, and every later run binds whichever matches
+ * first. So, when the plan has one, the caller's node lock
+ * (`acquireNodeLock`) is taken FIRST in the IRI's transaction — before the
+ * term claims, one per run, so no cycle — and the second import waits for the
+ * first's COMMIT, then FINDS its intermediate. An intermediate under a term is
+ * serialized by that term's claim; one under an intermediate, by its root's.
+ */
+async function claimCaller(caller: RdfCallerLocator, ops: readonly RdfImportOp[]): Promise<void> {
+	const fromCaller = ops.some((op) => op.op === 'intermediate' && op.target.kind === 'caller');
+	if (fromCaller) await acquireNodeLock(caller.section_tipo, caller.section_id);
 }
 
 /**
@@ -1367,7 +1541,8 @@ async function applyIsolated(run: IriRun, op: RdfImportOp): Promise<void> {
 // ---------------------------------------------------------------------------
 
 /**
- * The IRI's ops, in ONE transaction, each under its own savepoint
+ * The IRI's ops, in ONE transaction, the term claims first
+ * ({@link claimTermIdentifiers}), each op under its own savepoint
  * ({@link applyIsolated}): a refused op is a skip, the rest commits. The target
  * check runs first, outside the transaction (rdf_import_prune.ts): a link the
  * ontology maps off target is skipped before anything is found or created. A
@@ -1380,7 +1555,7 @@ async function runIri(
 	bulk: LazyBulk,
 ): Promise<RdfIriReport> {
 	const report = emptyIriReport(plan.subject);
-	const onTarget = await pruneOffTarget(plan.ops, caller.section_tipo);
+	const onTarget = await pruneWritable(plan.ops, caller.section_tipo, principal);
 	report.skipped.push(...onTarget.skipped);
 	const callerRecord: BoundRecord = { ...caller, born: false };
 	const refs = new Map<string, BoundRecord>([[refName({ kind: 'caller' }), callerRecord]]);
@@ -1388,6 +1563,8 @@ async function runIri(
 	const mintedBefore = bulk.id;
 	try {
 		await withTransaction(async () => {
+			await claimCaller(caller, onTarget.ops);
+			await claimTermIdentifiers(onTarget.ops);
 			for (const op of onTarget.ops) await applyIsolated(run, op);
 			reportUnrealized(run);
 		});

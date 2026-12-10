@@ -55,11 +55,11 @@ Options read by `automatic_translation` (same contract as `tool_lang`, one targe
 | `section_tipo` | string (req.) | Section type of the component. Write-gated. Missing → `invalid_request`. |
 | `section_id` | int | Record id holding the component; adds the per-record scope assert. |
 | `source_lang` | string | Source language code; defaults to `DEDALO_DATA_LANG`. |
-| `target_lang` | string | Target language code; the translated value is saved here. |
+| `target_lang` | string | Target language code; the translated value is saved here. A declared data language of the installation, never `lg-nolan`; refused (`request.invalid_options`) on a non-translatable component — see [tool_lang](tool_lang.md). |
 | `translator` | string | Engine name resolved against the `tool_lang` config (`'babel'` default). |
 | `config` | object | Optional translator-config object from the client; the server prefers the stored config. |
 
-Response: `{ result: bool, msg: string, errors: string[] }`.
+Response: the same as `tool_lang` (the shared core) — on success `{ ok: true, request_id, data: true, msg, count }` with `msg` and `count` as top-level extension keys; a refused language throws, and the client reads `response.error` (`request_failed(response)`).
 
 ## How it is registered & surfaced
 
@@ -93,7 +93,7 @@ const rqo = {
     }
 }
 const api_response = await data_manager.request({ body: rqo, retries: 1, timeout: 3600 * 1000 })
-// api_response → { result:true, msg:'OK…', errors:[] }
+// api_response → { ok:true, request_id:'…', data:true, msg:'OK…', count:… }
 ```
 
 For the translate-all run, `automatic_translation_all()` loops the configured languages (except the source) and calls the above once per target — serially for the browser engine, in batches of four for a server engine.

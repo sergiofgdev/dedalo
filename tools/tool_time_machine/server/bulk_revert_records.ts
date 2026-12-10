@@ -91,9 +91,9 @@
  * revert of the revert puts it back.
  */
 
+import { isLangSlicedKey } from '../../../src/core/components/registry.ts';
 import { canonicalJson } from '../../../src/core/concepts/canonical_json.ts';
 import { regionOf, restoreRegion } from '../../../src/core/concepts/lang_region.ts';
-import { compareLocators } from '../../../src/core/concepts/locator.ts';
 import {
 	MATRIX_JSONB_COLUMNS,
 	type MatrixJsonbColumn,
@@ -118,7 +118,11 @@ import {
 	type AvRecordHold,
 	holdRecordAvComponents,
 } from '../../../src/core/media/av_component_claim.ts';
-import { getMatrixTableFromTipo, getModelByTipo } from '../../../src/core/ontology/resolver.ts';
+import {
+	getMatrixTableFromTipo,
+	getModelByTipo,
+	getTranslatableByTipo,
+} from '../../../src/core/ontology/resolver.ts';
 import {
 	historyMainsOf,
 	historyStamp,
@@ -131,6 +135,7 @@ import {
 	type SlotImages,
 	splitComposed,
 } from '../../../src/core/relations/dataframe_slots.ts';
+import { assertRestoredParentLinksAllowed } from '../../../src/core/relations/parent_link_rule.ts';
 import { findInverseReferenceLocators } from '../../../src/core/search/search_related.ts';
 import {
 	CREATED_BY_USER,
@@ -138,10 +143,9 @@ import {
 	MODIFIED_BY_USER,
 	MODIFIED_DATE,
 } from '../../../src/core/section/record/create_record.ts';
-import { deleteSectionRecord } from '../../../src/core/section/record/delete_record.ts';
+import { deleteRecordsThroughDoor } from '../../../src/core/section/record/delete_door.ts';
 import { getExternalLaw } from '../../../src/core/section/record/external_laws/classify.ts';
 import { isCoveredObserverTipo } from '../../../src/core/section/record/observers.ts';
-import { isLangSlicedModel } from '../../../src/core/section/record/save_component.ts';
 import { gateReplayedColumns } from '../../../src/core/section/record/write_value_gates.ts';
 import {
 	persistRestoredKeys,
@@ -149,7 +153,10 @@ import {
 } from '../../../src/core/section_record/index.ts';
 import { getSectionPermissions, type Principal } from '../../../src/core/security/permissions.ts';
 import { principalCanAccessRecord } from '../../../src/core/security/record_scope.ts';
-import { revokeDeletedAccountAccess } from '../../../src/core/security/revocation.ts';
+import {
+	authorizeRecordAccess,
+	isRecordDoorRefusal,
+} from '../../../src/core/security/write_door.ts';
 import { composedUnitProduces } from './bulk_revert_composed.ts';
 import type { RecordMarker, RevertKey, RevertUnit, RunRow } from './bulk_revert_plan.ts';
 import { recordAddress, runOwnsRecordStamps } from './bulk_revert_plan.ts';
@@ -500,6 +507,7 @@ async function restoreDeletedRecord(
 					}
 					scope.judged = true;
 				},
+				context.principal,
 			);
 			if (restored === null) return null;
 			await recordBulkBirth({
@@ -537,21 +545,6 @@ export function isOwnRecord(unit: RevertUnit, marker: RecordMarker): boolean {
 	return marker.sectionTipo === unit.sectionTipo && marker.sectionId === unit.sectionId;
 }
 
-/** Whether a value holds a locator (or frame) addressing the record. */
-function referencesRecord(value: unknown, sectionTipo: string, sectionId: number): boolean {
-	if (!Array.isArray(value)) return false;
-	return value.some(
-		(item) =>
-			item !== null &&
-			typeof item === 'object' &&
-			compareLocators(
-				item as Parameters<typeof compareLocators>[0],
-				{ section_tipo: sectionTipo, section_id: sectionId },
-				['section_tipo', 'section_id'],
-			),
-	);
-}
-
 /**
  * The cascade markers each unit RE-LINKS: those whose record a restore image of
  * the unit references — a BEFORE image of an exact key (what the revert writes
@@ -583,26 +576,75 @@ export function assignCascadeMarkers(
 	standalone: RecordMarker[];
 	children: Map<RecordMarker, RecordMarker[]>;
 } {
-	const newestFirst = [...markers].sort((a, b) => b.row.id - a.row.id);
+	const newestFirst = [...markers].sort(newestRowFirst);
+	const index = indexMarkersByAddress(newestFirst);
 	const byUnit = new Map<RevertUnit, RecordMarker[]>();
 	const owned = new Set<RecordMarker>();
 	for (const unit of units) {
-		const images = unit.keys.flatMap((key) =>
-			key.rows
-				.filter((row) => !key.exact || row.tm_role === TM_ROLE.before)
-				.map((row) => referenceImage(unit, key, row)),
-		);
-		const mine = newestFirst.filter(
-			(marker) =>
-				isOwnRecord(unit, marker) ||
-				images.some((image) => referencesRecord(image, marker.sectionTipo, marker.sectionId)),
-		);
+		const addresses = new Set([recordAddressKey(unit.sectionTipo, unit.sectionId)]);
+		for (const key of unit.keys) {
+			for (const row of key.rows) {
+				if (key.exact && row.tm_role !== TM_ROLE.before) continue;
+				addReferencedAddresses(referenceImage(unit, key, row), addresses);
+			}
+		}
+		const mine = markersAt(index, addresses);
 		if (mine.length === 0) continue;
 		byUnit.set(unit, mine);
 		for (const marker of mine) owned.add(marker);
 	}
-	const { children, roots } = nestCascadeMarkers(newestFirst, owned);
+	const { children, roots } = nestCascadeMarkers(newestFirst, owned, index);
 	return { byUnit, standalone: roots, children };
+}
+
+/**
+ * RCX-147: markers are matched BY ADDRESS. A record address as the locator
+ * equality law reads it (compareLocators on section_tipo + section_id:
+ * section_tipo strictly, section_id loosely — '7' and 7 are one record).
+ */
+function recordAddressKey(sectionTipo: string, sectionId: unknown): string {
+	const text = String(sectionId).trim();
+	const numeric = Number(text);
+	const id = text !== '' && Number.isFinite(numeric) ? String(numeric) : `s:${String(sectionId)}`;
+	return `${sectionTipo}\u0000${id}`;
+}
+
+/** Add the record addresses the locators (or frames) of `value` carry. */
+function addReferencedAddresses(value: unknown, into: Set<string>): void {
+	if (!Array.isArray(value)) return;
+	for (const item of value) {
+		if (item === null || typeof item !== 'object' || Array.isArray(item)) continue;
+		const locator = item as { section_tipo?: unknown; section_id?: unknown };
+		if (!('section_tipo' in locator) || !('section_id' in locator)) continue;
+		if (typeof locator.section_tipo !== 'string') continue;
+		into.add(recordAddressKey(locator.section_tipo, locator.section_id));
+	}
+}
+
+function newestRowFirst(a: RecordMarker, b: RecordMarker): number {
+	return b.row.id - a.row.id;
+}
+
+/** Markers by record address, each list newest first. */
+function indexMarkersByAddress(newestFirst: readonly RecordMarker[]): Map<string, RecordMarker[]> {
+	const index = new Map<string, RecordMarker[]>();
+	for (const marker of newestFirst) {
+		const key = recordAddressKey(marker.sectionTipo, marker.sectionId);
+		const list = index.get(key);
+		if (list === undefined) index.set(key, [marker]);
+		else list.push(marker);
+	}
+	return index;
+}
+
+/** Every marker at one of `addresses`, newest first. */
+function markersAt(
+	index: ReadonlyMap<string, readonly RecordMarker[]>,
+	addresses: ReadonlySet<string>,
+): RecordMarker[] {
+	const found: RecordMarker[] = [];
+	for (const address of addresses) found.push(...(index.get(address) ?? []));
+	return found.sort(newestRowFirst);
 }
 
 /**
@@ -625,42 +667,139 @@ function referenceImage(unit: RevertUnit, key: RevertKey, row: RunRow): unknown 
 /**
  * Hang every marker no unit owns under the marker whose SNAPSHOT references
  * its record (see assignCascadeMarkers), starting from the unit-owned ones.
- * What no chain reaches becomes a root: first a marker no other free marker's
- * snapshot references, else (a reference cycle) the newest free one.
+ * What no chain reaches becomes a root: first (newest) a marker no other free
+ * marker's snapshot references, else (a reference cycle) the newest free one.
+ *
+ * RCX-147 — linear in the locators, never a marker × marker scan: each
+ * snapshot is read once for the markers it references (by address), each
+ * marker counts its FREE referencers, and placing a marker releases the ones it
+ * references; the roots come from a newest-first queue of markers at zero.
+ * Adoption is depth-first in newest-first order (an explicit stack: a chain of
+ * tens of thousands of records is no recursion depth).
  */
 function nestCascadeMarkers(
 	newestFirst: readonly RecordMarker[],
 	owned: ReadonlySet<RecordMarker>,
+	index: ReadonlyMap<string, readonly RecordMarker[]>,
 ): { children: Map<RecordMarker, RecordMarker[]>; roots: RecordMarker[] } {
-	const snapshots = new Map(newestFirst.map((marker) => [marker, snapshotValues(marker)]));
-	const references = (parent: RecordMarker, child: RecordMarker): boolean =>
-		!sameRecord(parent, child) &&
-		(snapshots.get(parent) ?? []).some((value) =>
-			referencesRecord(value, child.sectionTipo, child.sectionId),
-		);
+	const referenced = referencedMarkers(newestFirst, index);
 	const children = new Map<RecordMarker, RecordMarker[]>();
-	const placed = new Set<RecordMarker>(owned);
-	const adopt = (parent: RecordMarker): void => {
-		const kids = newestFirst.filter((marker) => !placed.has(marker) && references(parent, marker));
-		if (kids.length === 0) return;
-		for (const kid of kids) placed.add(kid);
-		children.set(parent, kids);
-		for (const kid of kids) adopt(kid);
+	const placed = new Set<RecordMarker>();
+	const freeReferencers = new Map<RecordMarker, number>(newestFirst.map((m) => [m, 0]));
+	for (const targets of referenced.values()) {
+		for (const target of targets)
+			freeReferencers.set(target, (freeReferencers.get(target) ?? 0) + 1);
+	}
+	const ready = new NewestFirstQueue();
+	const place = (marker: RecordMarker): void => {
+		placed.add(marker);
+		for (const target of referenced.get(marker) ?? []) {
+			const left = (freeReferencers.get(target) ?? 0) - 1;
+			freeReferencers.set(target, left);
+			if (left === 0 && !placed.has(target)) ready.push(target);
+		}
 	};
+	const adopt = (root: RecordMarker): void => {
+		const stack = [root];
+		while (stack.length > 0) {
+			const parent = stack.pop() as RecordMarker;
+			const kids = (referenced.get(parent) ?? []).filter((marker) => !placed.has(marker));
+			if (kids.length === 0) continue;
+			for (const kid of kids) place(kid);
+			children.set(parent, kids);
+			for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i] as RecordMarker);
+		}
+	};
+	for (const marker of newestFirst) if (owned.has(marker)) place(marker);
+	for (const marker of newestFirst) {
+		if (freeReferencers.get(marker) === 0 && !placed.has(marker)) {
+			ready.push(marker);
+		}
+	}
 	for (const marker of newestFirst) if (owned.has(marker)) adopt(marker);
 	const roots: RecordMarker[] = [];
+	let cursor = 0;
 	for (;;) {
-		const free = newestFirst.filter((marker) => !placed.has(marker));
-		if (free.length === 0) break;
-		const root =
-			free.find((marker) => !free.some((other) => other !== marker && references(other, marker))) ??
-			(free[0] as RecordMarker);
-		placed.add(root);
+		let root = ready.popUnplaced(placed);
+		if (root === undefined) {
+			while (cursor < newestFirst.length && placed.has(newestFirst[cursor] as RecordMarker))
+				cursor++;
+			if (cursor === newestFirst.length) break;
+			root = newestFirst[cursor] as RecordMarker;
+		}
+		place(root);
 		roots.push(root);
 		adopt(root);
 	}
-	roots.sort((a, b) => b.row.id - a.row.id);
+	roots.sort(newestRowFirst);
 	return { children, roots };
+}
+
+/**
+ * The markers each marker's snapshot references (another record's, never its
+ * own), newest first and each once — read from the snapshot ONCE.
+ */
+function referencedMarkers(
+	newestFirst: readonly RecordMarker[],
+	index: ReadonlyMap<string, readonly RecordMarker[]>,
+): Map<RecordMarker, RecordMarker[]> {
+	const referenced = new Map<RecordMarker, RecordMarker[]>();
+	for (const marker of newestFirst) {
+		const addresses = new Set<string>();
+		for (const value of snapshotValues(marker)) addReferencedAddresses(value, addresses);
+		addresses.delete(recordAddressKey(marker.sectionTipo, marker.sectionId));
+		referenced.set(marker, markersAt(index, addresses));
+	}
+	return referenced;
+}
+
+/** A max-heap of markers by TM row id (newest first). */
+class NewestFirstQueue {
+	private readonly heap: RecordMarker[] = [];
+
+	push(marker: RecordMarker): void {
+		const heap = this.heap;
+		heap.push(marker);
+		let at = heap.length - 1;
+		while (at > 0) {
+			const up = (at - 1) >> 1;
+			if ((heap[up] as RecordMarker).row.id >= marker.row.id) break;
+			heap[at] = heap[up] as RecordMarker;
+			at = up;
+		}
+		heap[at] = marker;
+	}
+
+	/** The newest queued marker not yet placed, or undefined. */
+	popUnplaced(placed: ReadonlySet<RecordMarker>): RecordMarker | undefined {
+		for (;;) {
+			const top = this.pop();
+			if (top === undefined || !placed.has(top)) return top;
+		}
+	}
+
+	private pop(): RecordMarker | undefined {
+		const heap = this.heap;
+		const top = heap[0];
+		const last = heap.pop();
+		if (top === undefined || last === undefined || heap.length === 0) return top;
+		let at = 0;
+		for (;;) {
+			const left = 2 * at + 1;
+			if (left >= heap.length) break;
+			const right = left + 1;
+			const child =
+				right < heap.length &&
+				(heap[right] as RecordMarker).row.id > (heap[left] as RecordMarker).row.id
+					? right
+					: left;
+			if ((heap[child] as RecordMarker).row.id <= last.row.id) break;
+			heap[at] = heap[child] as RecordMarker;
+			at = child;
+		}
+		heap[at] = last;
+		return top;
+	}
 }
 
 /** Every component value of a marker's whole-record snapshot (metadata columns aside). */
@@ -674,11 +813,6 @@ function snapshotValues(marker: RecordMarker): unknown[] {
 		if (bag !== null && typeof bag === 'object') values.push(...Object.values(bag));
 	}
 	return values;
-}
-
-/** Whether two markers are of the same record address. */
-function sameRecord(a: RecordMarker, b: RecordMarker): boolean {
-	return a.sectionTipo === b.sectionTipo && a.sectionId === b.sectionId;
 }
 
 /**
@@ -696,7 +830,7 @@ export function cascadeGroup(
 }
 
 /** One key a soft-cascade restore writes back. */
-interface WipedKey {
+export interface WipedKey {
 	column: MatrixJsonbColumn;
 	tipo: string;
 	model: string;
@@ -1040,9 +1174,11 @@ function stampsOf(marker: RecordMarker, context: RecordContext): { userId: numbe
  * Write one wiped key back (its undo pairs are recordWipedHistory's). What is
  * written is the END state of the sequential steps (wipedKeyState) — the
  * pre-wipe items, with each language region placed as its own save would place
- * it — so the key and its pairs agree byte for byte.
+ * it — so the key and its pairs agree byte for byte. Exported for the
+ * parent-link rule gate's direct leg (parent_link_rule_doors_native J); the
+ * revert's only caller is restoreWipedRecord.
  */
-async function writeWipedKey(
+export async function writeWipedKey(
 	marker: RecordMarker,
 	table: string,
 	key: WipedKey,
@@ -1054,25 +1190,69 @@ async function writeWipedKey(
 	const value = await gatedSnapshotKey(key.column, key.tipo, key.value);
 	const written = wipedKeyState(
 		{ ...key, value },
-		key.model !== '' && isLangSlicedModel(key.model),
+		key.model !== '' && isLangSlicedKey(key.model, await getTranslatableByTipo(key.tipo)),
 	);
 	// The chokepoint owns the key's derived writes (its COMPONENT-RESTORE entry —
 	// this IS a restore): the save law's relation_search (the wipe removed the
 	// key's ancestors) in the same UPDATE, and the observer cascade — the ledger
 	// drains it after the unit's COMMIT; a covered observer slot is never
 	// propagated, it is recomputed from truth (record_write.ts persistRestoredKeys).
-	await persistRestoredKeys(
-		target,
-		[{ column: key.column, key: key.tipo, value: written }],
-		stampsOf(marker, context),
-		{ actor: context.userId },
-	);
+	const savePath = [{ column: key.column, key: key.tipo, value: written }];
+	// THE PARENT-LINK RULE (relations/parent_link_rule.ts, RCD-21 sibling) — under the record's lock.
+	await assertRestoredParentLinksAllowed(context, target, savePath);
+	await persistRestoredKeys(target, savePath, stampsOf(marker, context), {
+		actor: context.userId,
+	});
 	const items = Array.isArray(written) ? written : [];
 	await absorbComponentItemIds(table, marker.sectionTipo, marker.sectionId, key.tipo, items);
 	return written;
 }
 
 const DATAFRAME_MODEL = 'component_dataframe';
+
+/**
+ * Whether the write door admits every wiped key a soft-cascade restore would
+ * write (RCX-145): grammar, section floor 1, the dd128-aware pair, the write
+ * scope — a dataframe slot judged against every main it pairs (T0-4). A
+ * permission refusal is `false`; anything else propagates as the failure it is.
+ */
+async function mayWriteWipedKeys(
+	marker: RecordMarker,
+	keys: readonly WipedKey[],
+	principal: Principal,
+): Promise<boolean> {
+	for (const key of keys) {
+		try {
+			await authorizeRecordAccess(
+				principal,
+				{
+					section_tipo: marker.sectionTipo,
+					component_tipo: key.tipo,
+					section_id: marker.sectionId,
+				},
+				{
+					mode: 'write',
+					level: 2,
+					sectionFloor: 1,
+					door: 'tool_time_machine.bulk_revert_process',
+					// a whole-record image: exempt from the key membership law by the TM
+					// decision (restore_common.ts header), so step 4b is not asked here either
+					membership: 'caller',
+					...(key.model === DATAFRAME_MODEL ? { frameOf: { everyMain: true } } : {}),
+				},
+			);
+		} catch (error) {
+			if (isRecordDoorRefusal(error)) {
+				return false;
+			}
+			throw error;
+		}
+	}
+	return true;
+}
+
+/** The post-COMMIT file work of a restore, answering its warnings. */
+type AfterCommitWork = () => Promise<string[]>;
 
 /** One main whose history a soft-cascade restore records, with its state before the writes. */
 interface WipedMain {
@@ -1186,7 +1366,7 @@ function wipedRecordAfterCommit(
 	marker: RecordMarker,
 	restored: readonly { key: WipedKey; written: unknown }[],
 	avHold: AvRecordHold | undefined,
-): () => Promise<string[]> {
+): AfterCommitWork {
 	const media: Record<string, unknown> = {};
 	for (const { key, written } of restored) {
 		if (key.column === 'media') media[key.tipo] = written;
@@ -1249,6 +1429,13 @@ async function restoreWipedRecord(
 		}
 		const { keys, written } = await wipedKeysOf(marker, context, snapshot, record.columns);
 		if (written) return { kind: 'kept' } as const;
+		// THE WRITE DOOR, per component the restore will write (RCX-145) — the
+		// question every other revert writer asks (bulk_revert_undo.ts
+		// authorizeKeyWrite), under the record's lock, before anything is queued
+		// or written: a refusal is the record's `out_of_scope`, nothing changed.
+		if (!(await mayWriteWipedKeys(marker, keys, context.principal))) {
+			return { kind: 'out_of_scope' } as const;
+		}
 		// The record is (or is now put) back at its snapshot: EVERY covered observer
 		// slot the section declares is recomputed from truth after COMMIT (the
 		// census the wipe shares) — the ones the snapshot carried are also written
@@ -1374,30 +1561,33 @@ async function deleteIfSafe(
 	marker: RecordMarker,
 	context: RecordContext,
 ): Promise<RecordOutcome | null> {
-	// Under the REVERT's bulk id: the door writes the role-4 twin in its own
+	// THE ONE DELETE DOOR (RCX-143, delete_door.ts): the Activity DELETE row, the
+	// security-cache drop and the revocation seam come with it, and a registry
+	// record is never uninstalled by a revert (refused `registry_record`). Under
+	// the REVERT's bulk id: the engine writes the role-4 twin in its own
 	// transaction, from its locked snapshot, and its nested cascades carry the id.
-	const outcome = await deleteSectionRecord(
-		marker.sectionTipo,
-		marker.sectionId,
-		context.userId,
-		undefined,
-		{
+	const outcome = await deleteRecordsThroughDoor({
+		principal: context.principal,
+		sectionTipo: marker.sectionTipo,
+		targets: [marker.sectionId],
+		mode: 'delete_record',
+		deleteWithChildren: false,
+		clientIp: null,
+		revocationReason: 'bulk revert of a created record',
+		engine: {
 			bulkProcessId: context.newBulkId,
 			precondition: async (snapshot) => {
 				if (await holdsForeignValue(marker, snapshot)) return 'foreign';
 				return (await isReferenced(marker)) ? 'referenced' : null;
 			},
 		},
-	);
-	if (outcome.refused === 'referenced') return null;
-	if (outcome.refused !== undefined) {
+	});
+	// A child still linked is a reference too: not yet.
+	if (outcome.notDeleted.length > 0) return null;
+	const refused = outcome.refused.get(marker.sectionId);
+	if (refused === 'referenced') return null;
+	if (refused !== undefined) {
 		return { kind: 'refused', reason: 'created_record_kept', located: true };
-	}
-	// THE REVOCATION SEAM (SEC-08): a run may have created a USER record (a CSV
-	// import into dd128); deleting it must end that account's sessions and
-	// media markers. A no-op for every other section.
-	for (const deletedId of outcome.deleted) {
-		revokeDeletedAccountAccess(marker.sectionTipo, deletedId, 'bulk revert of a created record');
 	}
 	return { kind: 'done' };
 }

@@ -182,8 +182,30 @@ describe('client render follows the posture', () => {
 		expect(gate).toBeGreaterThan(-1);
 		expect(source.indexOf('`Open JS unit test`')).toBeGreaterThan(gate);
 		expect(source).toContain('if (dev_mode && self.caller?.init_form) {');
+		// RCX-297's long-process probe is gated by its RENDER with each posture in
+		// the browser suite (client/dedalo/test/client/js/test_unit_test_widget.js,
+		// W9 review3 #12) — never this file's spelling.
 		// fail closed: only a literal `true` from the server enables either
 		expect(source).toContain('value.dev_mode===true');
 		expect(source).toContain('value.harness_available===true');
+	});
+});
+
+describe('RCX-297: long_process_stream is a dev probe — refused outside dev mode', () => {
+	test('dev mode OFF: refused with maintenance.dev_mode_required, NO job submitted', async () => {
+		setDevMode(false);
+		const { mediaJobs } = await import('../../src/core/media/jobs.ts');
+		const before = mediaJobs.jobsForUser(-424242).length;
+		const action = widget.apiActions?.long_process_stream;
+		expect(action).toBeDefined();
+		let caught: unknown = null;
+		try {
+			await action?.({ iterations: 1, update_rate: 50 }, { userId: -424242 } as Principal);
+		} catch (error) {
+			caught = error;
+		}
+		expect(isDedaloError(caught)).toBe(true);
+		expect((caught as { code: string }).code).toBe('maintenance.dev_mode_required');
+		expect(mediaJobs.jobsForUser(-424242).length).toBe(before);
 	});
 });

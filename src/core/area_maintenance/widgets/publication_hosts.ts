@@ -66,6 +66,12 @@
  * (rules.ts nginxMapPanel: expected, applied, host hash, contribution count, managed, drift)
  * and, when it is non-null, the `nginx_map` CHECK (host_status.ts withNginxMapCheck).
  *
+ * THE PUBLIC API ADDRESSES (clarity plan P4, 2026-11-29). Each row carries `public_api`: EVERY
+ * address `provision init`'s last screen fetches for that host (the agent's public_urls.ts, through
+ * publication_api.ts publicationApiDocs — the same paths, from the paired panel draft or the
+ * defaults) — so the operator never guesses a path. Gate:
+ * test/unit/publication_host_final_urls_native.test.ts (panel row == init's list).
+ *
  * Hosts are ADDED by the pairing path (core/publication_host/pair_flow.ts): the CLI
  * `scripts/publication_host_pair.ts` on the work host, or — two machines — the panel's
  * `pair_package` (publication_host_setup.ts: root only, a sealed package that must complete a
@@ -80,6 +86,7 @@
  * dependency and the real pure Task 6 functions.
  */
 
+import { trimChars } from '../../concepts/linear_text.ts';
 import { DedaloError } from '../../errors/dedalo_error.ts';
 import {
 	AGENT_RELEASE_ID,
@@ -94,21 +101,32 @@ import type {
 	ReconcileApisFn,
 } from '../../publication_host/api_reconcile.ts';
 import {
+	type EngineGroupPorts,
+	engineGroupGap,
+	engineGroupSentence,
+	hostEngineGroupPorts,
+} from '../../publication_host/engine_group.ts';
+import {
 	attachProbe,
 	type HostPanelRow,
 	type HostStatusInput,
 	registryInvalidCheck,
 	type StatusOutcome,
+	type WorkMarkerStore,
 	withNginxMapCheck,
 } from '../../publication_host/host_status.ts';
 import { withMediaCopyCheck } from '../../publication_host/media_copy_status.ts';
+import { pairCommand } from '../../publication_host/pair_command.ts';
 import type { PanelRuntime } from '../../publication_host/panel_runtime.ts';
 import {
 	type GateProbe,
 	NEVER_PROBED,
 	PROBE_MAX_AGE_MS,
+	PROBE_NOT_SET_UP,
+	type ProbeProposal,
 	probeAfterRulesApplied,
 	probePublicGate,
+	proposeProbePaths,
 } from '../../publication_host/probe.ts';
 import {
 	HOST_NAME,
@@ -139,6 +157,7 @@ import {
 import { registryError } from '../../publication_host/wire.ts';
 import type { ReconcileReport } from '../../reconcile/registry.ts';
 import { type Principal, SUPERUSER_ID } from '../../security/permissions.ts';
+import type { PublicApiAddress, PublicationApiDocsEntry } from './publication_api.ts';
 import {
 	createSetupActions,
 	draftRows,
@@ -161,9 +180,17 @@ export type ServedHostRow = Omit<HostPanelRow, 'address_label'> & {
 	 * `invalid`: what the other instances on that host contribute) — no topology below root.
 	 */
 	nginx_map: NginxMapPanel | ReducedNginxMapPanel | null;
+	/** Every public address init's last screen fetches for this host; null: no public_url. */
+	public_api: PublicApiPanel | null;
 	qualities?: string[] | null;
 	probe?: ProbePaths;
 };
+
+/** A row's public API addresses, and where their paths come from. */
+export interface PublicApiPanel {
+	urls: PublicApiAddress[];
+	paths_from: PublicationApiDocsEntry['paths_from'];
+}
 
 /** The non-root view of the map: this instance's own state only. */
 export type ReducedNginxMapPanel = Omit<NginxMapPanel, 'host_hash' | 'contributions' | 'invalid'>;
@@ -199,12 +226,19 @@ export interface PublicationHostsDeps {
 	nginxMapPanel(status: AgentStatus): NginxMapPanel | null;
 	expectedRulesOutcome(record: PublicationHostRecord, status: AgentStatus): ExpectedRulesOutcome;
 	statusOutcomeFromError(error: unknown): StatusOutcome;
+	/** The engine's reads of its own groups (engine_group.ts); the host's when absent. */
+	engineGroupPorts?: EngineGroupPorts;
 	buildHostPanelRow(input: HostStatusInput): HostPanelRow;
 	engineQualities(): string[];
 	filterPublicQualities(configured: readonly string[]): string[];
 	engineVersion(): string;
 	/** The work system's pinned Bun (code_restore.ts bunPinOf(projectRoot)); null when unpinned. */
 	bunPin(): string | null;
+	/**
+	 * This work system's own marker store (media/protection.ts markerStoreFacts): what a shared
+	 * host must be seeing. Read ONCE per panel, never per row.
+	 */
+	workMarkerStore(): Promise<WorkMarkerStore>;
 	/** THE one runtime read of a get_value (phase 4): a corrupt file → runtime_invalid. */
 	loadPanelRuntime(): Promise<PanelRuntime>;
 	/** The last round's lockstep verdict vs each row — never hashes the tree. */
@@ -229,8 +263,12 @@ export interface PublicationHostsDeps {
 	now(): number;
 	/** Phase 6: probe ONE host's gate through its PUBLIC URL now and record runtime.probe. */
 	probePublicGate(name: string): Promise<GateProbe>;
+	/** Two probe files the validation accepts today, from a bounded look at the work media tree. */
+	proposeProbePaths(record: PublicationHostRecord): Promise<ProbeProposal>;
 	/** Phase 6: the same, after apply_rules — never throws (an `unknown` verdict instead). */
 	probeAfterRulesApplied(name: string): Promise<GateProbe>;
+	/** Every host's public API addresses (publication_api.ts publicationApiDocs over the drafts). */
+	publicApiDocs(registry: RegistryFile): PublicationApiDocsEntry[];
 }
 
 export type DepsLoader = () => Promise<PublicationHostsDeps>;
@@ -258,6 +296,8 @@ export async function loadDefaultDeps(): Promise<PublicationHostsDeps> {
 	// (server.ts boot warning, update/status.ts readLiveBunPin) — no single-reader claim.
 	const { bunPinOf } = await import('../../update/code_restore.ts');
 	const { projectRoot } = await import('../../../config/env.ts');
+	const apiDocs = await import('./publication_api.ts');
+	const { loadDrafts } = await import('../../publication_host/drafts.ts');
 	return {
 		registryPath,
 		loadRegistry,
@@ -280,6 +320,7 @@ export async function loadDefaultDeps(): Promise<PublicationHostsDeps> {
 		filterPublicQualities: protection.filterPublicQualities,
 		engineVersion: () => formatVersion(DEDALO_DATA_VERSION),
 		bunPin: () => bunPinOf(projectRoot),
+		workMarkerStore: () => protection.markerStoreFacts(),
 		loadPanelRuntime: () => loadPanelRuntime(),
 		buildApiLockstepPanel: lockstep.buildApiLockstepPanel,
 		reconcilePublicationApis: (opts) => lockstep.reconcilePublicationApis(opts),
@@ -287,7 +328,17 @@ export async function loadDefaultDeps(): Promise<PublicationHostsDeps> {
 		mediaCopyRound: runMediaCopyReconcileFor,
 		now: () => Date.now(),
 		probePublicGate: (name) => probePublicGate(name),
+		proposeProbePaths: (record) => proposeProbePaths(record),
 		probeAfterRulesApplied: (name) => probeAfterRulesApplied(name),
+		publicApiDocs: (registry) => {
+			// The drafts only refine the paths (publication_api.ts loadPublicationApiDocs): an
+			// unreadable drafts store leaves every host on the defaults, said by `paths_from`.
+			let drafts: ReturnType<typeof loadDrafts>['drafts'] = [];
+			try {
+				drafts = loadDrafts().drafts;
+			} catch {}
+			return apiDocs.publicationApiDocs(registry, drafts);
+		},
 	};
 }
 
@@ -344,7 +395,7 @@ function apiName(options: Record<string, unknown>): ApiName {
 
 function refuseUnknownHost(name: string): never {
 	refuseAction(
-		`Error. No publication host named '${name}' is registered. Hosts are added on the work host with sudo -u <engine user> bun run dedalo:pair-publication-host (run as the user that runs Dédalo, never root).`,
+		`Error. No publication host named '${name}' is registered. Hosts are added on the work host, as the user that runs Dédalo (never root): ${pairCommand()} add <name> …`,
 		{ host: name },
 	);
 }
@@ -431,12 +482,40 @@ function notDialled(): StatusOutcome {
 	return { ok: false, code: 'publication_host.unconfigured' };
 }
 
+/**
+ * An agent on this machine that did not answer: is it because THIS process lacks the group of
+ * its socket (engine_group.ts — a Dédalo started before its account joined it)? Then the row
+ * says so, with the fix. Only for `unreachable` on a unix socket; anything else is left as it is.
+ */
+async function withEngineCause(
+	socket: string,
+	outcome: StatusOutcome & { ok: false },
+	deps: PublicationHostsDeps,
+): Promise<StatusOutcome> {
+	const gap = await engineGroupGap(socket, deps.engineGroupPorts ?? hostEngineGroupPorts);
+	return gap === null ? outcome : { ...outcome, cause: engineGroupSentence(gap) };
+}
+
+/** The socket to look at: only an `unreachable` agent on this machine (a unix socket). */
+function unreachableSocket(record: PublicationHostRecord, outcome: StatusOutcome): string | null {
+	if (outcome.ok || outcome.code !== 'publication_host.unreachable') return null;
+	return record.address.kind === 'unix' ? record.address.socket : null;
+}
+
 /** The agent's status, or the registered CODE of why there is none (Task 6). Never the message. */
-async function readStatus(name: string, deps: PublicationHostsDeps): Promise<StatusOutcome> {
+async function readStatus(
+	record: PublicationHostRecord,
+	deps: PublicationHostsDeps,
+): Promise<StatusOutcome> {
+	const name = record.name;
 	try {
 		return { ok: true, status: await deps.hostStatus(name) };
 	} catch (error) {
-		const outcome = deps.statusOutcomeFromError(error);
+		const failed = deps.statusOutcomeFromError(error);
+		const socket = unreachableSocket(record, failed);
+		// awaited only when there is something to read: every other failure answers as before
+		const outcome =
+			socket === null || failed.ok ? failed : await withEngineCause(socket, failed, deps);
 		console.warn(
 			`[publication_hosts] status failed host=${name} code=${outcome.ok ? 'none' : outcome.code}`,
 		);
@@ -481,11 +560,41 @@ function servedRow(
 	record: PublicationHostRecord,
 	isRoot: boolean,
 	nginxMap: NginxMapPanel | null,
+	publicApi: PublicApiPanel | null,
 ): ServedHostRow {
 	if (isRoot)
-		return { ...row, nginx_map: nginxMap, qualities: record.qualities, probe: record.probe };
+		return {
+			...row,
+			nginx_map: nginxMap,
+			public_api: publicApi,
+			qualities: record.qualities,
+			probe: record.probe,
+		};
 	const { address_label: _topology, ...reduced } = row;
-	return { ...reduced, nginx_map: reducedMap(nginxMap) };
+	return { ...reduced, nginx_map: reducedMap(nginxMap), public_api: publicApi };
+}
+
+/** The addresses never blank the panel: a failure to build them shows rows without them. */
+function publicApiDocsOrNone(
+	deps: PublicationHostsDeps,
+	registry: RegistryFile,
+): PublicationApiDocsEntry[] {
+	try {
+		return deps.publicApiDocs(registry);
+	} catch (error) {
+		console.error('[publication_hosts] public API addresses failed', error);
+		return [];
+	}
+}
+
+/** One host's addresses from the docs entries (null: no public_url, so nothing to fetch). */
+export function publicApiPanelOf(
+	docs: readonly PublicationApiDocsEntry[],
+	name: string,
+): PublicApiPanel | null {
+	const entry = docs.find((candidate) => candidate.name === name);
+	if (entry === undefined || entry.urls.length === 0) return null;
+	return { urls: entry.urls, paths_from: entry.paths_from };
 }
 
 /** Drops the host-wide facts (other instances on that host) from a non-root row's map. */
@@ -499,9 +608,11 @@ async function hostRow(
 	record: PublicationHostRecord,
 	deps: PublicationHostsDeps,
 	isRoot: boolean,
+	publicApi: PublicApiPanel | null,
+	workStore: WorkMarkerStore,
 ): Promise<ServedHostRow> {
 	const secrets = deps.secretPresenceOutcome(record.name);
-	const status = dialable(record, secrets) ? await readStatus(record.name, deps) : notDialled();
+	const status = dialable(record, secrets) ? await readStatus(record, deps) : notDialled();
 	const row = deps.buildHostPanelRow({
 		record,
 		secrets,
@@ -509,12 +620,27 @@ async function hostRow(
 		expected: readExpected(record, status, deps),
 		engineVersion: deps.engineVersion(),
 		bunPin: deps.bunPin(),
+		workStore,
 	});
 	// The row builder is host_status.ts's (never patched here); a pairing it did not prove
 	// contributes no map state either. The map's state is a CHECK (host_status.ts
 	// withNginxMapCheck), so a map not loaded is counted like every other red line.
 	const nginxMap = row.pairing_proved ? readMapPanel(record, status, deps) : null;
-	return servedRow(withNginxMapCheck(row, nginxMap), record, isRoot, nginxMap);
+	return servedRow(withNginxMapCheck(row, nginxMap), record, isRoot, nginxMap, publicApi);
+}
+
+/**
+ * The work system's marker store never blanks the panel: a read that throws is a store nothing
+ * can be said of (`markers: null` — a shared host that sees no marker then reads UNKNOWN, never
+ * "nothing published yet").
+ */
+async function workStoreOrUnknown(deps: PublicationHostsDeps): Promise<WorkMarkerStore> {
+	try {
+		return await deps.workMarkerStore();
+	} catch (error) {
+		console.error('[publication_hosts] the work marker store could not be read', error);
+		return { present: false, markers: null };
+	}
 }
 
 /** The host's last public-URL probe from the panel's ONE runtime read, or never probed. */
@@ -552,6 +678,9 @@ export async function publicationHostsValue(
 		registry_path: isRoot ? deps.registryPath() : null,
 		engine_qualities: deps.engineQualities(),
 		is_root: isRoot,
+		// the pair command with this installation's own account, Bun and checkout (root only:
+		// it names paths of this server)
+		pair_command: isRoot ? pairCommand() : null,
 		runtime_invalid: panelRuntime.runtime_invalid,
 		...draftsPart,
 	};
@@ -570,7 +699,12 @@ export async function publicationHostsValue(
 		};
 	}
 	const now = deps.now();
-	const hosts = (await Promise.all(read.file.hosts.map((record) => hostRow(record, deps, isRoot))))
+	const docs = publicApiDocsOrNone(deps, read.file);
+	const workStore = await workStoreOrUnknown(deps);
+	const rows = read.file.hosts.map((record) =>
+		hostRow(record, deps, isRoot, publicApiPanelOf(docs, record.name), workStore),
+	);
+	const hosts = (await Promise.all(rows))
 		.map((row) => withMediaCopyCheck(row, panelRuntime.runtime, now))
 		.map((row) => attachProbe(row, rowProbe(panelRuntime, row.name), now, PROBE_MAX_AGE_MS));
 	return {
@@ -593,6 +727,34 @@ function parseUrl(value: string): URL | null {
 	}
 }
 
+const HTTP_SCHEME = /^https?:\/\//i;
+const ANY_SCHEME = /^([a-z][a-z0-9+.-]*):\/\//i;
+
+/**
+ * A public URL AS IT IS TYPED, made a URL the grammar below can judge (C5 F5, C6 S1 F10: a
+ * value typed after the form's proposed `https://` reached the server as `https://https://…`
+ * and was refused — whatever the client does, the server reads what a person means):
+ *   - the surrounding blanks go;
+ *   - an http(s) scheme written in front of ANOTHER scheme is the proposed one left there by
+ *     the form: the inner one is what was typed (`https://http://x` is `http://x`);
+ *   - no scheme at all is https, the default (`www.museum.org`);
+ *   - any other scheme is refused BY NAME — never rewritten into https.
+ */
+export function typedPublicUrl(raw: string): string {
+	let text = raw.trim();
+	while (HTTP_SCHEME.test(text) && ANY_SCHEME.test(text.replace(HTTP_SCHEME, ''))) {
+		text = text.replace(HTTP_SCHEME, '');
+	}
+	const scheme = ANY_SCHEME.exec(text)?.[1]?.toLowerCase();
+	if (scheme === undefined) return `https://${text}`;
+	if (scheme !== 'https' && scheme !== 'http') {
+		refuseAction(
+			`Error. public_url uses the scheme '${scheme}': a public website is https (or http for an http-only site). Type the site's address with or without https://.`,
+		);
+	}
+	return text;
+}
+
 /**
  * An http(s) ORIGIN and nothing else: no credentials, path, query or fragment. Stored as
  * `url.origin`, then judged by the registry's own grammar (`isPublicUrlOrigin`, the one
@@ -603,7 +765,7 @@ function parseUrl(value: string): URL | null {
  */
 export function normalizePublicUrl(value: unknown): string | null {
 	if (value === null) return null;
-	const url = typeof value === 'string' ? parseUrl(value) : null;
+	const url = typeof value === 'string' ? parseUrl(typedPublicUrl(value)) : null;
 	if (
 		url === null ||
 		url.href !== `${url.protocol}//${url.host}/` ||
@@ -649,7 +811,8 @@ export function normalizeQualities(
 	if (value === null) return null;
 	assertQualityList(value);
 	const kept = filter(value);
-	const refused = value.filter((quality) => !kept.includes(quality.replace(/^\/+|\/+$/g, '')));
+	// Edge `/` runs trimmed linearly (W3 ReDoS lint: the `\/+$` alternative was quadratic).
+	const refused = value.filter((quality) => !kept.includes(trimChars(quality, '/')));
 	if (refused.length > 0) {
 		refuseAction(`Error. Not a public quality: ${refused.join(', ')}.`);
 	}
@@ -898,8 +1061,16 @@ function probeSentence(name: string, probe: GateProbe): string {
 		// An ok proof can still carry a note (§7: an http public URL that upgraded to https).
 		return probe.detail === null ? proven : `${proven} ${probe.detail}.`;
 	}
+	// Nothing chosen to probe is not a warning: the check is optional, and its own sentence says
+	// what it does and how to set it up (host_status.ts PROBE_NOT_SET_UP).
+	if (probeNotSetUp(probe)) return `Not set up. '${name}': ${probe.detail}.`;
 	const level = probe.state === 'failed' ? 'Error' : 'Warning';
 	return `${level}. '${name}': ${probe.detail ?? probe.state}`;
+}
+
+/** The probe ran against a host with no probe files chosen (the fresh host). */
+function probeNotSetUp(probe: GateProbe): boolean {
+	return probe.state === 'unknown' && probe.detail === PROBE_NOT_SET_UP;
 }
 
 /**
@@ -915,7 +1086,51 @@ const probePublicAction: BoundAction = async (options, principal, loadDeps) => {
 	requireHost(deps, name);
 	const probe = await deps.probePublicGate(name);
 	logMutation('probe_public', name, principal, `state=${probe.state}`);
-	return { data: probe, msg: probeSentence(name, probe) };
+	// `set_up`: false when no probe files are chosen — First use reads it to say "not set up",
+	// never "Warning" (the sentence explains the check).
+	return {
+		data: probe,
+		msg: probeSentence(name, probe),
+		extend: { set_up: !probeNotSetUp(probe) },
+	};
+};
+
+/** What propose_probe says: what it found, and that nothing is stored until Save. */
+function proposalSentence(name: string, found: ProbeProposal): string {
+	if (found.published !== null && found.unpublished !== null) {
+		return `OK. '${name}': proposed a published file (${found.published}) and an unpublished one (${found.unpublished}). Nothing is stored until you save.`;
+	}
+	const looked = proposalLooked(found);
+	if (found.published === null && found.unpublished === null) {
+		return `Nothing to propose for '${name}': no media file under its public qualities (${looked}). Publish a record that has media, then propose again.`;
+	}
+	const missing =
+		found.published === null
+			? 'no file of a PUBLISHED record was found: publish a record that has media, then propose again'
+			: 'no file of an UNPUBLISHED record was found: every media file seen is published';
+	return `Partly. '${name}': ${missing} (${looked}). The file found is filled in; nothing is stored until you save.`;
+}
+
+/** How far the look went, and that it stopped at its bound when it did. */
+function proposalLooked(found: ProbeProposal): string {
+	const stopped = found.capped
+		? ' (the look stops there: name the files by hand if these are not enough)'
+		: '';
+	return `${found.examined} entries of the public media folders read${stopped}`;
+}
+
+/**
+ * propose_probe (C8 F6): two probe files the probe's own validation accepts today — a
+ * published record's and an unpublished one's, under the host's public qualities — for the
+ * edit form to fill in. ROOT ONLY (E10). Reads a bounded number of directory entries of the
+ * work media tree (probe.ts proposeProbePaths); stores nothing, dials nothing.
+ */
+const proposeProbeAction: BoundAction = async (options, principal, loadDeps) => {
+	requireRoot(principal, 'propose_probe');
+	const name = hostName(options);
+	const deps = await loadDeps();
+	const found = await deps.proposeProbePaths(requireHost(deps, name));
+	return { data: { host: name, ...found }, msg: proposalSentence(name, found) };
 };
 
 /** The most agent problem lines one probe answer carries to the wire (then '… N more'). */
@@ -924,11 +1139,25 @@ export const PROBE_PROBLEMS_MAX = 16;
 export const PROBE_TEXT_MAX = 300;
 /** An absolute path of printable ASCII: the only media-root shape passed through (E7). */
 const PROBE_ROOT = /^\/[\x20-\x7e]*$/;
+/** A POSIX account name (useradd's portable set): the only web-account shape passed through (E7). */
+const PROBE_ACCOUNT = /^[a-z_][a-z0-9_-]{0,31}$/;
 
 /** Agent prose, made display-safe: control/format characters out, length capped. */
 function probeText(text: string): string {
 	const flat = text.replace(/[\p{Cc}\p{Cf}]+/gu, ' ').trim();
 	return flat.length > PROBE_TEXT_MAX ? `${flat.slice(0, PROBE_TEXT_MAX - 1)}…` : flat;
+}
+
+/** The media root as the wire carries it: a printable absolute path within the cap, else 'malformed'. */
+function boundProbeRoot(root: string | null): string | null {
+	if (root === null) return null;
+	return PROBE_ROOT.test(root) && root.length <= PROBE_TEXT_MAX ? root : 'malformed';
+}
+
+/** The web account as the wire carries it: a POSIX account name, else 'malformed'. */
+function boundProbeAccount(account: string | null): string | null {
+	if (account === null) return null;
+	return PROBE_ACCOUNT.test(account) ? account : 'malformed';
 }
 
 /**
@@ -941,19 +1170,16 @@ function probeText(text: string): string {
 export function boundMediaProbe(probe: MediaProbe): MediaProbe {
 	const lines = probe.problems.slice(0, PROBE_PROBLEMS_MAX).map(probeText);
 	const extra = probe.problems.length - lines.length;
-	const root =
-		probe.root === null
-			? null
-			: PROBE_ROOT.test(probe.root) && probe.root.length <= PROBE_TEXT_MAX
-				? probe.root
-				: 'malformed';
 	return {
 		mode: probe.mode,
-		root,
+		root: boundProbeRoot(probe.root),
 		present: probe.present,
 		read_only: probe.read_only,
 		pub_readable: probe.pub_readable,
 		web_traversable: probe.web_traversable,
+		web_account: boundProbeAccount(probe.web_account),
+		publication_dir: probe.publication_dir,
+		own_filesystem: probe.own_filesystem,
 		pub_markers: probe.pub_markers,
 		problems: extra > 0 ? [...lines, `… ${extra} more`] : lines,
 	};
@@ -1071,6 +1297,9 @@ const pushApisAction: BoundAction = async (options, principal, loadDeps) => {
 	const round = deps.reconcilePublicationApis({
 		apply: true,
 		actor: actorFor(principal),
+		// Root's explicit push is the ONE caller that may ship an unreleased build
+		// (api_reconcile.ts pushableTarget); the answer says which kind it pushed.
+		allowUnreleased: true,
 		...(hosts === null ? {} : { hosts }),
 	});
 	const waitMs = deps.pushAnswerWithinMs();
@@ -1088,7 +1317,9 @@ const pushApisAction: BoundAction = async (options, principal, loadDeps) => {
 		);
 		return {
 			data: null,
-			msg: `Push started and still running after ${Math.round(waitMs / 1000)} s (a new release builds its dependencies and streams to every host). Its outcome is recorded per host and API: reload this panel to see each row's last push. A second push is refused until this one ends.`,
+			// The panel waits for the round itself (push_wait.js polls api_lockstep.running) and
+			// shows the outcome in place: this sentence no longer hands the waiting to the operator.
+			msg: `Push started and still running after ${Math.round(waitMs / 1000)} s: a first push of a release builds the API's dependencies and copies them to every host, which takes minutes. Its outcome is recorded per host and API, and this panel shows it when the push ends. A second push is refused until then.`,
 			extend: { report: null, running: true },
 		};
 	}
@@ -1186,7 +1417,7 @@ async function settledWithin<T>(round: Promise<T>, ms: number): Promise<T | type
 function logPush(principal: Principal, report: ApiReconcileReport): string[] {
 	const failed = failedPushes(report);
 	console.info(
-		`[publication_hosts] push_apis user=${principal.userId} release=${report.release ?? 'none'} hosts=${report.hosts.length} failed=${failed.length}${report.refused === null ? '' : ' REFUSED'}`,
+		`[publication_hosts] push_apis user=${principal.userId} release=${report.release ?? 'none'} kind=${report.kind ?? 'none'} hosts=${report.hosts.length} failed=${failed.length}${report.refused === null ? '' : ' REFUSED'}`,
 	);
 	return failed;
 }
@@ -1212,14 +1443,31 @@ function failedPushes(report: ApiReconcileReport): string[] {
 	);
 }
 
-function pushMessage(report: ApiReconcileReport, failed: string[]): string {
-	if (report.refused !== null) {
-		return `Error. Nothing was pushed: this engine tree has no verified Publication API release (${report.refused}).`;
-	}
+/**
+ * The sentence of a finished push. It ALWAYS says which kind of release was pushed (or
+ * refused): a verified release, or an unreleased build of this work system's own tree
+ * (WC-2026-11-29-publication-api-unreleased-build) — never a bare id the reader must decode.
+ */
+export function pushMessage(report: ApiReconcileReport, failed: string[]): string {
+	if (report.refused !== null) return refusedPushMessage(report);
+	const named = releaseLabel(report);
 	if (failed.length > 0) {
-		return `Error. Release ${report.release}: the push failed on ${failed.join('; ')}. Each host and API is shown below.`;
+		return `Error. ${named}: the push failed on ${failed.join('; ')}. Each host and API is shown below.`;
 	}
-	return `OK. Release ${report.release ?? 'none'} is current on ${report.hosts.length} publication host(s).`;
+	return `OK. ${named} is current on ${report.hosts.length} publication host(s).`;
+}
+
+function releaseLabel(report: ApiReconcileReport): string {
+	const id = report.release ?? 'none';
+	return report.kind === 'unreleased'
+		? `Unreleased build ${id} (built from this work system's own tree; it has no verified release)`
+		: `Verified release ${id}`;
+}
+
+function refusedPushMessage(report: ApiReconcileReport): string {
+	return report.kind === 'unreleased'
+		? `Error. Nothing was pushed: this work system has no verified release, and the unreleased build of its own tree was refused (${report.refused}).`
+		: `Error. Nothing was pushed: this engine tree has no verified Publication API release (${report.refused}).`;
 }
 
 function runtimeNote(report: ApiReconcileReport): string {
@@ -1250,6 +1498,7 @@ export function createPublicationHostsWidget(
 			push_apis: bind(pushApisAction),
 			reconcile_media_copy: bind(reconcileMediaCopyAction),
 			probe_public: bind(probePublicAction),
+			propose_probe: bind(proposeProbeAction),
 			// "New publication host" (root only): drafts, the kit, the sealed-package pairing
 			...createSetupActions(loadSetupDeps),
 		},

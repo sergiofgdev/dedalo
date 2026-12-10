@@ -28,6 +28,7 @@ import { loadMediaSource } from '../../src/ai/mcp/tools/media.ts';
 import { sql } from '../../src/core/db/postgres.ts';
 import { DedaloError } from '../../src/core/errors/dedalo_error.ts';
 import type { Principal } from '../../src/core/security/permissions.ts';
+import { runWithRequestContext } from '../../src/core/security/request_context.ts';
 import { scratchDir } from '../helpers/scratch_dir.ts';
 import { cleanScratchRecord } from '../helpers/test_data.ts';
 
@@ -245,6 +246,14 @@ describe('write gate chain (denied user is denied everywhere)', () => {
 	});
 });
 
+/** What ai/mcp/server.ts puts in context for a stdio call. */
+const STDIO_CONTEXT = {
+	session: null,
+	requestId: 'mcp-stdio-test',
+	clientIp: 'unknown',
+	surface: 'mcp_stdio' as const,
+};
+
 describe('media source gating (pure — no DB, no ingest)', () => {
 	const ROOT = scratchDir('mcp_media');
 	const OUTSIDE = scratchDir('mcp_outside');
@@ -253,7 +262,8 @@ describe('media source gating (pure — no DB, no ingest)', () => {
 		const saved = process.env.DEDALO_MCP_MEDIA_IMPORT_DIR;
 		if (dir === undefined) process.env.DEDALO_MCP_MEDIA_IMPORT_DIR = '';
 		else process.env.DEDALO_MCP_MEDIA_IMPORT_DIR = dir;
-		return run().finally(() => {
+		// The drop-box serves the stand-alone stdio surface only (RCX-032).
+		return runWithRequestContext(STDIO_CONTEXT, run).finally(() => {
 			if (saved === undefined) {
 				// undefined assignment leaves the STRING 'undefined'
 				delete process.env.DEDALO_MCP_MEDIA_IMPORT_DIR;
@@ -271,6 +281,38 @@ describe('media source gating (pure — no DB, no ingest)', () => {
 		});
 	});
 
+	test('RCX-032: the drop-box answers ONLY the stdio surface — the web door is refused like an unset dir', async () => {
+		mkdirSync(ROOT, { recursive: true });
+		writeFileSync(`${ROOT}/staged.jpg`, 'operator material');
+		const saved = process.env.DEDALO_MCP_MEDIA_IMPORT_DIR;
+		process.env.DEDALO_MCP_MEDIA_IMPORT_DIR = ROOT;
+		try {
+			const source = { kind: 'path' as const, path: `${ROOT}/staged.jpg` };
+			// No context at all, and a web request (the in-app assistant's
+			// mcp_proxy / agent_apply run here): refused, nothing read.
+			await expect(loadMediaSource(source)).rejects.toMatchObject({
+				code: 'mcp.media_path_disabled',
+			});
+			const web = { session: null, requestId: 'web', clientIp: '127.0.0.1' };
+			await expect(runWithRequestContext(web, () => loadMediaSource(source))).rejects.toMatchObject(
+				{ code: 'mcp.media_path_disabled' },
+			);
+			// A missing name answers the same as a present one off stdio (no oracle).
+			await expect(
+				runWithRequestContext(web, () =>
+					loadMediaSource({ kind: 'path', path: `${ROOT}/absent.jpg` }),
+				),
+			).rejects.toMatchObject({ code: 'mcp.media_path_disabled' });
+			// The stdio surface is served.
+			const loaded = await runWithRequestContext(STDIO_CONTEXT, () => loadMediaSource(source));
+			expect(new TextDecoder().decode(loaded.bytes)).toBe('operator material');
+		} finally {
+			if (saved === undefined) delete process.env.DEDALO_MCP_MEDIA_IMPORT_DIR;
+			else process.env.DEDALO_MCP_MEDIA_IMPORT_DIR = saved;
+			rmSync(ROOT, { recursive: true, force: true });
+		}
+	});
+
 	test('containment: inside OK; ../ traversal and symlink escapes rejected', async () => {
 		mkdirSync(ROOT, { recursive: true });
 		mkdirSync(OUTSIDE, { recursive: true });
@@ -286,10 +328,10 @@ describe('media source gating (pure — no DB, no ingest)', () => {
 						kind: 'path',
 						path: `${ROOT}/../${OUTSIDE.split('/').pop()}/secret.jpg`,
 					}),
-				).rejects.toMatchObject({ code: 'request.invalid' });
+				).rejects.toMatchObject({ code: 'resource.not_found' });
 				await expect(
 					loadMediaSource({ kind: 'path', path: `${ROOT}/sneaky.jpg` }),
-				).rejects.toMatchObject({ code: 'request.invalid' });
+				).rejects.toMatchObject({ code: 'resource.not_found' });
 				await expect(
 					loadMediaSource({ kind: 'path', path: 'relative/path.jpg' }),
 				).rejects.toMatchObject({ code: 'request.invalid' });
@@ -297,6 +339,81 @@ describe('media source gating (pure — no DB, no ingest)', () => {
 		} finally {
 			rmSync(ROOT, { recursive: true, force: true });
 			rmSync(OUTSIDE, { recursive: true, force: true });
+		}
+	});
+
+	test('RCD-31: every unreadable path answers ONE refusal — no existence oracle, no echo', async () => {
+		// The situation: an import dir holding a file, a subdirectory, a symlinked
+		// FILE and a symlinked DIRECTORY that point outside, and an outside dir
+		// holding a real file. Each probe pair below differs only in whether the
+		// target EXISTS — before RCD-31 the existing outside file answered
+		// "escapes" (request.invalid) and the missing one "does not exist:
+		// <path>" (resource.not_found), so the tool was a filesystem existence
+		// oracle that echoed the probed path.
+		const root = scratchDir('mcp_oracle_in');
+		const outside = scratchDir('mcp_oracle_out');
+		mkdirSync(root, { recursive: true });
+		mkdirSync(outside, { recursive: true });
+		mkdirSync(`${root}/sub`, { recursive: true });
+		writeFileSync(`${root}/ok.jpg`, 'x');
+		writeFileSync(`${outside}/secret.jpg`, 'y');
+		symlinkSync(`${outside}/secret.jpg`, `${root}/sneaky.jpg`);
+		symlinkSync(outside, `${root}/link`);
+		// An alias OF the import dir living outside it: lexical containment comes
+		// first, so a path that does not NAME the configured dir is refused before
+		// any filesystem call — even when its real path would land inside.
+		symlinkSync(root, `${outside}/alias`);
+		const outsideName = outside.split('/').pop();
+		const probes = [
+			`${outside}/secret.jpg`, // outside, exists
+			`${outside}/nope.jpg`, // outside, missing
+			`${root}/../${outsideName}/secret.jpg`, // traversal, exists
+			`${root}/../${outsideName}/nope.jpg`, // traversal, missing
+			`${root}/nope.jpg`, // inside, missing
+			`${root}/sneaky.jpg`, // symlinked file escaping
+			`${root}/link/secret.jpg`, // through a symlinked dir, exists
+			`${root}/link/nope.jpg`, // through a symlinked dir, missing
+			`${root}/sub`, // inside, a directory (not a file)
+			'/etc/hosts', // a well-known host file
+			`${outside}/alias/ok.jpg`, // outside alias of the dir (lexically outside)
+		];
+		try {
+			await withImportDir(root, async () => {
+				// Control: the contained file is served (the door is not just shut).
+				const loaded = await loadMediaSource({ kind: 'path', path: `${root}/ok.jpg` });
+				expect(new TextDecoder().decode(loaded.bytes)).toBe('x');
+				const answers: string[] = [];
+				for (const path of probes) {
+					const caught = await loadMediaSource({ kind: 'path', path }).then(
+						() => undefined,
+						(error: unknown) => error,
+					);
+					expect(caught).toBeInstanceOf(DedaloError);
+					const error = caught as DedaloError;
+					const sentence = `${error.message} ${error.publicMessage ?? ''}`;
+					// No echo: neither the probed path nor any of its segments' roots.
+					expect(sentence).not.toContain(path);
+					expect(sentence).not.toContain(outside);
+					expect(sentence).not.toContain(root);
+					answers.push(JSON.stringify([error.code, error.publicMessage, error.message]));
+				}
+				// Indistinguishable: one answer for every probe.
+				expect(new Set(answers).size).toBe(1);
+				expect(JSON.parse(answers[0] as string)[0]).toBe('resource.not_found');
+			});
+			// Containment is by PATH SEGMENT, not string prefix: `<dir>box/…` is a
+			// sibling of `<dir>`, never inside it.
+			mkdirSync(`${outside}/drop`, { recursive: true });
+			mkdirSync(`${outside}/dropbox`, { recursive: true });
+			writeFileSync(`${outside}/dropbox/secret.jpg`, 'z');
+			await withImportDir(`${outside}/drop`, async () => {
+				await expect(
+					loadMediaSource({ kind: 'path', path: `${outside}/dropbox/secret.jpg` }),
+				).rejects.toMatchObject({ code: 'resource.not_found' });
+			});
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+			rmSync(outside, { recursive: true, force: true });
 		}
 	});
 

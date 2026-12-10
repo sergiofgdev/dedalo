@@ -50,8 +50,9 @@ import type { ProvisionExec } from '../exec_contract';
 import { fsyncDir, hostIo, pinnedParentOf, withPinnedDir, writeAllSync } from '../apply';
 import type { PathFacts, PinExpectation } from '../plan';
 import { ancestorsBelow, trustProblem } from '../plan';
-import type { InitIo, OperatorFile } from './types';
+import type { BackwardRead, InitIo, OperatorFile, StageRead } from './types';
 import { BINARY_READ_CAP_BYTES } from './types';
+import { takeInitHandover, writeRuleKept } from './handover';
 
 /** Suffix of every temp init writes. `removeInitTemp` refuses anything else. */
 export const INIT_TEMP_SUFFIX = '.dedalo-init.tmp';
@@ -71,6 +72,8 @@ export const PROC_ALLOWLIST: readonly RegExp[] = Object.freeze([
   /^\/proc\/sys\/kernel\/random\/boot_id$/,
   /^\/proc\/sys\/kernel\/osrelease$/,
   /^\/proc\/locks$/,
+  // One process's status (its Gid and Groups lines): does the running work system hold the socket group?
+  /^\/proc\/[1-9][0-9]{0,9}\/status$/,
 ]);
 
 export function procPathAllowed(path: string): boolean {
@@ -138,6 +141,84 @@ function readAll(fd: number, size: number, what: string, cap: number = READ_CAP_
   return new Uint8Array(Buffer.concat(chunks));
 }
 
+/** The chunk a backward read takes at a time. */
+export const BACKWARD_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * Lines of the open file `fd` (`size` bytes at open), newest first, LINE-SAFE: a line split by a
+ * chunk boundary is carried to the next (older) chunk and handed over whole; the file's last line
+ * is handed over even without a final newline (a torn write: the visitor's parse refuses it). A
+ * line longer than the budget is never seen. Exported for the gate (pure over a descriptor).
+ */
+export function readLinesBackward(
+  fd: number,
+  size: number,
+  visit: (line: string) => boolean,
+  budgetBytes: number,
+  chunkBytes: number = BACKWARD_CHUNK_BYTES,
+): BackwardRead {
+  return linesBackward(size, (start, length) => {
+    const chunk = Buffer.alloc(length);
+    let got = 0;
+    while (got < length) {
+      const read = readSync(fd, chunk, got, length - got, start + got);
+      if (read === 0) throw new Error('init io: the file shrank while it was read');
+      got += read;
+    }
+    return chunk;
+  }, visit, budgetBytes, chunkBytes);
+}
+
+/** The same walk over bytes in memory (the fake host's door; `spentOut` reports the bytes taken). */
+export function readLinesBackwardOver(
+  bytes: Uint8Array,
+  visit: (line: string) => boolean,
+  budgetBytes: number,
+  spentOut: (bytes: number) => void = () => {},
+  chunkBytes: number = BACKWARD_CHUNK_BYTES,
+): BackwardRead {
+  let spent = 0;
+  const ended = linesBackward(bytes.length, (start, length) => {
+    spent += length;
+    return Buffer.from(bytes.subarray(start, start + length));
+  }, visit, budgetBytes, chunkBytes);
+  spentOut(spent);
+  return ended;
+}
+
+function linesBackward(
+  size: number,
+  readAt: (start: number, length: number) => Buffer,
+  visit: (line: string) => boolean,
+  budgetBytes: number,
+  chunkBytes: number,
+): BackwardRead {
+  let end = size;
+  let carry = Buffer.alloc(0);
+  let spent = 0;
+  while (end > 0) {
+    if (spent >= budgetBytes) return 'budget';
+    const length = Math.min(chunkBytes, end, budgetBytes - spent);
+    const start = end - length;
+    const text = Buffer.concat([readAt(start, length), carry]);
+    spent += length;
+    end = start;
+    // Every complete line in this window, newest first; what precedes the first newline is the
+    // tail of an older line (or, at the start of the file, the first line).
+    let tail = text.length;
+    let cut = text.lastIndexOf(0x0a);
+    while (cut >= 0) {
+      const line = text.subarray(cut + 1, tail).toString('utf8');
+      if (line.length > 0 && visit(line)) return 'stopped';
+      tail = cut;
+      cut = cut === 0 ? -1 : text.lastIndexOf(0x0a, cut - 1);
+    }
+    carry = Buffer.from(text.subarray(0, tail));
+  }
+  if (carry.length > 0 && visit(carry.toString('utf8'))) return 'stopped';
+  return 'start';
+}
+
 /**
  * fsyncs every directory of a tree (lstat only: a symlink is never followed), so the entries
  * created in it reach the disk with the rename that publishes it. Best-effort like fsyncDir.
@@ -161,6 +242,59 @@ function fsyncDirTree(root: string): void {
         // vanished: nothing to sync
       }
     }
+  }
+}
+
+/**
+ * A file install.sh wrote into the stage `dir` it started init in (rerun_args.ts), read as DATA —
+ * on a USAGE exit, before init builds its world (no `id -u root` spawned: root is uid `rootUid`, 0
+ * on every supported host). The stage is judged by itself, not by its ancestry (the guards judge
+ * INIT_BASE's chain, later): a real directory owned by root or by the uid running init (the line
+ * install.sh → init runs as one account), 0700; the file opened without following a link, regular,
+ * one link, the same owner, 0600, at most `capBytes`, and valid UTF-8 (decoded fatally: a byte
+ * that is not would become U+FFFD, and the word printed would not be the one given — beta9 review
+ * of 93bebcd72d #2). `absent` only for "no such file".
+ * `seam` (gates): root's uid and the uid running init (default: 0 and this process's euid), and the
+ * two stat calls — a gate off root has no file of another owner to stat.
+ */
+export interface StageReadSeam {
+  readonly rootUid?: number;
+  readonly selfUid?: number;
+  readonly lstat?: (path: string) => Stats;
+  readonly fstat?: (fd: number) => Stats;
+}
+
+export function readStageFileAt(dir: string, name: string, capBytes: number, seam: StageReadSeam = {}): StageRead {
+  const path = join(dir, name);
+  const rootUid = seam.rootUid ?? 0;
+  const owners = new Set([rootUid, seam.selfUid ?? (typeof process.geteuid === 'function' ? process.geteuid() : rootUid)]);
+  try {
+    const stage = (seam.lstat ?? lstatSync)(dir);
+    if (stage.isSymbolicLink() || !stage.isDirectory()) throw new Error(`'${dir}' is not a real directory`);
+    if (!owners.has(stage.uid) || (stage.mode & 0o777) !== 0o700) throw new Error(`'${dir}' is not root's own 0700 stage (uid ${stage.uid}, mode ${(stage.mode & 0o777).toString(8)})`);
+    let fd: number;
+    try {
+      fd = openSync(path, FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK);
+    } catch (error) {
+      const code = errno(error);
+      if (code === 'ENOENT') return { absent: true };
+      throw new Error(code === 'ELOOP' || code === 'EMLINK' ? `'${path}' is a symbolic link` : `cannot open '${path}' (${code})`);
+    }
+    try {
+      const stats = (seam.fstat ?? fstatSync)(fd);
+      if (!stats.isFile() || stats.nlink !== 1) throw new Error(`'${path}' is not a regular file with one link`);
+      if (!owners.has(stats.uid) || (stats.mode & 0o7777) !== 0o600) throw new Error(`'${path}' is not root's own 0600 file (uid ${stats.uid}, mode ${(stats.mode & 0o7777).toString(8)})`);
+      const bytes = readAll(fd, stats.size, path, capBytes);
+      try {
+        return { text: new TextDecoder('utf-8', { fatal: true }).decode(bytes) };
+      } catch {
+        throw new Error(`'${path}' is not UTF-8`);
+      }
+    } finally {
+      closeSync(fd);
+    }
+  } catch (error) {
+    return { why: (error instanceof Error ? error.message : String(error)).replace(/^init io: refusing /, '') };
   }
 }
 
@@ -258,6 +392,47 @@ export function initHostIo(exec: ProvisionExec, options: InitHostIoOptions = {})
     }
     for (const name of readdirSync(path)) removeWalk(join(path, name));
     rmdirSync(path);
+  };
+
+  /** InitIo.readRootFileOrWhy: the root-file read, with what refused it. */
+  const readRootFileOrWhy = (path: string, pin?: PinExpectation): { readonly text: string } | { readonly absent: true } | { readonly why: string } => {
+    try {
+      // C9 campaign S1 F3 / S2 F3 / S3 F3 / S4 F4: the API files have an untrusted grandparent,
+      // so rule 1 refused this read and every re-run's last screen lost its read-only line. Read
+      // by name inside the pinned parent, exactly as writeBytesAtomic writes there.
+      const pinned = pinnedParent(path);
+      if (pinned !== null) {
+        if (pin === undefined) throw new Error(`init io: refusing '${path}': its grandparent is not root's, and no pinned parent was stated`);
+        if (pin.parent !== pinned) throw new Error(`init io: refusing '${path}': the pinned parent stated is '${pin.parent}', not '${pinned}'`);
+        return {
+          text: withPinnedDir(pin, rootUid, () =>
+            openNoFollow(basename(path), FS.O_RDONLY, (fd, stats) => {
+              regularFile(path, stats);
+              return Buffer.from(readAll(fd, stats.size, path)).toString('utf8');
+            }),
+          'init io'),
+        };
+      }
+      safeParent(path);
+      return {
+        text: openNoFollow(path, FS.O_RDONLY, (fd, stats) => {
+          regularFile(path, stats);
+          return Buffer.from(readAll(fd, stats.size, path)).toString('utf8');
+        }),
+      };
+    } catch (error) {
+      const read = error instanceof Error ? error.message : String(error);
+      // ONLY "no such file" is absent (review C10 S3): EIO, EACCES/ENOTDIR/ELOOP on a component and
+      // the like are a file init could not inspect — said, never taken for "there is none".
+      let inspected: string | null = null;
+      try {
+        lstatSync(path);
+      } catch (lstatError) {
+        if (errno(lstatError) === 'ENOENT') return { absent: true };
+        inspected = errno(lstatError);
+      }
+      return { why: inspected === null ? read : `${read}; it cannot be inspected either (${inspected})` };
+    }
   };
 
   return Object.freeze({
@@ -386,12 +561,36 @@ export function initHostIo(exec: ProvisionExec, options: InitHostIoOptions = {})
         return Object.freeze({ bytes, uid: stats.uid, gid: stats.gid, mode: stats.mode & 0o7777, sha: sha256(bytes) });
       });
     },
-    readRootFile(path: string): string | null {
+    readRootFile(path: string, pin?: PinExpectation): string | null {
+      const read = readRootFileOrWhy(path, pin);
+      return 'text' in read ? read.text : null;
+    },
+    leaveWorkingDirectory(): void {
+      process.chdir('/');
+    },
+    takeHandover(say: (line: string) => void): string | null {
+      return takeInitHandover(process.cwd(), say);
+    },
+    markRuleKept(dir: string, why: string, say: (line: string) => void): void {
+      writeRuleKept(dir, why, say);
+    },
+    readRootFileOrWhy,
+    readRootFileBackward(path: string, visit: (line: string) => boolean, budgetBytes: number, pin?: PinExpectation): BackwardRead | null {
       try {
+        const pinned = pinnedParent(path);
+        if (pinned !== null) {
+          if (pin === undefined || pin.parent !== pinned) return null;
+          return withPinnedDir(pin, rootUid, () =>
+            openNoFollow(basename(path), FS.O_RDONLY, (fd, stats) => {
+              regularFile(path, stats);
+              return readLinesBackward(fd, stats.size, visit, budgetBytes);
+            }),
+          'init io');
+        }
         safeParent(path);
         return openNoFollow(path, FS.O_RDONLY, (fd, stats) => {
           regularFile(path, stats);
-          return Buffer.from(readAll(fd, stats.size, path)).toString('utf8');
+          return readLinesBackward(fd, stats.size, visit, budgetBytes);
         });
       } catch {
         return null;

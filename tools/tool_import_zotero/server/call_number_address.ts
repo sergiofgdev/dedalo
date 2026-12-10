@@ -227,7 +227,7 @@ export function screenAddresses(
 	const kept: AddressedItem[] = [];
 	const seen = new Set<number>();
 	for (const [index, record] of mapped.entries()) {
-		const who = record.code ?? `item #${index + 1}`;
+		const who = record.key ?? `item #${index + 1}`;
 		const screened = screenAddress(record.address, variable, seen);
 		if ('refusal' in screened) {
 			ledger.refused.push({ item: who, ...screened.refusal });
@@ -242,13 +242,18 @@ export function screenAddresses(
  * Rule 2's guard, asked by the executor inside the record's transaction when a
  * record already lives at the address: its stored key(s), read under the row
  * lock. None → adopt (TAKEN OVER when the item carries a key to leave there —
- * `found`). The item's own key (or its full URI, the other spelling a stored
- * code may hold) → the same reference. Anything else → refused; so is an item
+ * `found`). The item's own identity (its library-scoped URI, an as-written
+ * spelling, or its legacy bare key) → the same reference. Anything else — another
+ * key, or the same key of another library → refused; so is an item
  * that carries NO key against a record that holds one (nothing says it is that
  * reference — `found`, its own sentence). The stored value is never quoted.
  */
 function keyGuard(item: AddressedItem, scope: AddressScope): RecordAddress['refusalFor'] {
-	const own = new Set([item.mapped.code, item.mapped.url].filter((code) => code !== null));
+	// The item's own: its identity, its as-written spelling, and the LEGACY bare
+	// key (a record holding the key without its library is this reference too —
+	// adopted and rebound to the item's URI; T1-7 library, ruling 2026-11-27).
+	const { code, spellings, legacyKey } = item.mapped;
+	const own = new Set([code, ...spellings, legacyKey].filter((value) => value !== null));
 	return async ({ sectionId }) => {
 		// Asked afresh each time the record is written: a finding is this attempt's.
 		item.found = null;
@@ -266,7 +271,31 @@ function keyGuard(item: AddressedItem, scope: AddressScope): RecordAddress['refu
 			item.found = 'item_without_key';
 			return withoutKeySentence(scope.variable, sectionId);
 		}
-		return `${scope.variable} '${sectionId}' names record ${sectionId}, which already holds a Zotero key that is not this item's — an import never re-keys a record, so the item was not imported. Correct the ${scope.variable}, or clear that record's code first.`;
+		return `${scope.variable} '${sectionId}' names record ${sectionId}, which already holds a Zotero key that is not this item's (another key, or the same key of another Zotero library) — an import never re-keys a record, so the item was not imported. Correct the ${scope.variable}, or clear that record's code first.`;
+	};
+}
+
+/**
+ * The guard on a record the Zotero KEY matched (no call-number), asked by the
+ * executor inside the record's transaction (`MappedRecord.matchGuard`) — on the
+ * plan's match, or on the holder the executor found under the key's claim
+ * (RCD-22): its stored key(s), read under the row lock. The match was made at plan time — a
+ * legacy bare-key record may since have been BOUND by a concurrent run of
+ * ANOTHER library (first claim binds, T1-7 library ruling 2026-11-27; U08
+ * review): a record that now holds a key, none of them this item's own, is
+ * refused — an import never re-keys a record. No key (cleared since) → written.
+ */
+function matchedKeyGuard(item: AddressedItem, scope: AddressScope): RecordAddress['refusalFor'] {
+	const { code, spellings, legacyKey } = item.mapped;
+	const own = new Set([code, ...spellings, legacyKey].filter((value) => value !== null));
+	return async ({ sectionId }) => {
+		if (scope.idTarget === undefined) return null;
+		const target = { sectionTipo: scope.sectionTipo, componentTipo: scope.idTarget.componentTipo };
+		const held = ((await readStoredCodesForUpdate(target, sectionId)) ?? []).filter(
+			(stored) => stored !== '',
+		);
+		if (held.length === 0 || held.some((stored) => own.has(stored))) return null;
+		return `this item's Zotero key matched record ${sectionId}, which now holds a Zotero key that is not this item's (another key, or the same key of another Zotero library — bound since this import looked) — an import never re-keys a record, so the item was not imported. Import it again: it gets its own record.`;
 	};
 }
 
@@ -284,7 +313,12 @@ function addressRecord(
 	byKey: MappedRecord,
 	scope: AddressScope,
 ): { record: MappedRecord } | { refusal: string } {
-	if (item.address === null) return { record: byKey };
+	// No call-number: the key's record — matched now, or found by the executor
+	// under the key's claim when the plan said "create" (RCD-22: a concurrent run
+	// created it since) — is written only past the guard.
+	if (item.address === null) {
+		return { record: { ...byKey, matchGuard: matchedKeyGuard(item, scope) } };
+	}
 	if (byKey.sectionId !== null && byKey.sectionId !== item.address) {
 		return {
 			refusal: `${scope.variable} '${item.address}' names record ${item.address}, but this item's Zotero key is held by record ${byKey.sectionId} — the import cannot tell which record the item means, so it was not imported. Correct the ${scope.variable}, or resolve the two records first.`,

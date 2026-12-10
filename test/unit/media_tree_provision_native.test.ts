@@ -13,7 +13,7 @@
  * TEMPORARY root under the OS temp dir — never the real media root.
  */
 
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import {
 	chmodSync,
 	existsSync,
@@ -39,6 +39,7 @@ import {
 	mediaTreeEntries,
 	provisionMediaTree,
 	provisionMediaTreeAtBoot,
+	provisionMediaTreeOrRefuse,
 	summarizeMediaTreeReport,
 	verifyMediaTree,
 } from '../../src/core/install/media_tree.ts';
@@ -356,7 +357,9 @@ describe('media tree folder names come from the config catalog', () => {
 
 	test('an export path on ANOTHER volume is provisioned there — the capability PHP had', () => {
 		withScratchRoot((root) => {
-			const volume = mkdtempSync(join(tmpdir(), 'dedalo_export_volume_'));
+			// Marked: under the test-media seam an external entry is created only under a
+			// root that declares itself disposable (test_media_root_tripwire, RULE 2).
+			const volume = markMediaRoot(mkdtempSync(join(tmpdir(), 'dedalo_export_volume_')));
 			const target = join(volume, 'dedalo_bundles');
 			try {
 				withEnv({ DEDALO_TOOL_EXPORT_FOLDER_PATH: target }, () => {
@@ -462,6 +465,8 @@ describe('media tree boot budget', () => {
 
 	test('the boot pass is bounded and stays LOUD, never a throw', () => {
 		withScratchRoot((root) => {
+			// An INSTALLED root (one type folder): boot never provisions a bare one.
+			mkdirSync(join(root, 'image'));
 			let report: ReturnType<typeof provisionMediaTreeAtBoot> | undefined;
 			expect(() => {
 				report = provisionMediaTreeAtBoot({ root, budgetMs: 0 });
@@ -745,6 +750,9 @@ describe('boot provisioning — the production entry point', () => {
 		withScratchRoot((root) => {
 			// A FILE where a whole tier belongs: unfixable without an operator.
 			writeFileSync(join(root, 'image'), 'not a directory');
+			// ...on an INSTALLED root (another type folder present): a bare root is
+			// never provisioned at boot at all (the 'repair, never install' legs).
+			mkdirSync(join(root, 'av'));
 			let report: ReturnType<typeof provisionMediaTreeAtBoot> | undefined;
 			expect(() => {
 				report = provisionMediaTreeAtBoot({ root });
@@ -822,6 +830,7 @@ const MEDIA_ROOT_DOORS: Readonly<Record<string, RegExp>> = Object.freeze({
 	checkDirectories: /\bmediaRoot\s*[:,}]/,
 	provisionMediaTree: /\broot\s*[:,}]/,
 	provisionMediaTreeAtBoot: /\broot\s*[:,}]/,
+	provisionMediaTreeOrRefuse: /\broot\s*[:,}]/,
 	verifyMediaTree: /\S/, // one positional argument: the root
 	mediaTreeEntries: /\S/, // the declared tree OF a root (the export path is root-relative)
 });
@@ -829,7 +838,12 @@ const MEDIA_ROOT_DOORS: Readonly<Record<string, RegExp>> = Object.freeze({
 /** The test files allowed to open one of those doors at all. */
 const MEDIA_ROOT_DOOR_FILES: readonly string[] = [
 	'test/unit/install_persist_config.test.ts',
+	// Boots a mkdtemp'd scratch root, then proves the reconcile still reads it EMPTY.
+	'test/unit/media_counter_reconcile_native.test.ts',
 	'test/unit/media_tree_provision_native.test.ts',
+	// Provisions the SUITE root (config.media.testRoot — armed seam only) so its
+	// post-restore legs judge an installed tree, never one another file mkdir'd.
+	'test/unit/restore_door_native.test.ts',
 	// The test-media-root tripwire PROVES `provisionMediaTree` refuses an unmarked
 	// root and writes into a marked one — it cannot do that without opening the
 	// door, and both roots it opens are mkdtemp'd and removed in the same test.
@@ -1158,5 +1172,94 @@ describe('MEDIA_DIR_MODE census (the "no mode literals" invariant)', () => {
 				expect(known.has(mode), `${file}: unexpected media directory mode ${mode}`).toBe(true);
 			}
 		}
+	});
+});
+
+/**
+ * BOOT NEVER CREATES THE TREE FROM NOTHING (RCX-097 review 6/7). A root holding none
+ * of the media type folders is an unmounted volume's bare mount point (or Docker's
+ * auto-created bind source): boot reports it and writes nothing, so the restore's
+ * media-counter reconcile still sees it EMPTY. A partial tree is an installed one,
+ * and boot repairs it.
+ */
+describe('provision, or refuse — a precondition caller never reads a half-built root', () => {
+	test('an ERROR report THROWS, naming the caller and the failing entry; nothing is reported as ready', () => {
+		withScratchRoot((root) => {
+			// A FILE where the `image` type folder belongs: provisionMediaTree reports
+			// not_a_directory (error) instead of throwing — the door must not.
+			writeFileSync(join(root, 'image'), 'not a folder');
+			expect(provisionMediaTree({ root }).result).toBe(false);
+			expect(() => provisionMediaTreeOrRefuse({ root }, 'the_caller')).toThrow(
+				/the_caller: the media root .* could not be provisioned — .*ERROR not_a_directory: .*image/,
+			);
+		});
+	});
+
+	test('control: a clean root returns the green report', () => {
+		withScratchRoot((root) => {
+			const report = provisionMediaTreeOrRefuse({ root }, 'the_caller');
+			expect(report.result).toBe(true);
+			expect(report.problems).toEqual([]);
+			expect(existsSync(join(root, 'image'))).toBe(true);
+		});
+	});
+
+	test('the suite setup refuses through this door — never a bare, unread provisionMediaTree', () => {
+		const source = stripLiteralsAndComments(
+			readFileSync(join(REPO_ROOT, 'scripts/test_db_setup.ts'), 'utf8'),
+		);
+		expect(callArguments(source, 'provisionMediaTreeOrRefuse').length).toBe(1);
+		expect(callArguments(source, 'provisionMediaTree')).toEqual([]);
+		// The refusal ENDS the script: its catch exits non-zero, never falls through to 'ready'.
+		expect(source).toMatch(/catch\s*\([^)]*\)\s*\{[^}]*process\.exit\(1\)/);
+	});
+});
+
+describe('media tree boot: repair, never install', () => {
+	test('an EMPTY root at boot: nothing created, a bare_root error, a loud line', () => {
+		withScratchRoot((root) => {
+			const errors: string[] = [];
+			const spy = spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+				errors.push(args.map(String).join(' '));
+			});
+			let report: ReturnType<typeof provisionMediaTreeAtBoot> = null;
+			try {
+				report = provisionMediaTreeAtBoot({ root });
+			} finally {
+				spy.mockRestore();
+			}
+			expect(listTree(root)).toEqual([]);
+			expect(report?.created).toEqual([]);
+			expect(report?.result).toBe(false);
+			expect(report?.problems.map((p) => p.kind)).toEqual(['bare_root']);
+			expect(errors.some((line) => line.includes('created NOTHING'))).toBe(true);
+			expect(
+				errors.some((line) => line.includes('not mounted') || line.includes('NOT mounted')),
+			).toBe(true);
+		});
+	});
+
+	test('a MISSING root at boot is not created either', () => {
+		const parent = mkdtempSync(join(tmpdir(), 'dedalo_media_tree_parent_'));
+		const root = join(parent, 'unmounted');
+		const spy = spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			const report = provisionMediaTreeAtBoot({ root });
+			expect(report?.problems.map((p) => p.kind)).toEqual(['bare_root']);
+			expect(existsSync(root)).toBe(false);
+		} finally {
+			spy.mockRestore();
+			rmSync(parent, { recursive: true, force: true });
+		}
+	});
+
+	test('a PARTIAL tree (one type folder) is repaired at boot', () => {
+		withScratchRoot((root) => {
+			mkdirSync(join(root, 'image'));
+			const report = provisionMediaTreeAtBoot({ root });
+			expect(report?.result).toBe(true);
+			expect(existsSync(join(root, 'av', 'subtitles'))).toBe(true);
+			expect(report?.created.length).toBeGreaterThan(0);
+		});
 	});
 });
